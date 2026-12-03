@@ -172,7 +172,9 @@ export function createLlmClient({
     const attempts = 1 + Math.max(0, Number(retries) || 0);
     let last = null;
 
-    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    // An endless loop with the attempt count checked inside it: the last attempt always throws,
+    // so there is no exit from this loop and nothing after it.
+    for (let attempt = 1; ; attempt += 1) {
       let res;
       try {
         res = await call(url, {
@@ -185,17 +187,19 @@ export function createLlmClient({
       } catch (error) {
         if (signal?.aborted) throw error; // the person pressed Stop: never retry that
         last = asUnreachable(error, base);
-        if (attempt === attempts) throw last;
+        if (attempt === attempts) break;
         await sleep(retryDelay(attempt));
         continue;
       }
       if (res.ok) return res;
       const detail = await readErrorBody(res);
       last = new LlmError(`The server answered ${res.status}.`, { status: res.status, code: codeForStatus(res.status), detail });
-      if (!RETRYABLE.has(res.status) || attempt === attempts) throw last;
+      if (!RETRYABLE.has(res.status)) throw last;
+      if (attempt === attempts) break;
       await sleep(retryDelay(attempt, res.headers.get("retry-after")));
     }
-    throw last ?? new LlmError("The request failed.", { status: 0, code: "UPSTREAM" });
+    // The loop only stops when the last attempt has been made: that attempt is the answer.
+    throw last;
   }
 
   return { settings: cfg, listModels, chat, assertOrigin };

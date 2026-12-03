@@ -92,7 +92,9 @@ export function classifyRequest({ method, url, headers = {}, body = "" }, { file
     parsed = new URL("https://origin.invalid/");
     violations.push("the request line is not a URL");
   }
-  const path = decodeURIComponent(parsed.pathname.replace(/\+/g, " "));
+  // safeDecode, not decodeURIComponent: a request line can carry a half-finished escape
+  // (`/%zz`), and an audit server must record that rather than stop on it.
+  const path = safeDecode(parsed.pathname.replace(/\+/g, " "));
   const name = path === "/" ? "index.html" : path.replace(/^\/+/, "");
   const queryKeys = [...new Set(parsed.searchParams.keys())];
 
@@ -319,7 +321,8 @@ const USAGE = `llm-office self-hosting — the pane served from this machine, wi
 
 Then, in another terminal:  npm run sideload -- install --self-hosted`;
 
-function parse(argv) {
+/** The command line, as arguments. Exported so the tests can assert on it without a process. */
+export function parseServeArgs(argv) {
   const args = { port: SELF_HOSTED_PORT, host: "127.0.0.1", publicUrl: null, cert: null, key: null, http: false, canaryFile: null, log: null, home: null, help: false, problems: [] };
   for (let index = 0; index < argv.length; index += 1) {
     const raw = String(argv[index]);
@@ -349,16 +352,20 @@ function parse(argv) {
   return args;
 }
 
-async function cli(argv) {
-  const args = parse(argv);
+/**
+ * The command, as a function: parse, build, serve, and print the verdict when it is stopped.
+ * `out` and `err` are injectable so a test can read what a person would see.
+ */
+export async function serveCli(argv, { out = (line) => console.log(line), err = (line) => console.error(line), env = process.env } = {}) {
+  const args = parseServeArgs(argv);
   if (args.help) {
-    console.log(USAGE);
+    out(USAGE);
     return 0;
   }
   if (args.problems.length) {
-    for (const problem of args.problems) console.error(problem);
-    console.error("");
-    console.error(USAGE);
+    for (const problem of args.problems) err(problem);
+    err("");
+    err(USAGE);
     return 2;
   }
   const home = args.home ? resolve(args.home) : homedir();
@@ -367,7 +374,7 @@ async function cli(argv) {
   try {
     publicUrl = normalisePagesUrl(args.publicUrl ?? `https://localhost:${args.port}/`);
   } catch (error) {
-    console.error(error.message);
+    err(error.message);
     return 2;
   }
 
@@ -378,15 +385,15 @@ async function cli(argv) {
       const pair = args.cert ? { cert: resolve(args.cert), key: resolve(args.key), created: false } : ensureCertificate(home);
       certPath = pair.cert;
       tls = { cert: readFileSync(pair.cert), key: readFileSync(pair.key) };
-      if (pair.created) console.log(`made a self-signed certificate for localhost: ${pair.cert}`);
+      if (pair.created) out(`made a self-signed certificate for localhost: ${pair.cert}`);
     } catch (error) {
-      console.error(`no certificate: ${String(error.stderr ?? error.message).trim()}`);
-      console.error("Pass --cert and --key, or install openssl so one can be made for localhost.");
+      err(`no certificate: ${String(error.stderr ?? error.message).trim()}`);
+      err("Pass --cert and --key, or install openssl so one can be made for localhost.");
       return 1;
     }
   }
 
-  const canaries = [...parseCanaries(process.env.LLM_OFFICE_CANARY), ...(args.canaryFile ? parseCanaries(readFileSync(resolve(args.canaryFile), "utf8")) : [])];
+  const canaries = [...parseCanaries(env.LLM_OFFICE_CANARY), ...(args.canaryFile ? parseCanaries(readFileSync(resolve(args.canaryFile), "utf8")) : [])];
 
   // Built here, for this address, into a folder outside the repository: dist/ stays the Pages build.
   const site = join(home, ".llm-office", "site");
@@ -395,8 +402,8 @@ async function cli(argv) {
   const print = (entry) => {
     const mark = entry.level === "ok" ? "ok       " : entry.level === "review" ? "review   " : "VIOLATION";
     const query = entry.queryKeys.length ? `?${entry.queryKeys.join("&")}` : "";
-    console.log(`${entry.at.slice(11, 19)} ${mark} ${entry.method} ${entry.path}${query}${entry.bodyBytes ? ` body=${entry.bodyBytes}B` : ""}`);
-    for (const why of [...entry.violations, ...entry.review]) console.log(`           └ ${why}`);
+    out(`${entry.at.slice(11, 19)} ${mark} ${entry.method} ${entry.path}${query}${entry.bodyBytes ? ` body=${entry.bodyBytes}B` : ""}`);
+    for (const why of [...entry.violations, ...entry.review]) out(`           └ ${why}`);
     if (args.log) appendFileSync(resolve(args.log), `${JSON.stringify(entry)}\n`, "utf8");
   };
 
@@ -404,27 +411,27 @@ async function cli(argv) {
   try {
     running = await startServer({ dir: site, port: args.port, host: args.host, tls, canaries, onRecord: print });
   } catch (error) {
-    console.error(`could not listen on ${args.host}:${args.port}: ${error.message}`);
+    err(`could not listen on ${args.host}:${args.port}: ${error.message}`);
     return 1;
   }
 
-  console.log(`serving ${site}`);
-  console.log(`  at       ${args.http ? publicUrl.replace(/^https:/, "http:") : publicUrl}  (${args.host}:${running.port})`);
-  console.log(`  files    ${running.files.join(", ")}`);
-  console.log(`  canaries ${canaries.length} watched`);
+  out(`serving ${site}`);
+  out(`  at       ${args.http ? publicUrl.replace(/^https:/, "http:") : publicUrl}  (${args.host}:${running.port})`);
+  out(`  files    ${running.files.join(", ")}`);
+  out(`  canaries ${canaries.length} watched`);
   if (tls && !args.cert) {
-    console.log("  Office only loads a pane from a certificate this machine trusts. Once, in your own terminal:");
-    console.log(`    ${trustInstructions(certPath)}`);
+    out("  Office only loads a pane from a certificate this machine trusts. Once, in your own terminal:");
+    out(`    ${trustInstructions(certPath)}`);
   }
-  if (!args.http) console.log(`  then     npm run sideload -- install --self-hosted${args.publicUrl || args.port !== SELF_HOSTED_PORT ? ` --url ${publicUrl}` : ""}`);
-  console.log("Every request this origin receives is listed below. Ctrl-C prints the verdict.");
-  console.log("");
+  if (!args.http) out(`  then     npm run sideload -- install --self-hosted${args.publicUrl || args.port !== SELF_HOSTED_PORT ? ` --url ${publicUrl}` : ""}`);
+  out("Every request this origin receives is listed below. Ctrl-C prints the verdict.");
+  out("");
 
   return new Promise((resolvePromise) => {
     const finish = async () => {
       const summary = running.ledger.summary();
-      console.log("");
-      for (const line of summaryLines(summary)) console.log(line);
+      out("");
+      for (const line of summaryLines(summary)) out(line);
       await running.close();
       resolvePromise(summary.pass ? 0 : 1);
     };
@@ -434,5 +441,5 @@ async function cli(argv) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  cli(process.argv.slice(2)).then((code) => process.exit(code));
+  serveCli(process.argv.slice(2)).then((code) => process.exit(code));
 }

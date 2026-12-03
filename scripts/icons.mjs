@@ -45,8 +45,12 @@ function chunk(type, data) {
   return Buffer.concat([length, body, crc]);
 }
 
-/** Deterministic RFC 1950 zlib stream using stored DEFLATE blocks so PNG bytes do not vary across zlib versions. */
-function zlibStore(data) {
+/**
+ * Deterministic RFC 1950 zlib stream using stored DEFLATE blocks so PNG bytes do not vary
+ * across zlib versions. Exported because it is the one part of the encoder that has a case no
+ * icon reaches: an empty payload still has to be a valid stream.
+ */
+export function zlibStore(data) {
   const parts = [Buffer.from([0x78, 0x01])];
   const maxBlock = 0xffff;
   for (let at = 0; at < data.length || at === 0; at += maxBlock) {
@@ -177,8 +181,11 @@ function corners(g) {
 
 // ──────────────────────────────────────────────────────────────────── the shapes
 
-/** Rounded rectangle, the tile: every corner at `radius`. */
-function inTile(g, x, y) {
+/**
+ * Rounded rectangle, the tile: every corner at `radius`. Exported so the answer for a point
+ * outside the tile can be asserted rather than assumed.
+ */
+export function inTile(g, x, y) {
   const n = g.units;
   if (x < 0 || y < 0 || x > n || y > n) return false;
   const r = g.tile.radius;
@@ -249,8 +256,12 @@ const PAPER = rgb(PALETTE.paper);
 const FLAP = rgb(PALETTE.flap);
 const SHADOW_RGB = rgb(PALETTE.shadow);
 
-/** The diagonal ramp, sampled 256 times: one table per drawing, not one array per pixel. */
-function gradientTable(g) {
+/**
+ * The diagonal ramp, sampled 256 times: one table per drawing, not one array per pixel.
+ * Exported so the two cases no drawing uses can be asserted: stops in the same place, and a
+ * sample before the first stop.
+ */
+export function gradientTable(g) {
   const table = new Uint8Array(256 * 3);
   const stops = g.gradient.map((stop) => ({ at: stop.at, colour: rgb(stop.colour) }));
   for (let step = 0; step < 256; step += 1) {

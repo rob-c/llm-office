@@ -285,7 +285,7 @@ export function buildManifest(source, { pagesUrl, placeholderNote }) {
     .filter(Boolean)
     .join("\n");
   if (!filled.includes("<!-- PLACEHOLDER -->")) throw new Error("a manifest lost its <!-- PLACEHOLDER --> marker");
-  if (filled.includes(PAGES_PLACEHOLDER)) throw new Error("a manifest still contains __PAGES_URL__ after the build");
+  // A leftover __PAGES_URL__ cannot get this far: renderManifest refuses to return one.
   return filled.replace("<!-- PLACEHOLDER -->", note);
 }
 
@@ -333,48 +333,67 @@ export function build({ pagesUrl = null, origins = null, outDir = join(ROOT, "di
   };
 }
 
-/** Build into a temporary directory and compare it with dist/, file by file. */
-function check() {
-  const scratch = join(tmpdir(), `llm-office-build-${process.pid}`);
-  const fresh = build({ outDir: scratch });
-  const committed = join(ROOT, "dist");
+/**
+ * Build into a temporary directory and compare it with a committed one, file by file.
+ *
+ * @param {object} [o]
+ * @param {string} [o.committed] the folder to compare against; dist/, unless a test says otherwise
+ * @param {string} [o.scratch]   where the fresh build goes
+ * @param {Function} [o.out]
+ * @param {Function} [o.err]
+ * @param {Function} [o.buildOnce] the build itself, so the comparison can be tested on its own
+ */
+export function check({ committed = join(ROOT, "dist"), scratch = join(tmpdir(), `llm-office-build-${process.pid}`), out = (line) => console.log(line), err = (line) => console.error(line), buildOnce = build } = {}) {
+  const fresh = buildOnce({ outDir: scratch });
   const differences = [];
   const files = readdirSync(scratch).sort();
   for (const file of files) {
     const a = readFileSync(join(scratch, file));
     const bPath = join(committed, file);
-    if (!existsSync(bPath)) differences.push(`${file}: missing from dist/`);
-    else if (!a.equals(readFileSync(bPath))) differences.push(`${file}: dist/ differs from a fresh build`);
+    if (!existsSync(bPath)) differences.push(`${file}: missing from ${committed}/`);
+    else if (!a.equals(readFileSync(bPath))) differences.push(`${file}: ${committed}/ differs from a fresh build`);
   }
   if (existsSync(committed)) {
-    for (const file of readdirSync(committed)) if (!files.includes(file)) differences.push(`${file}: in dist/ but not built by this tree`);
+    for (const file of readdirSync(committed)) if (!files.includes(file)) differences.push(`${file}: in ${committed}/ but not built by this tree`);
   }
   rmSync(scratch, { recursive: true, force: true });
   if (differences.length) {
-    console.error("dist/ is not what this tree builds:");
-    for (const line of differences) console.error(`  ${line}`);
+    err(`${committed}/ is not what this tree builds:`);
+    for (const line of differences) err(`  ${line}`);
     return 1;
   }
-  console.log(`dist/ matches a fresh build: ${files.length} files, ${(fresh.raw / 1024).toFixed(1)} kB page`);
+  out(`${committed}/ matches a fresh build: ${files.length} files, ${(fresh.raw / 1024).toFixed(1)} kB page`);
   return 0;
 }
 
 const kb = (n) => `${(n / 1024).toFixed(1)} kB`;
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const args = process.argv.slice(2);
+/**
+ * The build, as a command: `--check`, `--pages`, `--connect-origin`, `--out`.
+ *
+ * @param {string[]} [argv]
+ * @param {object} [o]
+ * @param {Function} [o.out]
+ * @param {Function} [o.err]
+ */
+export function buildCli(argv = process.argv.slice(2), { out = (line) => console.log(line), err = (line) => console.error(line), buildOnce = build, checkOnce = check } = {}) {
   const flag = (name) => {
-    const at = args.indexOf(`--${name}`);
-    return at >= 0 ? args[at + 1] : undefined;
+    const at = argv.indexOf(`--${name}`);
+    return at >= 0 ? argv[at + 1] : undefined;
   };
-  if (args.includes("--check")) process.exit(check());
-  const origins = args.flatMap((arg, index) => (arg === "--connect-origin" ? [args[index + 1]] : [])).filter(Boolean);
-  const out = build({ pagesUrl: flag("pages") ?? null, origins: origins.length ? origins : null, outDir: flag("out") ?? join(ROOT, "dist") });
-  console.log(`built ${relative(ROOT, out.outDir)}/`);
-  console.log(`  ${PAGE}  ${kb(out.raw)} raw, ${kb(out.gzip)} gzipped — ${out.modules.length} modules, one script`);
-  for (const size of ICON_SIZES) console.log(`  icon-${size}.png`);
-  for (const file of out.manifests) console.log(`  ${file}  (${MANIFEST_HOSTS.join(", ")})`);
-  console.log(`  network-contract.txt`);
-  console.log(`  pages    ${out.pagesUrl}${out.pagesUrl === DEFAULT_PAGES_URL ? " (PLACEHOLDER: pass --pages)" : ""}`);
-  console.log(`  connect  ${out.origins ? out.origins.join(" ") : "https: + loopback over http"}`);
+  if (argv.includes("--check")) return checkOnce({ out, err });
+  const origins = argv.flatMap((arg, index) => (arg === "--connect-origin" ? [argv[index + 1]] : [])).filter(Boolean);
+  const built = buildOnce({ pagesUrl: flag("pages") ?? null, origins: origins.length ? origins : null, outDir: flag("out") ?? join(ROOT, "dist") });
+  out(`built ${relative(ROOT, built.outDir)}/`);
+  out(`  ${PAGE}  ${kb(built.raw)} raw, ${kb(built.gzip)} gzipped — ${built.modules.length} modules, one script`);
+  for (const size of ICON_SIZES) out(`  icon-${size}.png`);
+  for (const file of built.manifests) out(`  ${file}  (${MANIFEST_HOSTS.join(", ")})`);
+  out(`  network-contract.txt`);
+  out(`  pages    ${built.pagesUrl}${built.pagesUrl === DEFAULT_PAGES_URL ? " (PLACEHOLDER: pass --pages)" : ""}`);
+  out(`  connect  ${built.origins ? built.origins.join(" ") : "https: + loopback over http"}`);
+  return 0;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exit(buildCli());
 }

@@ -14,13 +14,13 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 import { icon, LOCKUP as LOCKUP_BOX } from "./icons.mjs";
 
-const ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..");
+export const ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const OUT = join(ROOT, "docs", "logo-preview.png");
 const SIZES = [128, 80, 64, 32, 16];
 
@@ -88,55 +88,77 @@ const HTML = `<!doctype html>
   ${panel("dark", LOCKUP_DARK)}
 </body></html>`;
 
-const browser = CANDIDATES.find((candidate) => existsSync(candidate));
-mkdirSync(join(ROOT, "docs"), { recursive: true });
+/**
+ * Render the contact sheet.
+ *
+ * @param {string[]} [argv]  nothing is read from it yet; kept so the entry point has one shape
+ * @param {object} [o]
+ * @param {string} [o.root]        the tree whose assets and docs folder are used
+ * @param {string[]} [o.candidates] browser binaries to look for, in order
+ * @param {Function} [o.exists]    how to tell whether one is there
+ * @param {Function} [o.exec]      how the browser is run
+ * @param {Function} [o.out]
+ * @param {Function} [o.err]
+ * @returns {number} 0 when the picture was written
+ */
+export function previewMain(argv = process.argv.slice(2), { root = ROOT, candidates = CANDIDATES, exists = existsSync, exec = execFileSync, out = (line) => console.log(line), err = (line) => console.error(line) } = {}) {
+  void argv;
+  const target = join(root, "docs", "logo-preview.png");
+  const browser = candidates.find((candidate) => exists(candidate));
+  mkdirSync(join(root, "docs"), { recursive: true });
 
-if (!browser) {
-  console.error("No Chromium-family browser was found for the contact sheet.");
-  console.error(`Set CHROME to one, or open ${join("docs", "logo-preview.html")} and screenshot it.`);
-  writeFileSync(join(ROOT, "docs", "logo-preview.html"), HTML, "utf8");
-  process.exit(1);
+  if (!browser) {
+    err("No Chromium-family browser was found for the contact sheet.");
+    err(`Set CHROME to one, or open ${join("docs", "logo-preview.html")} and screenshot it.`);
+    writeFileSync(join(root, "docs", "logo-preview.html"), HTML, "utf8");
+    return 1;
+  }
+
+  const work = mkdtempSync(join(tmpdir(), "llm-office-preview-"));
+  const page = join(work, "preview.html");
+  writeFileSync(page, HTML, "utf8");
+
+  let failure = null;
+  try {
+    exec(
+      browser,
+      [
+        "--headless",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--hide-scrollbars",
+        "--force-device-scale-factor=1",
+        `--user-data-dir=${join(work, "profile")}`,
+        // Two panels of a fixed height, plus a little slack so a wider font cannot clip the
+        // bottom lockup: the sheet is a picture to look at, not a layout to maintain.
+        "--window-size=1000,760",
+        `--screenshot=${target}`,
+        `file://${page}`,
+      ],
+      { stdio: ["ignore", "ignore", "pipe"] },
+    );
+  } catch (error) {
+    failure = String(error.stderr ?? "").trim() || `exit ${error.status}`;
+  }
+
+  // The page stays behind when the render failed, because opening it by hand is the next step.
+  if (failure) {
+    err(`${browser} did not render the contact sheet: ${failure.split("\n").slice(-2).join(" ")}`);
+    err(`The page it was given is still there: ${page}`);
+    return 1;
+  }
+  if (!exists(target)) {
+    err(`The browser exited without writing ${target}`);
+    return 1;
+  }
+  rmSync(work, { recursive: true, force: true });
+  out(`wrote ${join("docs", "logo-preview.png")} — ${SIZES.join(", ")} px on white and on dark, plus both lockups`);
+  return 0;
 }
 
-const work = mkdtempSync(join(tmpdir(), "llm-office-preview-"));
-const page = join(work, "preview.html");
-writeFileSync(page, HTML, "utf8");
-
-let failure = null;
-try {
-  execFileSync(
-    browser,
-    [
-      "--headless",
-      "--disable-gpu",
-      "--no-sandbox",
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-extensions",
-      "--hide-scrollbars",
-      "--force-device-scale-factor=1",
-      `--user-data-dir=${join(work, "profile")}`,
-      // Two panels of a fixed height, plus a little slack so a wider font cannot clip the
-      // bottom lockup: the sheet is a picture to look at, not a layout to maintain.
-      "--window-size=1000,760",
-      `--screenshot=${OUT}`,
-      `file://${page}`,
-    ],
-    { stdio: ["ignore", "ignore", "pipe"] },
-  );
-} catch (error) {
-  failure = String(error.stderr ?? "").trim() || `exit ${error.status}`;
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exit(previewMain());
 }
-
-// The page stays behind when the render failed, because opening it by hand is the next step.
-if (failure) {
-  console.error(`${browser} did not render the contact sheet: ${failure.split("\n").slice(-2).join(" ")}`);
-  console.error(`The page it was given is still there: ${page}`);
-  process.exit(1);
-}
-if (!existsSync(OUT)) {
-  console.error(`The browser exited without writing ${OUT}`);
-  process.exit(1);
-}
-rmSync(work, { recursive: true, force: true });
-console.log(`wrote ${join("docs", "logo-preview.png")} — ${SIZES.join(", ")} px on white and on dark, plus both lockups`);

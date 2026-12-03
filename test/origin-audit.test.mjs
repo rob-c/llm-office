@@ -229,3 +229,29 @@ test("install --self-hosted renders the manifest for this machine; with nothing 
   assert.equal(nothing.code, 2);
   assert.ok(nothing.out.includes("--self-hosted"), "the message offers both ways");
 });
+
+test("a host that cannot be reached is reported as unreachable, file by file", async () => {
+  // Every file is tried, and a name that does not resolve is a verdict about that file rather
+  // than the end of the comparison.
+  const report = await auditOrigin({
+    url: "https://pages.example/llm-office/",
+    fetchImpl: async () => {
+      throw Object.assign(new Error("getaddrinfo ENOTFOUND pages.example"), { cause: { code: "ENOTFOUND" } });
+    },
+  });
+  assert.equal(report.pass, false);
+  assert.ok(report.files.length > 0);
+  for (const file of report.files) assert.match(file.verdict, /^unreachable \(ENOTFOUND\)$/);
+  assert.match(originReportLines(report).at(-1), /^VERDICT: FAIL/);
+});
+
+test("GitHub Pages is not assumed for a checkout with no package.json and no git remote", () => {
+  const empty = mkdtempSync(join(tmpdir(), "llm-office-norepo-"));
+  try {
+    // No package.json to read, and `git -C` on a folder that is not a repository fails: both
+    // are caught, and the answer is that there is no address rather than a guess.
+    assert.equal(defaultPagesUrl({ root: empty }), null);
+  } finally {
+    rmSync(empty, { recursive: true, force: true });
+  }
+});

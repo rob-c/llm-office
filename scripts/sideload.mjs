@@ -212,7 +212,9 @@ export function actions({ dryRun = false, out = process.stdout } = {}) {
         return { status: -1, stdout: "", stderr: result.error.message, dryRun: false };
       }
       say(`ran ${line}`);
-      return { status: result.status ?? -1, stdout: result.stdout ?? "", stderr: result.stderr ?? "", dryRun: false };
+      // spawnSync with an encoding always gives strings, and a status of null when a signal
+      // ended the process: -1 is the "it did not run to a verdict" answer.
+      return { status: result.status ?? -1, stdout: result.stdout, stderr: result.stderr, dryRun: false };
     },
   };
 }
@@ -370,8 +372,8 @@ function commandInstall({ a, args, home, platform, hostList, fallback }) {
     files: [...kept, ...result.files],
     registry: result.registry ?? state.registry,
   };
-  const dir = join(home, STATE_DIR);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  // recursive: true makes this a no-op when the directory is already there, which it usually is.
+  mkdirSync(join(home, STATE_DIR), { recursive: true });
   writeFileSync(statefilePath(home), `${JSON.stringify(next, null, 2)}\n`, "utf8");
   a.say(`remembered in ${statefilePath(home)}`);
 
@@ -493,8 +495,7 @@ function commandUninstall({ a, args, home, platform, hostList }) {
   }
 
   const next = { version: 1, pagesUrl: state.pagesUrl, platform, installedAt: new Date().toISOString(), hosts: [], files: kept, registry };
-  const dir = join(home, STATE_DIR);
-  if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+  mkdirSync(join(home, STATE_DIR), { recursive: true });
   writeFileSync(statefilePath(home), `${JSON.stringify(next, null, 2)}\n`, "utf8");
   a.say("");
   if (removed === 0) a.say("Nothing was removed.");

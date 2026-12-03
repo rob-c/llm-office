@@ -6,7 +6,7 @@
     <!-- The policy is written here by scripts/build.mjs, first in the head, before
          anything that could make a request. It is a meta element because GitHub Pages
          sends no CSP header and a static file cannot. -->
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ltE9QA2W7eD1ObYBJbGBFJ9XxiAdCmmZvs2xOoFKijM=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-E9Dl8Sb319OV5cOAiB0DkFxM+IwFnTjCuQ/0u63VbSE=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
   <meta name="referrer" content="no-referrer" />
   <meta http-equiv="X-DNS-Prefetch-Control" content="off" />
     <!--
@@ -1726,7 +1726,8 @@ async function* streamEvents(response) {
     // Frames end at a blank line; \r\n tolerated. The tail is a partial frame and stays
     // in the buffer until the next read completes it.
     const frames = buffer.split(/\r?\n\r?\n/);
-    buffer = frames.pop() ?? "";
+    // split() always yields at least one element, so the tail is always a string.
+    buffer = frames.pop();
     for (const frame of frames) {
       const data = frame
         .split(/\r?\n/)
@@ -4403,7 +4404,9 @@ function createLlmClient({
     const attempts = 1 + Math.max(0, Number(retries) || 0);
     let last = null;
 
-    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    // An endless loop with the attempt count checked inside it: the last attempt always throws,
+    // so there is no exit from this loop and nothing after it.
+    for (let attempt = 1; ; attempt += 1) {
       let res;
       try {
         res = await call(url, {
@@ -4416,17 +4419,19 @@ function createLlmClient({
       } catch (error) {
         if (signal?.aborted) throw error; // the person pressed Stop: never retry that
         last = asUnreachable(error, base);
-        if (attempt === attempts) throw last;
+        if (attempt === attempts) break;
         await sleep(retryDelay(attempt));
         continue;
       }
       if (res.ok) return res;
       const detail = await readErrorBody(res);
       last = new LlmError(`The server answered ${res.status}.`, { status: res.status, code: codeForStatus(res.status), detail });
-      if (!RETRYABLE.has(res.status) || attempt === attempts) throw last;
+      if (!RETRYABLE.has(res.status)) throw last;
+      if (attempt === attempts) break;
       await sleep(retryDelay(attempt, res.headers.get("retry-after")));
     }
-    throw last ?? new LlmError("The request failed.", { status: 0, code: "UPSTREAM" });
+    // The loop only stops when the last attempt has been made: that attempt is the answer.
+    throw last;
   }
 
   return { settings: cfg, listModels, chat, assertOrigin };

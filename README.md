@@ -593,11 +593,24 @@ stack, but it does mean the lockup's letterforms are not identical everywhere.
 ## Tests
 
 ```bash
-npm test
+npm test        # every test
+npm run coverage   # the same tests, with the coverage gate: 100% of lines, branches and functions
 ```
 
 No dependencies, no mocks of the network layer: the tests run a real OpenAI-compatible stub
 server on `127.0.0.1` and speak to it over HTTP.
+
+`npm run coverage` is the gate, not a report to read: it runs `node --test` under
+`--experimental-test-coverage` with `--test-coverage-include-all`, so a source file that no test
+loads is counted as 0%, and it fails unless `src/` and `scripts/` are at 100% lines, 100% branches
+and 100% functions. Every arm of every `?:`, `&&`, `||`, `??` and `if` in the shipped code is
+therefore exercised by a test — and where a branch cannot be reached from outside, the code says
+why instead of keeping a fallback nobody can prove.
+
+`support/` is not in the gate because it is not shipped: it is the test scaffolding — a small
+strict DOM (`support/fake-dom.mjs`), the Office host APIs as a double
+(`support/fake-office.mjs`), and the stub and recording servers (`support/stub-server.mjs`).
+Testing the fakes would prove nothing about the pane.
 
 | File | What it proves |
 | --- | --- |
@@ -610,6 +623,14 @@ server on `127.0.0.1` and speak to it over HTTP.
 | `test/bundle.test.mjs` | `dist/` equals a fresh build; the repository and `dist/` hold exactly one manifest, `manifest.xml`, which is well-formed XML, declares `Workbook`, `Document` and `Presentation`, gives each of them a ribbon button with ids that do not collide, names no one host's requirement set, and carries one Pages URL plus Microsoft's Office.js; the page is one static file with one external script; the policy is first and is what this tree computes; every address in the page is either inventoried or accounted for, `network-contract.txt` names the destinations and no other address, and the README section above names every one of them; no vendor names, no baked endpoint or key; no server runtime; local storage written in one place. |
 | `test/origin-audit.test.mjs` | Nothing goes back to the origin: the ledger judges plain downloads, review cases and every violation (method, body, cookie, credential, a canary raw, URL-encoded or base64) without repeating a secret; the self-hosting server serves the build untouched, sets no cookie and records a planted leak; a served build is compared with a local one (identical, tampered, missing, favicon-only difference); headless Chrome runs the real bundle with canary key and prompt against a recording origin and every attack on its own origin is refused (skipped where no Chromium-family browser exists); the guard counts refusals aimed at the page's origin; and the sideloader's source is `--url`, then `--self-hosted`, then the remembered address, then GitHub Pages. |
 | `test/logo.test.mjs` | The four SVGs are self-contained (well-formed, one namespace, no script, no raster, no font, no address, every internal reference defined); the lockups are semibold-then-regular on a system font stack; `dist/` carries 16/32/64/80/128 px PNGs that are valid and *drawn* (transparent corners, a white sheet, indigo-to-fuchsia across the diagonal, the three dots each in its own colour, more than twenty distinct colours); the manifest names all five through the one placeholder, with the 16/32/80 ribbon images on the group and the button in all three hosts; the page carries the mark as a `data:` favicon and as an inline header SVG, with the same policy hash as ever; `docs/logo-preview.png` exists and has a light and a dark panel; and every generated file (`assets/logo*.svg`, `src/ui/logo.js`) is exactly what `scripts/icons.mjs` writes today, so the vector and the pixels stay one drawing. |
+| `test/office-host.test.mjs` | The document side against fakes of both hosts: what Excel and Word are asked for and what comes back — ranges, formulas, number formats, borders, table names, the mode passed to `clear()`, sheet add/activate/rename/delete, a Word table at the selection or the ends of the document, and every refusal (a host that says no, throws, never answers, or is not there). |
+| `test/app-pane.test.mjs` | The pane itself, in a real DOM: five scenarios, each its own process, because `app.js` reads storage and patches the window when it is imported. A first run with no Office (the settings screen, listing models, a refused save, clearing, the network panel); a configured pane in Excel (thinking, two tool calls and their chips, a refused key, a server fault, a stop, a tab switch mid-stream, a dead server, the tools turned off); Office present with `onReady` throwing, answering twice, or never answering; and a send stopped by the settings check. |
+| `test/serve.test.mjs` | The origin audit and the server that feeds it: what is a plain download, a review or a violation, every spelling of a canary, the ledger's verdict, the server's headers and its 404/405, the self-signed certificate, and the command's own flags — each run against a loopback socket and a throwaway home. |
+| `test/audit.test.mjs` | The audit's two halves: the command line with each check injected, the protocol half run against a scripted DevTools client instead of Chrome, a browser that will not start, and a run that cleans up after itself. |
+| `test/contract.test.mjs` | The policy as a line of text — the hash check, a pinned `connect-src`, the two leak-plugging statements — and the contract: every inventoried address with a reason, every paragraph still there, the text file and the page's comment. |
+| `test/manifest.test.mjs` | The manifest renderer's refusals: no address, a stray placeholder, no `<Id>`; and where an address comes from when nobody says — the variable, `package.json`, the git remote, in that order. |
+| `test/build-cli.test.mjs` | The build as a command: `--check` against a committed folder that is missing a file, has changed one, or holds one this tree would not build; the transform for a list export and an aliased import; and the summary the command prints. |
+| `test/logo-scripts.test.mjs` | `npm run logo` and `npm run preview` in a throwaway tree: stale, fresh, a check that writes nothing, a browser that fails, one that writes nothing, and no browser at all. |
 | `test/sideload.test.mjs` | The sideloader, run against throwaway home directories: install writes the rendered manifest into all three `wef` folders and `status` sees all three; the URL is remembered; install twice changes nothing; uninstall removes only what it wrote and leaves another file in the same folder alone, and leaves a manifest whose bytes have changed; `--dry-run` prints every action and creates nothing; a missing app container is reported for that app without failing the others; the Windows path is printed as the `reg.exe` command a dry run would run; a platform with no folder prints the upload steps; the sources import nothing that can open a socket; the state file holds a URL and paths and no credential. |
 
 ## Layout

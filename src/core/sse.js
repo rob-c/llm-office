@@ -107,7 +107,8 @@ export async function* streamEvents(response) {
     // Frames end at a blank line; \r\n tolerated. The tail is a partial frame and stays
     // in the buffer until the next read completes it.
     const frames = buffer.split(/\r?\n\r?\n/);
-    buffer = frames.pop() ?? "";
+    // split() always yields at least one element, so the tail is always a string.
+    buffer = frames.pop();
     for (const frame of frames) {
       const data = frame
         .split(/\r?\n/)
