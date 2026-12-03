@@ -222,7 +222,7 @@ export async function browserAudit({ browser = findBrowser(), log = () => {} } =
     chrome = spawn(
       browser,
       [
-        "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--disable-extensions",
+        "--headless=new", "--disable-gpu", "--disable-dev-shm-usage", "--no-first-run", "--no-default-browser-check", "--disable-extensions",
         "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-default-apps",
         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
         "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank",
@@ -230,7 +230,7 @@ export async function browserAudit({ browser = findBrowser(), log = () => {} } =
       { stdio: "ignore", detached: process.platform !== "win32" },
     );
     const portFile = join(profile, "DevToolsActivePort");
-    for (let tries = 0; tries < 100 && !existsSync(portFile); tries += 1) await sleep(100);
+    for (let tries = 0; tries < 250 && !existsSync(portFile); tries += 1) await sleep(100);
     if (!existsSync(portFile)) throw new Error("the browser did not open its debugging port");
     const [port, path] = readFileSync(portFile, "utf8").trim().split("\n");
     client = await connect(`ws://127.0.0.1:${port}${path}`);
