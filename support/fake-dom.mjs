@@ -267,6 +267,18 @@ class FakeElement extends FakeNodeBase {
     if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body ?? null;
   }
 
+  /** A canvas, for the one place the pane draws instead of building markup (the chart). */
+  getContext(kind) {
+    if (this.localName !== "canvas" || kind !== "2d") return null;
+    this._context ??= canvasContext(this);
+    return this._context;
+  }
+
+  toDataURL(type = "image/png") {
+    this._drawn ??= 0;
+    return `data:${type};base64,${Buffer.from(`drawn:${this._drawn}`).toString("base64")}`;
+  }
+
   // ── a very small selector engine: #id, .class, tag, and descendant combinators
 
   matches(selector) {
@@ -345,6 +357,47 @@ function parseInto(parent, html, document) {
     stack[stack.length - 1].appendChild(element);
     if (!selfClosing && !["br", "img", "input", "hr", "meta", "link"].includes(name.toLowerCase())) stack.push(element);
   }
+}
+
+/**
+ * A 2D canvas context that records what was drawn and answers what the drawing code asks:
+ * `measureText` gives a width in proportion to the string, and a gradient is an object with
+ * `addColorStop`. Every other call is recorded and ignored, which is all a test needs.
+ */
+function canvasContext(canvas) {
+  const drawn = [];
+  canvas._drawn = 0;
+  const record = (name) => (...args) => {
+    drawn.push({ name, args });
+    canvas._drawn += 1;
+    return undefined;
+  };
+  const context = {
+    drawn,
+    canvas,
+    fillStyle: "#000000",
+    strokeStyle: "#000000",
+    font: "",
+    textAlign: "start",
+    textBaseline: "alphabetic",
+    lineWidth: 1,
+    globalAlpha: 1,
+    measureText: (text) => ({ width: String(text).length * 6 }),
+    createLinearGradient: () => ({ addColorStop: () => undefined }),
+    createRadialGradient: () => ({ addColorStop: () => undefined }),
+    setLineDash: (dash) => {
+      context._dash = dash;
+    },
+    getImageData: () => ({ data: new Uint8ClampedArray(4) }),
+  };
+  for (const name of [
+    "save", "restore", "scale", "translate", "rotate", "beginPath", "closePath", "moveTo", "lineTo",
+    "arc", "arcTo", "rect", "roundRect", "bezierCurveTo", "quadraticCurveTo", "fill", "stroke", "clip",
+    "fillRect", "strokeRect", "clearRect", "fillText", "strokeText", "drawImage", "setTransform", "resetTransform",
+  ]) {
+    context[name] = record(name);
+  }
+  return context;
 }
 
 function matchesSimple(node, step) {
