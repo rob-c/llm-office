@@ -1,0 +1,1674 @@
+// Word host adapter.
+//
+// Word's object model is sequential and slow to read, so everything here pages
+// by paragraph index and never loads the whole body. Tracked changes are the
+// undo: when tracking is on, adds/overwrites become native revisions.
+
+import { HostError, CODES, asHostError } from "../../core/errors.js";
+import { normaliseColour } from "../../core/colour.js";
+import { VERBS } from "../../core/verbs.js";
+import { refuseExternalWrite } from "../../core/external.js";
+import "./verbs.js"; // this host's part of the catalogue
+import { wordAnchor, hashText, parseAnchor } from "../../core/citations.js";
+import { fitToBudget, snapshotText, clip } from "../../core/snapshot.js";
+
+export const LIMITS = { paragraphs: 50, chars: 12_000, selectionChars: 8000 };
+
+// What Word cannot do in any version: reported to the pane, which then does not offer
+// the verb to the model at all — a tool that always fails only teaches it to give up.
+// The edits Word records as revisions. Comments, page setup and headers are not text
+// revisions: those keep the pane's own undo whether tracking is on or not.
+const TRACKED_EDITS = new Set([
+  "word.replace_paragraph", "word.replace_selection", "word.search_replace", "word.insert_text", "word.append_paragraphs",
+  "word.insert_list", "word.insert_table", "word.set_table_cell", "word.add_table_row", "word.delete_table_row",
+  "word.insert_ooxml", "word.insert_hyperlink", "word.insert_page_break", "word.insert_toc", "word.insert_field",
+  "word.insert_image", "word.apply_style", "word.delete_range",
+]);
+
+// The catalogue's names → Word.FieldType, Word.PaperSize and the PageSetup margin properties.
+const FIELD_TYPES = { page: "Page", num_pages: "NumPages", date: "Date", time: "Time", author: "Author", file_name: "FileName", title: "Title" };
+const PAPER = { a3: "A3", a4: "A4", a5: "A5", letter: "Letter", legal: "Legal" };
+const MARGIN = { top: "topMargin", bottom: "bottomMargin", left: "leftMargin", right: "rightMargin" };
+
+const UNAVAILABLE = {
+  "word.capture_page": "Word has no way to render a page as an image; read the paragraphs and their styles instead",
+};
+
+// insertOoxml takes a *package*, not a fragment. A model writing a shaded call-out or a
+// coloured heading sends a bare <w:p>…</w:p>, and real Word refuses that with InvalidArgument
+// every time (seen live, 2026-12-01). So a fragment is wrapped in the minimal flat-OPC package
+// Word will read, and the result says that it was; a package is passed through untouched.
+const OOXML_ROOT = /^\s*(?:<\?xml[^>]*\?>\s*)?<([A-Za-z_][\w.-]*(?::[\w.-]+)?)[\s/>]/;
+const NAMESPACES = [
+  'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"',
+  'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"',
+  'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"',
+  'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"',
+].join(" ");
+
+/** A WordprocessingML fragment inside a flat-OPC package: one relationship, one part. */
+export function ooxmlPackage(fragment) {
+  // A whole <w:document> is already the part's content; anything else becomes its body.
+  const document = /^\s*<w:document[\s>]/.test(fragment)
+    ? fragment
+    : `<w:document ${NAMESPACES}><w:body>${fragment}</w:body></w:document>`;
+  return [
+    `<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" ${NAMESPACES}>`,
+    '<pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">',
+    '<pkg:xmlData><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">',
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>',
+    "</Relationships></pkg:xmlData></pkg:part>",
+    '<pkg:part pkg:name="/word/document.xml" pkg:contentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml">',
+    `<pkg:xmlData>${document}</pkg:xmlData></pkg:part>`,
+    "</pkg:package>",
+  ].join("");
+}
+
+// One XML tag: a name, its attributes (quotes respected) and whether it closes itself.
+const XML_TAG = /<(\/?)([^\s/>]+)([^>]*?)(\/?)>/g;
+
+/** A tag's name without its namespace prefix: `w:pStyle` and `pStyle` are the same element here. */
+const elementName = (name) => (name.includes(":") ? name.slice(name.indexOf(":") + 1) : name);
+
+/**
+ * Every paragraph of a fragment given a style of its own.
+ *
+ * A `<w:p>` with no `<w:pStyle>` takes the style of the paragraph it is put after, so a list of
+ * attendees inserted below a heading came out as Heading 2 (seen live in Word, 2026-12-01). A
+ * wrapped fragment therefore gets an explicit style on every paragraph: `Normal`, or
+ * `ListParagraph` for a paragraph carrying `<w:numPr>` (a list item keeps its list look). The
+ * style is merged into an existing `<w:pPr>`, as first child, which is where the schema puts it.
+ * A paragraph that already names its style, and a whole package (its author said what it should
+ * be), are left exactly as they are.
+ *
+ * @returns {{xml: string, paragraphs: number, styled: number}} the fragment, how many
+ *          paragraphs it has, and how many of them were given a style here.
+ */
+export function explicitParagraphStyles(fragment) {
+  const text = String(fragment ?? "");
+  const edits = []; // { from, to, text }: replacements and insertions, in original offsets
+  const open = []; // one frame per open <w:p>
+  let paragraphs = 0;
+  let styled = 0;
+
+  const settle = (frame) => {
+    if (!frame) return;
+    const style = frame.pPr?.hasNum || frame.numPrWithoutPPr ? "ListParagraph" : "Normal";
+    if (frame.pPr) {
+      if (frame.pPr.hasStyle) return;
+      if (frame.pPr.selfClosing) {
+        // <w:pPr/> → the child it has not got
+        const head = text.slice(frame.pPr.from, frame.pPr.to - 2);
+        edits.push({ from: frame.pPr.from, to: frame.pPr.to, text: `${head}><w:pStyle w:val="${style}"/></w:pPr>` });
+      } else {
+        edits.push({ from: frame.pPr.to, to: frame.pPr.to, text: `<w:pStyle w:val="${style}"/>` });
+      }
+    } else {
+      edits.push({ from: frame.afterStart, to: frame.afterStart, text: `<w:pPr><w:pStyle w:val="${style}"/></w:pPr>` });
+    }
+    styled += 1;
+  };
+
+  for (const m of text.matchAll(XML_TAG)) {
+    const closing = m[1] === "/";
+    const local = elementName(m[2]);
+    const selfClosing = m[4] === "/";
+    const afterTag = m.index + m[0].length;
+
+    if (local === "p") {
+      if (closing) {
+        settle(open.pop());
+        continue;
+      }
+      paragraphs += 1;
+      if (selfClosing) {
+        // An empty paragraph: keep its attributes, give it the style it lacks.
+        edits.push({ from: m.index, to: afterTag, text: `${text.slice(m.index, afterTag - 2)}><w:pPr><w:pStyle w:val="Normal"/></w:pPr></w:p>` });
+        styled += 1;
+        continue;
+      }
+      open.push({ afterStart: afterTag, depth: 0, pPr: null, contentSeen: false, numPrWithoutPPr: false });
+      continue;
+    }
+
+    const frame = open[open.length - 1];
+    if (!frame) continue;
+
+    if (!closing && local === "pPr" && frame.depth === 0 && !frame.pPr && !frame.contentSeen) {
+      // The paragraph's own properties, as its first child: where a style belongs.
+      frame.pPr = { from: m.index, to: afterTag, selfClosing, hasStyle: false, hasNum: false };
+      if (!selfClosing) frame.depth += 1;
+      continue;
+    }
+    // Inside the paragraph: depth 0 is its own children, depth 1 the children of its <w:pPr>.
+    if (!closing && local === "pStyle" && frame.depth === 1 && frame.pPr) frame.pPr.hasStyle = true;
+    if (!closing && local === "numPr") {
+      if (frame.depth === 1 && frame.pPr) frame.pPr.hasNum = true;
+      else if (frame.depth === 0) frame.numPrWithoutPPr = true;
+    }
+    if (!closing && frame.depth === 0) frame.contentSeen = true;
+    if (closing) frame.depth = Math.max(0, frame.depth - 1);
+    else if (!selfClosing) frame.depth += 1;
+  }
+
+  // Insertions are applied back to front, so each offset is still the original string's.
+  let xml = text;
+  for (const edit of [...edits].sort((a, b) => b.from - a.from)) xml = xml.slice(0, edit.from) + edit.text + xml.slice(edit.to);
+  return { xml, paragraphs, styled };
+}
+
+/**
+ * What insertOoxml is handed: a package as given, or a fragment wrapped in one.
+ * Not XML at all is refused here, with a message that says what was expected.
+ */
+export function asOoxmlPackage(xml) {
+  const text = String(xml ?? "").trim();
+  const root = OOXML_ROOT.exec(text)?.[1] ?? null;
+  if (!root) {
+    throw new HostError(
+      CODES.INVALID,
+      `ooxml must be XML: a WordprocessingML fragment such as <w:p>…</w:p>, <w:tbl>…</w:tbl> or <w:sdt>…</w:sdt>, or a whole <pkg:package>. This is not XML: “${clip(text, 40)}”`,
+    );
+  }
+  // A package is the author's own document part: nothing in it is rewritten.
+  if (root === "pkg:package") return { xml: text, wrapped: false, paragraphs: 0, styled: 0 };
+  const styled = explicitParagraphStyles(text);
+  return { xml: ooxmlPackage(styled.xml), wrapped: true, paragraphs: styled.paragraphs, styled: styled.styled };
+}
+
+// A colour argument, as Word records it (#RRGGBB, uppercased): accepted the way a model
+// writes one — "0277BD", "#0277bd", "#27B" — and refused only when it is not a colour,
+// with the shape to use. The normaliser is core/colour.js, shared by all three hosts.
+const hexColour = (value, name) => normaliseColour(value, name);
+
+/**
+ * Where an insertion landed, in the document's own numbering: a paragraph index the model can
+ * quote, and words for the one case that matters most — the start of the document.
+ */
+const landedAt = (index) => ({ paragraph: index, where: index === 0 ? "at the start of the document" : `at paragraph ${index + 1}` });
+
+export function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) {
+  if (!Word) throw new Error("Office.js is not loaded (Word global is missing)");
+
+  let version = 1;
+  let queue = Promise.resolve();
+
+  const run = async (fn) => {
+    try {
+      return await Word.run(fn);
+    } catch (err) {
+      throw asHostError(err);
+    }
+  };
+
+  /**
+   * A paragraph's alignment and its place in a list, read before its text is replaced.
+   * `list` is undefined on a Word that has no list objects (before WordApi 1.3): there
+   * the numbering is neither read nor touched.
+   */
+  async function shapeOf(ctx, paragraph) {
+    paragraph.load("alignment");
+    await ctx.sync();
+    const shape = { alignment: paragraph.alignment };
+    try {
+      const item = paragraph.listItemOrNullObject;
+      const list = paragraph.listOrNullObject;
+      item.load("isNullObject,level");
+      list.load("isNullObject,id");
+      await ctx.sync();
+      shape.list = item.isNullObject || list.isNullObject ? null : { id: list.id, level: item.level };
+    } catch { /* no list API here */ }
+    return shape;
+  }
+
+  /** Put a paragraph's style, alignment and list membership back; returns what still differs. */
+  async function restoreShape(ctx, paragraph, want) {
+    const now = await shapeOf(ctx, paragraph);
+    paragraph.load("style");
+    await ctx.sync();
+    const settable = (alignment) => ["Left", "Centered", "Right", "Justified"].includes(alignment);
+    const differs = {
+      style: paragraph.style !== want.style,
+      alignment: settable(want.alignment) && now.alignment !== want.alignment,
+      numbering: want.list !== undefined && now.list !== undefined && (want.list?.id !== now.list?.id || want.list?.level !== now.list?.level),
+    };
+    if (differs.style) paragraph.style = want.style;
+    if (differs.alignment) paragraph.alignment = want.alignment;
+    if (differs.numbering) {
+      if (!want.list) paragraph.detachFromList();
+      else if (now.list?.id === want.list.id) paragraph.listItemOrNullObject.level = want.list.level;
+      else paragraph.attachToList(want.list.id, want.list.level);
+    }
+    if (!Object.values(differs).some(Boolean)) return [];
+    // Word may refuse (a list that no longer exists cannot be rejoined). The text is
+    // already replaced, so that is something to report, not a reason to throw.
+    await ctx.sync().catch(() => {});
+    const after = await shapeOf(ctx, paragraph);
+    paragraph.load("style");
+    await ctx.sync();
+    return [
+      paragraph.style !== want.style ? "style" : null,
+      settable(want.alignment) && after.alignment !== want.alignment ? "alignment" : null,
+      want.list !== undefined && after.list !== undefined && (want.list?.id !== after.list?.id || want.list?.level !== after.list?.level) ? "list numbering" : null,
+    ].filter(Boolean);
+  }
+
+  const paragraphInfo = (p, i) => ({ index: i, text: p.text ?? "", style: p.style ?? "Normal" });
+
+  const impl = {
+    async "word.snapshot"() {
+      return run(async (ctx) => {
+        const body = ctx.document.body;
+        const paragraphs = body.paragraphs;
+        paragraphs.load("items/text,items/style");
+        await ctx.sync();
+        const all = paragraphs.items.map(paragraphInfo);
+        return {
+          paragraphs: all.length,
+          outline: all.filter((p) => /^Heading/i.test(p.style)).slice(0, 60),
+        };
+      });
+    },
+
+    async "word.read_paragraphs"(args = {}) {
+      const start = Math.max(args.start ?? 0, 0);
+      const count = Math.min(args.count ?? 20, LIMITS.paragraphs);
+      return run(async (ctx) => {
+        const paragraphs = ctx.document.body.paragraphs;
+        paragraphs.load("items/text,items/style");
+        await ctx.sync();
+        const items = paragraphs.items.slice(start, start + count).map((p, i) => paragraphInfo(p, start + i));
+        const total = paragraphs.items.length;
+        return {
+          start,
+          count: items.length,
+          total,
+          paragraphs: items.map((p) => ({ ...p, anchor: wordAnchor(p.index, p.text) })),
+          truncated: start + count < total,
+        };
+      });
+    },
+
+    async "word.read_selection"() {
+      return run(async (ctx) => {
+        const sel = ctx.document.getSelection();
+        sel.load(["text", "style"]);
+        // Which paragraph the selection starts in: Office.js has no index, so the first
+        // selected paragraph is found among the body's by its text.
+        const first = sel.paragraphs.getFirst();
+        first.load("text");
+        const all = ctx.document.body.paragraphs;
+        all.load("items/text");
+        await ctx.sync();
+        const text = clip(sel.text ?? "", LIMITS.selectionChars);
+        const index = Math.max(0, all.items.findIndex((p) => p.text === first.text));
+        return {
+          text,
+          style: sel.style ?? "Normal",
+          paragraph: index,
+          anchor: wordAnchor(index, first.text ?? text),
+          truncated: (sel.text ?? "").length > LIMITS.selectionChars,
+        };
+      });
+    },
+
+    async "word.find_text"(args = {}) {
+      const query = String(args.query ?? "");
+      const max = Math.min(args.max ?? 20, 50);
+      return run(async (ctx) => {
+        const paragraphs = ctx.document.body.paragraphs;
+        paragraphs.load("items/text,items/style");
+        await ctx.sync();
+        const hits = [];
+        paragraphs.items.forEach((p, i) => {
+          const text = p.text ?? "";
+          if (hits.length < max && text.toLowerCase().includes(query.toLowerCase())) {
+            hits.push({ index: i, text: clip(text, 200), style: p.style, anchor: wordAnchor(i, text) });
+          }
+        });
+        return { query, hits, paragraphs: paragraphs.items.length };
+      });
+    },
+
+    async "word.list_comments"(args = {}) {
+      return run(async (ctx) => {
+        const comments = ctx.document.body.getComments
+          ? ctx.document.body.getComments()
+          : ctx.document.getComments?.();
+        if (!comments) throw new HostError(CODES.UNSUPPORTED, "comments need WordApi 1.4");
+        comments.load("items/id,items/content,items/authorName,items/resolved");
+        const all = ctx.document.body.paragraphs;
+        all.load("items/text");
+        await ctx.sync();
+        // Where each comment sits: the paragraph its range starts in, found by text.
+        const places = comments.items.map((c) => {
+          try {
+            const para = c.getRange().paragraphs.getFirst();
+            para.load("text");
+            return para;
+          } catch {
+            return null; // a build (or the fake) without Comment.getRange
+          }
+        });
+        await ctx.sync().catch(() => {});
+        const out = [];
+        comments.items.forEach((c, i) => {
+          if (!args.include_resolved && c.resolved) return;
+          let on = null;
+          try {
+            on = places[i]?.text ?? null;
+          } catch { /* not loaded */ }
+          const index = on === null ? -1 : all.items.findIndex((p) => p.text === on);
+          out.push({
+            id: String(c.id),
+            text: c.content,
+            author: c.authorName,
+            resolved: Boolean(c.resolved),
+            on: on === null ? null : clip(on, 120),
+            anchor: index === -1 ? null : wordAnchor(index, on),
+          });
+        });
+        return { comments: out };
+      });
+    },
+
+    async "word.list_styles"() {
+      return run(async (ctx) => {
+        const styles = ctx.document.getStyles();
+        styles.load("items/nameLocal,items/type");
+        await ctx.sync();
+        return { styles: styles.items.map((s) => ({ name: s.nameLocal, type: s.type })) };
+      });
+    },
+
+    /** Word has no API that renders a page as an image, in any version. */
+    async "word.capture_page"() {
+      throw new HostError(CODES.UNSUPPORTED, UNAVAILABLE["word.capture_page"]);
+    },
+
+    async "word.insert_ooxml"(args = {}) {
+      if (!args.ooxml) throw new HostError(CODES.INVALID, "ooxml is required");
+      // A bare fragment is the normal case here, and is wrapped before Word sees it.
+      const { xml, wrapped, styled } = asOoxmlPackage(args.ooxml);
+      const replacing = args.location === "replace";
+      return run(async (ctx) => {
+        const target = replacing ? ctx.document.getSelection() : ctx.document.body;
+        if (typeof target.insertOoxml !== "function") {
+          throw new HostError(CODES.UNSUPPORTED, "this Word build cannot insert OOXML fragments");
+        }
+        // Where it lands, before it lands: at the end that is the document's current length;
+        // "in place of the selection" with nothing selected goes in at the cursor, which is
+        // not where the model thought it went (seen live, 2026-12-01).
+        const before = await paragraphCount(ctx);
+        const at = replacing ? await selectionParagraph(ctx) : null;
+        target.insertOoxml(xml, replacing ? "Replace" : "End");
+        await ctx.sync();
+        const placed = landedAt(replacing ? at.index : before);
+        const notes = [];
+        if (wrapped) notes.push("The fragment was wrapped in a flat OPC package: Word's insertOoxml takes a package, not a bare fragment.");
+        if (styled) {
+          const many = styled !== 1;
+          notes.push(`Its ${many ? `${styled} paragraphs were` : "paragraph was"} given ${many ? "styles" : "a style"} of ${many ? "their" : "its"} own — Normal, or List Paragraph for a list item — so ${many ? "none of them takes" : "it does not take"} the style of the paragraph above.`);
+        }
+        if (replacing && !at.selected) notes.push(`Nothing was selected, so the XML went in at the cursor: ${placed.where}.`);
+        return {
+          inserted: String(args.ooxml).length,
+          location: args.location ?? "end",
+          wrapped,
+          ...(wrapped ? { styled } : {}),
+          ...placed,
+          ...(notes.length ? { note: notes.join(" ") } : {}),
+        };
+      });
+    },
+
+    async "word.read_document_stats"() {
+      return run(async (ctx) => {
+        const body = ctx.document.body;
+        const paragraphs = body.paragraphs;
+        paragraphs.load("items/text,items/style");
+        const tables = body.tables;
+        tables.load("items");
+        await ctx.sync();
+        const all = paragraphs.items.map(paragraphInfo);
+        return {
+          paragraphs: all.length,
+          words: all.reduce((n, p) => n + (p.text.trim() ? p.text.trim().split(/\s+/).length : 0), 0),
+          headings: all.filter((p) => /^Heading/i.test(p.style)).length,
+          tables: tables.items.length,
+        };
+      });
+    },
+
+    async "word.insert_page_break"() {
+      return run(async (ctx) => {
+        const body = ctx.document.body;
+        // insertBreak is the real API; the form-feed paragraph is the fallback for
+        // builds without it (and for the test fake).
+        if (typeof body.insertBreak === "function") body.insertBreak("Page", "End");
+        else body.insertParagraph("\f", "End");
+        await ctx.sync();
+        return { page_break: true };
+      });
+    },
+
+    async "word.read_tables"(args = {}) {
+      return run(async (ctx) => {
+        const tables = ctx.document.body.tables;
+        tables.load("items");
+        await ctx.sync();
+        const out = [];
+        for (const [i, table] of tables.items.entries()) {
+          if (args.index !== undefined && args.index !== i) continue;
+          table.load(["rowCount", "values"]);
+          await ctx.sync();
+          const values = table.values ?? [];
+          out.push({ index: i, rows: table.rowCount ?? values.length, cols: values[0]?.length ?? 0, values });
+        }
+        return { tables: out };
+      });
+    },
+
+    async "word.insert_toc"(args = {}) {
+      return run(async (ctx) => {
+        // A table of contents is a field: there is no insertToc in Office.js. \o "1-3"
+        // takes headings 1 to 3, \h makes the entries links, \n drops the page numbers.
+        const pageNumbers = args.include_page_numbers !== false;
+        const start = ctx.document.body.getRange("Start");
+        if (typeof start.insertField !== "function") {
+          throw new HostError(CODES.UNSUPPORTED, "a table of contents needs WordApi 1.5 (Range.insertField)");
+        }
+        // In a paragraph of its own: inserted inline at the start of the body, the field's
+        // end lands in the document's first paragraph, which is then part of the TOC — Word
+        // will not delete it on its own (GeneralException, seen live 2026-12-01).
+        const holder = ctx.document.body.insertParagraph("", "Start");
+        holder.styleBuiltIn = "Normal"; // not the heading it was put above, or it lists itself
+        holder.getRange("Start").insertField("Start", "TOC", `\\o "1-3" \\h${pageNumbers ? "" : " \\n"}`, false);
+        await ctx.sync();
+        return { toc: true, page_numbers: pageNumbers };
+      });
+    },
+
+    async "word.read_fields"(args = {}) {
+      return run(async (ctx) => {
+        const fields = ctx.document.body.fields;
+        if (!fields) throw new HostError(CODES.UNSUPPORTED, "fields need WordApi 1.5");
+        // A field's result is a range, not a string: ask for its text.
+        fields.load("items/code,items/result/text");
+        await ctx.sync();
+        return {
+          fields: fields.items.slice(0, 100).map((f, index) => ({
+            index,
+            code: f.code,
+            result: String((typeof f.result === "string" ? f.result : f.result?.text) ?? "").slice(0, 200),
+          })),
+        };
+      });
+    },
+
+    async "word.insert_hyperlink"(args = {}) {
+      return run(async (ctx) => {
+        const body = ctx.document.body;
+        const paragraph = body.insertParagraph("", "End");
+        // A link is a property of a range, not a method: there is no insertHyperlink.
+        const range = paragraph.insertText(args.text ?? "", "End");
+        range.hyperlink = args.url ?? "";
+        await ctx.sync();
+        return { text: args.text, url: args.url };
+      });
+    },
+
+    async "word.get_ooxml"(args = {}) {
+      return run(async (ctx) => {
+        const target = args.target === "selection" ? ctx.document.getSelection() : ctx.document.body;
+        if (typeof target.getOoxml !== "function") throw new HostError(CODES.UNSUPPORTED, "getOoxml is not available in this Word build");
+        const result = target.getOoxml();
+        try {
+          await ctx.sync();
+        } catch (err) {
+          if (args.target === "selection") throw new HostError(CODES.INVALID, "nothing is selected, so there is no XML to read; select some text or use target \"body\"");
+          throw err;
+        }
+        const ooxml = result.value ?? result;
+        return { target: args.target ?? "body", length: String(ooxml).length, ooxml: String(ooxml).slice(0, 20000) };
+      });
+    },
+
+    async "word.insert_text"(args = {}) {
+      const where = args.location ?? "end";
+      const location = { start: "Start", end: "End", after_selection: "After", before_selection: "Before" }[where];
+      return run(async (ctx) => {
+        // At the start or end of the document the text is a paragraph of its own; text
+        // run straight into the first heading ("DRAFTQuarterly review") is never meant.
+        const whole = where === "start" || where === "end";
+        const before = await paragraphCount(ctx);
+        const at = whole ? null : await selectionParagraph(ctx);
+        const range = whole ? ctx.document.body.insertParagraph(args.text ?? "", location) : ctx.document.getSelection().insertText(args.text ?? "", location);
+        if (args.style) range.style = args.style;
+        await ctx.sync();
+        const index = whole ? (where === "start" ? 0 : before) : Math.max(0, (at?.index ?? 0) + (where === "after_selection" ? 1 : 0));
+        return { inserted: clip(args.text, 80), location: where, as: whole ? "paragraph" : "text", ...landedAt(index) };
+      });
+    },
+
+    async "word.append_paragraphs"(args = {}) {
+      const items = args.paragraphs ?? [];
+      return run(async (ctx) => {
+        const body = ctx.document.body;
+        const before = await paragraphCount(ctx);
+        let last = null;
+        for (const text of items) {
+          last = body.insertParagraph(text, "End");
+          if (args.style) last.style = args.style;
+        }
+        await ctx.sync();
+        return { appended: items.length, style: args.style ?? null, ...(items.length ? landedAt(before) : {}) };
+      });
+    },
+
+    async "word.replace_paragraph"(args = {}) {
+      const keepStyle = args.keep_style !== false;
+      return run(async (ctx) => {
+        const paragraphs = ctx.document.body.paragraphs;
+        paragraphs.load("items/text,items/style");
+        await ctx.sync();
+        const target = paragraphs.items[args.index];
+        if (!target) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index}`);
+        const before = { text: target.text, style: target.style };
+        // What makes a paragraph look the way it does besides its style (docs/08 §4.2):
+        // where it sits on the line, and its place in a list. Replacing the text can
+        // reset any of the three.
+        const shape = keepStyle ? await shapeOf(ctx, target) : null;
+        const range = target.insertText(args.text ?? "", "Replace");
+        if (keepStyle) range.style = before.style;
+        await ctx.sync();
+        let lost = [];
+        if (keepStyle) {
+          // Put back what moved, then look again: a silent reset is the classic Word bug.
+          lost = await restoreShape(ctx, target, { style: before.style, ...shape });
+          if (lost.length) lost = await restoreShape(ctx, target, { style: before.style, ...shape });
+        }
+        return {
+          index: args.index,
+          before,
+          anchor: wordAnchor(args.index, args.text ?? ""),
+          // The text is in; saying "failed" would be untrue and would lose the undo. But
+          // the person has to know the paragraph no longer looks as it did.
+          ...(lost.length ? { note: `Word changed this paragraph's ${lost.join(" and ")} when its text was replaced, and would not take ${lost.length === 1 ? "it" : "them"} back. Check paragraph ${args.index + 1}.` } : {}),
+        };
+      });
+    },
+
+    async "word.replace_selection"(args = {}) {
+      return run(async (ctx) => {
+        const sel = ctx.document.getSelection();
+        sel.load("text");
+        await ctx.sync();
+        const before = sel.text;
+        const range = sel.insertText(args.text ?? "", "Replace");
+        await ctx.sync();
+        return { before: clip(before, 200), after: clip(args.text, 200), anchor: wordAnchor(0, args.text ?? "") };
+      });
+    },
+
+    async "word.search_replace"(args = {}) {
+      return run(async (ctx) => {
+        const body = ctx.document.body;
+        const results = body.search(args.query, { matchCase: false, matchWholeWord: false });
+        results.load("items/text");
+        await ctx.sync();
+        const matches = results.items;
+        if (!matches.length) return { replaced: 0, query: args.query };
+        const targets = args.all ? matches : [matches[0]];
+        for (const r of targets) r.insertText(args.replace ?? "", "Replace");
+        await ctx.sync();
+        return { replaced: targets.length, query: args.query, replacement: args.replace };
+      });
+    },
+
+    async "word.apply_style"(args = {}) {
+      return run(async (ctx) => {
+        let target;
+        if (args.target === "paragraph") {
+          const paragraphs = ctx.document.body.paragraphs;
+          paragraphs.load("items/style");
+          await ctx.sync();
+          target = paragraphs.items[args.index ?? 0];
+          if (!target) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index}`);
+        } else {
+          target = ctx.document.getSelection();
+        }
+        target.style = args.style;
+        await ctx.sync();
+        return { style: args.style, target: args.target ?? "selection" };
+      });
+    },
+
+    /**
+     * A style's own font, changed once for every paragraph using it (WordApi 1.5): recolouring
+     * each heading does not recolour the style, which is why palettes were lost (2026-12-01).
+     */
+    async "word.set_style_format"(args = {}) {
+      const name = String(args.style ?? "").trim();
+      if (!name) throw new HostError(CODES.INVALID, "style is required: a name from list_styles, e.g. \"Heading 1\"");
+      const colour = hexColour(args.color, "color");
+      const size = args.size === undefined || args.size === null ? undefined : Number(args.size);
+      if (size !== undefined && !(size > 0 && size <= 400)) {
+        throw new HostError(CODES.INVALID, `size is a font size in points (1–400), and ${JSON.stringify(args.size)} is not`);
+      }
+      const bold = args.bold === undefined || args.bold === null ? undefined : Boolean(args.bold);
+      const italic = args.italic === undefined || args.italic === null ? undefined : Boolean(args.italic);
+      const fontName = args.font === undefined || args.font === null ? undefined : String(args.font).trim();
+      if (fontName !== undefined && !fontName) throw new HostError(CODES.INVALID, "font is a font name, e.g. \"Calibri\"");
+      if ([colour, size, bold, italic, fontName].every((v) => v === undefined)) {
+        throw new HostError(CODES.INVALID, "set_style_format needs something to change: color, size, bold, italic or font");
+      }
+      return run(async (ctx) => {
+        const style = await styleNamed(ctx, name);
+        const font = style.font;
+        font.load("color,size,bold,italic,name");
+        await ctx.sync();
+        const before = { color: font.color ?? null, size: font.size ?? null, bold: font.bold ?? null, italic: font.italic ?? null, font: font.name ?? null };
+        if (colour !== undefined) font.color = colour;
+        if (size !== undefined) font.size = size;
+        if (bold !== undefined) font.bold = bold;
+        if (italic !== undefined) font.italic = italic;
+        if (fontName !== undefined) font.name = fontName;
+        await ctx.sync();
+        const changed = [
+          colour !== undefined ? "colour" : null,
+          size !== undefined ? "size" : null,
+          bold !== undefined ? "bold" : null,
+          italic !== undefined ? "italic" : null,
+          fontName !== undefined ? "font" : null,
+        ].filter(Boolean);
+        return {
+          style: style.nameLocal,
+          changed,
+          before,
+          ...(colour !== undefined ? { color: colour } : {}),
+          ...(size !== undefined ? { size } : {}),
+          ...(bold !== undefined ? { bold } : {}),
+          ...(italic !== undefined ? { italic } : {}),
+          ...(fontName !== undefined ? { font: fontName } : {}),
+          note: `Every paragraph using “${style.nameLocal}” now has ${changed.join(", ")} set on the style itself; there is nothing to recolour paragraph by paragraph.`,
+        };
+      });
+    },
+
+    async "word.insert_table"(args = {}) {
+      const rows = Number(args.rows ?? 1);
+      const cols = Number(args.cols ?? 1);
+      return run(async (ctx) => {
+        const values = args.cells ?? Array.from({ length: rows }, () => Array(cols).fill(""));
+        // A table goes in at the end of the body: the paragraph index is where it starts, so
+        // "at the start of the document" is said in words rather than left to be discovered
+        // by reading the document back (seen live, 2026-12-01).
+        const before = await paragraphCount(ctx);
+        const table = ctx.document.body.insertTable(rows, cols, "End", values);
+        if (args.style) table.style = args.style;
+        await ctx.sync();
+        return { rows, cols, style: args.style ?? null, ...landedAt(before) };
+      });
+    },
+
+    async "word.insert_comment"(args = {}) {
+      return run(async (ctx) => {
+        const sel = ctx.document.getSelection();
+        const comment = sel.insertComment(args.text ?? "");
+        comment.load("id");
+        await ctx.sync();
+        return { comment_id: String(comment.id), text: clip(args.text, 80) };
+      });
+    },
+
+    /** Remove a comment: by its id, or (to undo one just added) by its text. */
+    async "word.delete_comment"(args = {}) {
+      return run(async (ctx) => {
+        const comments = ctx.document.body.getComments();
+        comments.load("items/id,items/content");
+        await ctx.sync();
+        const matches = comments.items.filter((c) => (args.comment_id ? String(c.id) === String(args.comment_id) : c.content === args.text));
+        const target = matches.at(-1);
+        if (!target) throw new HostError(CODES.INVALID, "there is no such comment");
+        target.delete();
+        await ctx.sync();
+        return { deleted: true, comment_id: String(target.id) };
+      });
+    },
+
+    async "word.reply_comment"(args = {}) {
+      return run(async (ctx) => {
+        const comments = ctx.document.body.getComments();
+        comments.load("items/id");
+        await ctx.sync();
+        const target = comments.items.find((c) => String(c.id) === String(args.comment_id));
+        if (!target) throw new HostError(CODES.INVALID, `there is no comment ${args.comment_id}`);
+        target.reply(args.text ?? "");
+        if (args.resolve) target.resolved = true;
+        await ctx.sync();
+        return { comment_id: String(args.comment_id), replied: true, resolved: Boolean(args.resolve) };
+      });
+    },
+
+    async "word.read_headers_footers"() {
+      return run(async (ctx) => ({ sections: await edgesOf(ctx) }));
+    },
+
+    async "word.update_headers_footers"(args = {}) {
+      // per_section is what an undo sends: each section's header and footer as they
+      // were, as OOXML, so a page-number field comes back as a field.
+      const perSection = Array.isArray(args.per_section) ? args.per_section : null;
+      if (args.header === undefined && args.footer === undefined && !perSection) {
+        throw new HostError(CODES.INVALID, "update_headers_footers needs a header, a footer, or both");
+      }
+      return run(async (ctx) => {
+        const sections = await sectionsOf(ctx, args.section);
+        for (const { section, index } of sections) {
+          if (perSection) {
+            const was = perSection.find((s) => s.section === index);
+            if (was?.header_ooxml !== undefined) section.getHeader("Primary").insertOoxml(was.header_ooxml, "Replace");
+            if (was?.footer_ooxml !== undefined) section.getFooter("Primary").insertOoxml(was.footer_ooxml, "Replace");
+            continue;
+          }
+          if (args.header !== undefined) section.getHeader("Primary").insertText(String(args.header), "Replace");
+          if (args.footer !== undefined) section.getFooter("Primary").insertText(String(args.footer), "Replace");
+        }
+        await ctx.sync();
+        return { sections: sections.map((s) => s.index), header: args.header ?? null, footer: args.footer ?? null };
+      });
+    },
+
+    async "word.set_table_cell"(args = {}) {
+      // Checked before Office sees anything: a colour Word would refuse is the model's typo,
+      // and the message says the shape to use (fill is cell shading, not a font colour).
+      const fill = hexColour(args.fill, "fill");
+      const textColor = hexColour(args.text_color, "text_color");
+      const formatting = fill !== undefined || textColor !== undefined || args.bold !== undefined;
+      return run(async (ctx) => {
+        const { table, rows, cols } = await tableAt(ctx, args.table);
+        if (!(args.row >= 0 && args.row < rows) || !(args.col >= 0 && args.col < cols)) {
+          throw new HostError(CODES.BOUNDS, `table ${args.table + 1} has ${rows} rows and ${cols} columns; there is no row ${args.row + 1}, column ${args.col + 1}`);
+        }
+        const cell = table.getCell(args.row, args.col);
+        cell.load("value,shadingColor");
+        if (formatting) cell.body.font.load("color,bold");
+        await ctx.sync();
+        const before = cell.value;
+        // Shading is the cell's own property; the text's colour and weight are the font's.
+        // Two cell colours, not a whole table rebuilt to recolour them (seen live, 2026-12-01).
+        cell.value = String(args.text ?? "");
+        if (fill !== undefined) cell.shadingColor = fill;
+        if (textColor !== undefined) cell.body.font.color = textColor;
+        if (args.bold !== undefined) cell.body.font.bold = Boolean(args.bold);
+        await ctx.sync();
+        return {
+          table: args.table,
+          row: args.row,
+          col: args.col,
+          before,
+          text: String(args.text ?? ""),
+          ...(fill !== undefined ? { fill } : {}),
+          ...(textColor !== undefined ? { text_color: textColor } : {}),
+          ...(args.bold !== undefined ? { bold: Boolean(args.bold) } : {}),
+          changed: ["text", ...(fill !== undefined ? ["fill"] : []), ...(textColor !== undefined ? ["text colour"] : []), ...(args.bold !== undefined ? ["bold"] : [])],
+        };
+      });
+    },
+
+    async "word.add_table_row"(args = {}) {
+      return run(async (ctx) => {
+        const { table, rows, cols } = await tableAt(ctx, args.table);
+        const given = (args.values ?? []).map((v) => String(v ?? ""));
+        if (given.length > cols) throw new HostError(CODES.INVALID, `table ${args.table + 1} has ${cols} columns; ${given.length} values were given`);
+        const values = [[...given, ...Array(cols - given.length).fill("")]];
+        const at = Number.isInteger(args.index) && args.index < rows ? Math.max(0, args.index) : rows;
+        if (at >= rows) table.addRows("End", 1, values);
+        else {
+          table.rows.load("items");
+          await ctx.sync();
+          table.rows.items[at].insertRows("Before", 1, values);
+        }
+        await ctx.sync();
+        return { table: args.table, index: at, rows: rows + 1, values: values[0] };
+      });
+    },
+
+    async "word.delete_table_row"(args = {}) {
+      return run(async (ctx) => {
+        const { table, rows, values } = await tableAt(ctx, args.table);
+        if (!(args.index >= 0 && args.index < rows)) throw new HostError(CODES.BOUNDS, `table ${args.table + 1} has ${rows} rows; there is no row ${args.index + 1}`);
+        if (rows === 1) throw new HostError(CODES.INVALID, "that is the table's only row; deleting it would delete the table");
+        table.deleteRows(args.index, 1);
+        await ctx.sync();
+        return { table: args.table, index: args.index, rows: rows - 1, deleted: values[args.index] };
+      });
+    },
+
+    async "word.insert_list"(args = {}) {
+      const items = (args.items ?? []).map((t) => String(t ?? "")).filter((t) => t.trim());
+      if (!items.length) throw new HostError(CODES.INVALID, "insert_list needs at least one item");
+      const numbered = args.style === "number";
+      const where = args.location ?? "end";
+      return run(async (ctx) => {
+        const body = ctx.document.body;
+        // Where the first item will be, read before it is written: an index the model can
+        // quote back, instead of having to read the document to find its own list.
+        const before = await paragraphCount(ctx);
+        const at = where === "after_selection" ? await selectionParagraph(ctx) : null;
+        // The first item where asked, each next one after the one before: the order holds
+        // wherever the list goes.
+        const first =
+          where === "start" ? body.insertParagraph(items[0], "Start")
+          : where === "after_selection" ? ctx.document.getSelection().insertParagraph(items[0], "After")
+          : body.insertParagraph(items[0], "End");
+        const made = [first];
+        for (const text of items.slice(1)) made.push(made[made.length - 1].insertParagraph(text, "After"));
+        try {
+          // A real list, not a style: Word.BuiltInStyleName has no "ListBullet"/"ListNumber"
+          // (real Word answers InvalidArgument), and a list style's name is translated.
+          // Written after the last item of a list, the new paragraphs join that list, and
+          // startNewList refuses a paragraph already in one (GeneralException, seen live).
+          for (const paragraph of made) paragraph.load("isListItem");
+          await ctx.sync();
+          for (const paragraph of made) if (paragraph.isListItem) paragraph.detachFromList();
+          const list = first.startNewList();
+          list.load("id");
+          await ctx.sync();
+          if (numbered) list.setLevelNumbering(0, "Arabic", [0, "."]);
+          else list.setLevelBullet(0, "Solid");
+          for (const paragraph of made.slice(1)) paragraph.attachToList(list.id, 0);
+          await ctx.sync();
+        } catch (err) {
+          // Office.js applies a batch up to the call that fails: take back the items already
+          // written, or a "failed" call leaves half a list in the document.
+          for (const paragraph of made) paragraph.delete();
+          await ctx.sync().catch(() => {});
+          throw err;
+        }
+        return { items: items.length, style: numbered ? "number" : "bullet", location: where, ...landedAt(where === "start" ? 0 : where === "end" ? before : Math.max(0, (at?.index ?? 0) + 1)) };
+      });
+    },
+
+    async "word.insert_field"(args = {}) {
+      const type = FIELD_TYPES[args.field];
+      if (!type) throw new HostError(CODES.INVALID, `“${args.field}” is not a field this add-in inserts; use one of ${Object.keys(FIELD_TYPES).join(", ")}`);
+      const where = args.location ?? "selection";
+      return run(async (ctx) => {
+        if (where === "selection") ctx.document.getSelection().insertField("End", type, "", true);
+        else if (where === "start" || where === "end") ctx.document.body.getRange(where === "start" ? "Start" : "End").insertField(where === "start" ? "Start" : "End", type, "", true);
+        else {
+          const [{ section }] = await sectionsOf(ctx, args.section ?? 0);
+          const edge = where === "header" ? section.getHeader("Primary") : section.getFooter("Primary");
+          edge.getRange("End").insertField("End", type, "", true);
+        }
+        await ctx.sync();
+        return { field: args.field, location: where };
+      });
+    },
+
+    async "word.insert_image"(args = {}) {
+      const base64 = String(args.base64 ?? "").replace(/^data:[^;]+;base64,/, "");
+      if (!base64) throw new HostError(CODES.INVALID, "insert_image needs a picture: `attachment` (one the user attached) or `base64`");
+      const where = args.location ?? "end";
+      return run(async (ctx) => {
+        const picture =
+          where === "after_selection"
+            ? ctx.document.getSelection().insertInlinePictureFromBase64(base64, "After")
+            : ctx.document.body.insertInlinePictureFromBase64(base64, where === "start" ? "Start" : "End");
+        if (args.width || args.height) {
+          // One of the two: Word keeps the proportions (lockAspectRatio is on by default).
+          if (args.width) picture.width = Number(args.width);
+          if (args.height) picture.height = Number(args.height);
+        }
+        if (args.alt_text) picture.altTextDescription = String(args.alt_text);
+        await ctx.sync();
+        return { inserted: "picture", location: where, width: args.width ?? null, height: args.height ?? null };
+      });
+    },
+
+    async "word.resolve_comment"(args = {}) {
+      return run(async (ctx) => {
+        const comments = ctx.document.body.getComments();
+        comments.load("items/id,items/resolved");
+        await ctx.sync();
+        const target = comments.items.find((c) => String(c.id) === String(args.comment_id));
+        if (!target) throw new HostError(CODES.INVALID, `there is no comment ${args.comment_id}`);
+        const before = Boolean(target.resolved);
+        target.resolved = args.resolved !== false;
+        await ctx.sync();
+        return { comment_id: String(args.comment_id), resolved: args.resolved !== false, before };
+      });
+    },
+
+    async "word.set_page_setup"(args = {}) {
+      const orientation = args.orientation ? { portrait: "Portrait", landscape: "Landscape" }[args.orientation] : null;
+      const paper = args.paper_size ? PAPER[args.paper_size] : null;
+      if (args.orientation && !orientation) throw new HostError(CODES.INVALID, "orientation is portrait or landscape");
+      if (args.paper_size && !paper) throw new HostError(CODES.INVALID, `paper_size is one of ${Object.keys(PAPER).join(", ")}`);
+      const margins = args.margins ?? {};
+      for (const [side, value] of Object.entries(margins)) {
+        if (!MARGIN[side] || !(Number(value) >= 0 && Number(value) <= 720)) throw new HostError(CODES.INVALID, `margin ${side}: ${value} — margins are top, bottom, left, right, in points from 0 to 720`);
+      }
+      // An undo sends each section's settings back as they were.
+      const perSection = Array.isArray(args.per_section) ? args.per_section : null;
+      if (!orientation && !paper && !Object.keys(margins).length && !perSection) throw new HostError(CODES.INVALID, "set_page_setup needs an orientation, a paper size or margins");
+      return run(async (ctx) => {
+        const sections = await sectionsOf(ctx, args.section);
+        for (const { section, index } of sections) {
+          const setup = section.pageSetup;
+          const want = perSection?.find((s) => s.section === index);
+          if (perSection && !want) continue;
+          const o = want ? want.orientation : orientation;
+          const p = want ? want.paper_size : paper;
+          // Orientation first: turning the page swaps its width and height.
+          if (o) setup.orientation = o;
+          if (p && p !== "Custom") setup.paperSize = p;
+          for (const [side, value] of Object.entries(want ? want.margins : margins)) setup[MARGIN[side]] = Number(value);
+        }
+        await ctx.sync();
+        return { sections: sections.map((s) => s.index), orientation: args.orientation ?? null, paper_size: args.paper_size ?? null, margins: Object.keys(margins).length ? margins : null };
+      });
+    },
+
+    async "word.delete_range"(args = {}) {
+      return run(async (ctx) => {
+        if (args.target === "paragraph") {
+          const paragraphs = ctx.document.body.paragraphs;
+          paragraphs.load("items/text");
+          await ctx.sync();
+          const p = paragraphs.items[args.index];
+          if (!p) throw new HostError(CODES.BOUNDS, `there is no paragraph ${Number(args.index) + 1}; the document has ${paragraphs.items.length}`);
+          const text = p.text;
+          try {
+            p.delete();
+            await ctx.sync();
+          } catch (err) {
+            // Word refuses, with a bare GeneralException, to delete a paragraph that belongs
+            // to something bigger — a table of contents above all (seen live, 2026-12-01).
+            if (!/GeneralException/i.test(String(err?.code ?? err?.message ?? err))) throw err;
+            throw new HostError(CODES.INVALID, `Word would not delete paragraph ${Number(args.index) + 1} (“${clip(text, 60)}”). It is most likely part of a table of contents, a field's result or a locked content control, which Word only removes as a whole; read the paragraphs around it to see what it belongs to.`);
+          }
+          return { deleted: "paragraph", index: args.index, text: clip(text, 120) };
+        }
+        const selection = ctx.document.getSelection();
+        selection.load("text");
+        await ctx.sync();
+        if (!selection.text) throw new HostError(CODES.NO_SELECTION, "nothing is selected, so there is nothing to delete");
+        const text = selection.text;
+        selection.delete();
+        await ctx.sync();
+        return { deleted: "selection", text: clip(text, 120) };
+      });
+    },
+
+    async "word.list_tracked_changes"(args = {}) {
+      const max = Math.min(Number(args.max ?? 100), 300);
+      return run(async (ctx) => {
+        const changes = trackedChanges(ctx);
+        changes.load("items/type,items/text,items/author,items/date");
+        await ctx.sync();
+        const items = changes.items ?? [];
+        return {
+          count: items.length,
+          changes: items.slice(0, max).map((c, index) => ({
+            index,
+            type: String(c.type ?? "").toLowerCase(), // added | deleted | formatted
+            text: clip(c.text ?? "", 240),
+            author: c.author ?? null,
+            date: c.date ? new Date(c.date).toISOString() : null,
+          })),
+          truncated: items.length > max,
+        };
+      });
+    },
+
+    async "word.accept_tracked_changes"(args = {}) {
+      return resolveTracked(args, "accept");
+    },
+
+    async "word.reject_tracked_changes"(args = {}) {
+      return resolveTracked(args, "reject");
+    },
+
+    async "word.set_track_changes"(args = {}) {
+      const mode = { off: "Off", trackAll: "TrackAll", trackMineOnly: "TrackMineOnly" }[args.mode ?? "off"] ?? "Off";
+      return run(async (ctx) => {
+        const doc = ctx.document;
+        doc.load("changeTrackingMode");
+        await ctx.sync();
+        const before = doc.changeTrackingMode;
+        doc.changeTrackingMode = mode;
+        await ctx.sync();
+        return { mode, before };
+      });
+    },
+
+    // ── power-user & audit verbs beyond standard Office add-ins
+
+    async "word.format_paragraph"(args = {}) {
+      const color = args.color ? normaliseColour(args.color, "color") : null;
+      return run(async (ctx) => {
+        let target;
+        if (args.target === "selection") {
+          target = ctx.document.getSelection();
+        } else {
+          const paragraphs = ctx.document.body.paragraphs;
+          paragraphs.load("items");
+          await ctx.sync();
+          target = paragraphs.items[args.index ?? 0];
+          if (!target) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index ?? 0}`);
+        }
+        const font = target.font;
+        if (typeof args.bold === "boolean") font.bold = args.bold;
+        if (typeof args.italic === "boolean") font.italic = args.italic;
+        if (typeof args.underline === "boolean") font.underline = args.underline ? "Single" : "None";
+        if (args.font) font.name = String(args.font);
+        if (typeof args.size === "number") font.size = args.size;
+        if (color) font.color = color;
+        if (args.highlight) font.highlightColor = String(args.highlight);
+        if (args.target !== "selection") {
+          if (args.align) target.alignment = args.align;
+          if (typeof args.space_before === "number") target.spaceBefore = args.space_before;
+          if (typeof args.space_after === "number") target.spaceAfter = args.space_after;
+          if (typeof args.line_spacing === "number") target.lineSpacing = args.line_spacing;
+        }
+        await ctx.sync();
+        return { ok: true, target: args.target === "selection" ? "selection" : `¶${args.index ?? 0}` };
+      });
+    },
+
+    async "word.insert_heading"(args = {}) {
+      const level = Math.max(1, Math.min(6, Number(args.level ?? 1)));
+      const styleName = `Heading ${level}`;
+      return run(async (ctx) => {
+        const loc = args.location ?? "end";
+        let para;
+        if (loc === "start") {
+          para = ctx.document.body.insertParagraph(String(args.text), "Start");
+        } else if (loc === "after_selection") {
+          para = ctx.document.getSelection().insertParagraph(String(args.text), "After");
+        } else if (loc === "before_paragraph" || loc === "after_paragraph") {
+          const paragraphs = ctx.document.body.paragraphs;
+          paragraphs.load("items");
+          await ctx.sync();
+          const anchor = paragraphs.items[args.index ?? 0];
+          if (!anchor) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index ?? 0}`);
+          para = anchor.insertParagraph(String(args.text), loc === "before_paragraph" ? "Before" : "After");
+        } else {
+          para = ctx.document.body.insertParagraph(String(args.text), "End");
+        }
+        para.style = styleName;
+        await ctx.sync();
+        return { ok: true, heading: styleName, text: clip(args.text, 80) };
+      });
+    },
+
+    async "word.insert_section_break"(args = {}) {
+      return run(async (ctx) => {
+        const type = args.kind === "continuous" ? "Continuous" : "Next";
+        ctx.document.body.insertBreak(type === "Continuous" ? "SectionContinuous" : "SectionNext", "End");
+        await ctx.sync();
+        return { ok: true, kind: args.kind ?? "next_page" };
+      });
+    },
+
+    async "word.add_footnote"(args = {}) {
+      return run(async (ctx) => {
+        let range;
+        if (Number.isInteger(args.index)) {
+          const paragraphs = ctx.document.body.paragraphs;
+          paragraphs.load("items");
+          await ctx.sync();
+          const p = paragraphs.items[args.index];
+          if (!p) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index}`);
+          range = p.getRange("End");
+        } else {
+          range = ctx.document.getSelection();
+        }
+        if (typeof range.insertFootnote !== "function") {
+          throw new HostError(CODES.UNSUPPORTED, "footnotes require WordApi 1.5");
+        }
+        range.insertFootnote(String(args.text));
+        await ctx.sync();
+        return { ok: true, text: clip(args.text, 80) };
+      });
+    },
+
+    async "word.list_footnotes"() {
+      return run(async (ctx) => {
+        const footnotes = ctx.document.body.footnotes;
+        if (!footnotes) throw new HostError(CODES.UNSUPPORTED, "listing footnotes requires WordApi 1.5");
+        footnotes.load("items/body/text");
+        await ctx.sync();
+        return {
+          footnotes: footnotes.items.map((fn, i) => ({ index: i, text: String(fn.body?.text ?? "").trim() })),
+        };
+      });
+    },
+
+    async "word.add_bookmark"(args = {}) {
+      const name = String(args.name ?? "").replace(/[^A-Za-z0-9_]/g, "_");
+      if (!name || !/^[A-Za-z]/.test(name)) throw new HostError(CODES.INVALID, "bookmark name must start with a letter and contain letters, numbers or underscores");
+      return run(async (ctx) => {
+        let range;
+        if (Number.isInteger(args.index)) {
+          const paragraphs = ctx.document.body.paragraphs;
+          paragraphs.load("items");
+          await ctx.sync();
+          const p = paragraphs.items[args.index];
+          if (!p) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index}`);
+          range = p.getRange("Whole");
+        } else {
+          range = ctx.document.getSelection();
+        }
+        range.insertBookmark(name);
+        await ctx.sync();
+        return { ok: true, name };
+      });
+    },
+
+    async "word.list_bookmarks"() {
+      return run(async (ctx) => {
+        const res = ctx.document.body.getBookmarks(true, true);
+        await ctx.sync();
+        return { bookmarks: res.value ?? [] };
+      });
+    },
+
+    async "word.style_table"(args = {}) {
+      const headerFill = args.header_fill ? normaliseColour(args.header_fill, "header_fill") : null;
+      const headerTextColor = args.header_text_color ? normaliseColour(args.header_text_color, "header_text_color") : null;
+      const bandFill = args.band_fill ? normaliseColour(args.band_fill, "band_fill") : null;
+      const textColor = args.text_color ? normaliseColour(args.text_color, "text_color") : null;
+      return run(async (ctx) => {
+        const { table, rows, cols } = await tableAt(ctx, args.table ?? 0);
+        if (args.style) table.style = String(args.style);
+        const tableRows = table.rows;
+        tableRows.load("items");
+        await ctx.sync();
+        for (let r = 0; r < tableRows.items.length; r += 1) {
+          const cells = tableRows.items[r].cells;
+          cells.load("items");
+          await ctx.sync();
+          const isHeader = r === 0;
+          const isBanded = !isHeader && r % 2 === 0;
+          for (const cell of cells.items) {
+            if (isHeader) {
+              if (headerFill) cell.shadingColor = headerFill;
+              if (headerTextColor) cell.body.font.color = headerTextColor;
+              if (args.header_bold !== false && (headerFill || headerTextColor || args.header_bold === true)) cell.body.font.bold = true;
+            } else {
+              if (bandFill && isBanded) cell.shadingColor = bandFill;
+              if (textColor) cell.body.font.color = textColor;
+            }
+          }
+        }
+        await ctx.sync();
+        return { ok: true, table: args.table ?? 0, rows, cols };
+      });
+    },
+
+    async "word.document_audit"() {
+      const PLACEHOLDER = /\b(TODO|TBD|TBA|FIXME|XXX)\b|\[(?:INSERT|TBD|TODO)[^\]]*\]/i;
+      return run(async (ctx) => {
+        const paragraphs = ctx.document.body.paragraphs;
+        paragraphs.load("items/text,items/style");
+        await ctx.sync();
+        const headingSkips = [];
+        const placeholders = [];
+        const longSentences = [];
+        let emptyParagraphs = 0;
+        let lastHeadingLevel = 0;
+        let words = 0;
+
+        paragraphs.items.forEach((p, idx) => {
+          const text = String(p.text ?? "").trim();
+          const style = String(p.style ?? "");
+          if (!text) {
+            emptyParagraphs += 1;
+            return;
+          }
+          words += text.split(/\s+/).filter(Boolean).length;
+          const hm = /^Heading\s+(\d)$/i.exec(style);
+          if (hm) {
+            const level = Number(hm[1]);
+            if (lastHeadingLevel > 0 && level > lastHeadingLevel + 1) {
+              headingSkips.push({ index: idx, from: `Heading ${lastHeadingLevel}`, to: style, text: clip(text, 60) });
+            }
+            lastHeadingLevel = level;
+          }
+          if (PLACEHOLDER.test(text)) {
+            placeholders.push({ index: idx, text: clip(text, 80) });
+          }
+          for (const sentence of text.split(/(?<=[.!?])\s+/)) {
+            const wc = sentence.split(/\s+/).filter(Boolean).length;
+            if (wc > 45 && longSentences.length < 15) {
+              longSentences.push({ index: idx, words: wc, preview: clip(sentence, 90) });
+            }
+          }
+        });
+
+        return {
+          paragraphs: paragraphs.items.length,
+          words,
+          empty_paragraphs: emptyParagraphs,
+          heading_skips: headingSkips.slice(0, 20),
+          placeholders: placeholders.slice(0, 20),
+          long_sentences: longSentences,
+        };
+      });
+    },
+  };
+
+  /**
+   * How many paragraphs the body has. Read before an insertion, this is the index the
+   * insertion lands at when it goes in at the end; only the collection stub is loaded, not
+   * each paragraph's text (docs/08 §4.7).
+   */
+  async function paragraphCount(ctx) {
+    const paragraphs = ctx.document.body.paragraphs;
+    paragraphs.load("items");
+    await ctx.sync();
+    return paragraphs.items.length;
+  }
+
+  /**
+   * The paragraph the selection starts in, and whether any text was selected. Office.js
+   * gives a range no index, so the body's paragraphs are searched for the first selected one
+   * — by its text, as word.read_selection does.
+   */
+  async function selectionParagraph(ctx) {
+    const sel = ctx.document.getSelection();
+    sel.load("text");
+    const first = sel.paragraphs.getFirst();
+    first.load("text");
+    const all = ctx.document.body.paragraphs;
+    all.load("items/text");
+    await ctx.sync();
+    const index = all.items.findIndex((p) => p.text === first.text);
+    return { index: Math.max(0, index), selected: String(sel.text ?? "").length > 0 };
+  }
+
+  /** One section by index, or all of them: [{section, index}]. */
+  async function sectionsOf(ctx, index) {
+    const sections = ctx.document.sections;
+    sections.load("items");
+    await ctx.sync();
+    const all = sections.items.map((section, i) => ({ section, index: i }));
+    if (!Number.isInteger(index)) return all;
+    if (!all[index]) throw new HostError(CODES.BOUNDS, `there is no section ${index + 1}; the document has ${all.length}`);
+    return [all[index]];
+  }
+
+  /** Header and footer text of each section. */
+  async function edgesOf(ctx) {
+    const sections = await sectionsOf(ctx);
+    const edges = sections.map(({ section }) => ({ header: section.getHeader("Primary"), footer: section.getFooter("Primary") }));
+    for (const e of edges) {
+      e.header.load("text");
+      e.footer.load("text");
+    }
+    await ctx.sync();
+    return edges.map((e, i) => ({ section: i, header: e.header.text ?? "", footer: e.footer.text ?? "" }));
+  }
+
+  /** A table by index, with its size and text; or a refusal that says how many there are. */
+  async function tableAt(ctx, index) {    const tables = ctx.document.body.tables;
+    tables.load("items");
+    await ctx.sync();
+    const table = tables.items[index];
+    if (!table) throw new HostError(CODES.BOUNDS, `there is no table ${Number(index) + 1}; the document has ${tables.items.length}`);
+    table.load(["rowCount", "values"]);
+    await ctx.sync();
+    const values = table.values ?? [];
+    return { table, rows: table.rowCount ?? values.length, cols: values[0]?.length ?? 0, values };
+  }
+
+  /** A style by name (any case), or a refusal that lists this document's names. */
+  async function styleNamed(ctx, wanted) {
+    const name = String(wanted ?? "").trim();
+    const styles = ctx.document.getStyles();
+    styles.load("items/nameLocal,items/type");
+    await ctx.sync();
+    const items = styles.items ?? [];
+    const style =
+      items.find((s) => s.nameLocal === name) ?? items.find((s) => String(s.nameLocal).toLowerCase() === name.toLowerCase());
+    if (!style) {
+      throw new HostError(
+        CODES.INVALID,
+        `there is no style “${clip(name || wanted, 30)}” in this document; list_styles has the names: ${items.map((s) => s.nameLocal).join(", ")}`,
+      );
+    }
+    return style;
+  }
+
+  /** The document's revisions, or a refusal that says which version of Word has them. */
+  function trackedChanges(ctx) {
+    if (typeof ctx.document.body.getTrackedChanges !== "function") {
+      throw new HostError(CODES.UNSUPPORTED, "reading tracked changes needs WordApi 1.6; this version of Word does not have it");
+    }
+    return ctx.document.body.getTrackedChanges();
+  }
+
+  /** Accept or reject one revision (by its index in the list) or all of them. */
+  async function resolveTracked(args, action) {
+    return run(async (ctx) => {
+      const changes = trackedChanges(ctx);
+      changes.load("items/type");
+      await ctx.sync();
+      const count = changes.items.length;
+      if (!count) return { [`${action}ed`]: 0, remaining: 0 };
+      if (Number.isInteger(args.index)) {
+        const one = changes.items[args.index];
+        if (!one) throw new HostError(CODES.BOUNDS, `there is no tracked change ${args.index + 1}; the document has ${count}`);
+        one[action]();
+        await ctx.sync();
+        return { [`${action}ed`]: 1, remaining: count - 1 };
+      }
+      changes[`${action}All`]();
+      await ctx.sync();
+      return { [`${action}ed`]: count, remaining: 0 };
+    });
+  }
+
+  // "Track my edits" (docs/08 §4.1). Tracking is the document's own setting, not a flag
+  // on an edit, so an edit is made tracked by switching tracking on around it — and the
+  // setting is always put back: an add-in that leaves track changes on for the rest of
+  // a document's life has changed the author's policy without asking.
+  let trackEdits = false;
+  const tracksThis = (verb) => trackEdits && TRACKED_EDITS.has(verb);
+
+  async function withTracking(fn) {
+    const before = await run(async (ctx) => {
+      const doc = ctx.document;
+      doc.load("changeTrackingMode");
+      await ctx.sync();
+      const mode = doc.changeTrackingMode;
+      if (mode !== "TrackAll") {
+        doc.changeTrackingMode = "TrackAll";
+        await ctx.sync();
+      }
+      return mode;
+    });
+    try {
+      return await fn();
+    } finally {
+      if (before !== "TrackAll") {
+        await run(async (ctx) => {
+          ctx.document.changeTrackingMode = before;
+          await ctx.sync();
+        }).catch(() => {}); // the edit's own error is the one worth reporting
+      }
+    }
+  }
+
+  async function execute({ verb, args = {} }) {
+    const fn = impl[verb];
+    if (!fn) throw new HostError(CODES.UNSUPPORTED, `${verb} is not implemented for Word in this build`);
+    // Fields and OOXML can make Word fetch a picture, a document or a template from
+    // anywhere: refused before anything is written (core/external.js).
+    if (VERBS[verb]?.risk !== "read") refuseExternalWrite({ host: "word", verb, args });
+    const tracked = tracksThis(verb);
+    const result = tracked ? await withTracking(() => fn(args)) : await fn(args);
+    // The adapter owns its version counter: every mutating execute moves it, once.
+    // Doing this at the call sites meant the auto-apply path forgot, and a document
+    // that had just been written to looked unchanged to the drift detector.
+    if (VERBS[verb] && VERBS[verb].risk !== "read") version += 1;
+    return tracked && result && typeof result === "object" ? { ...result, tracked: true } : result;
+  }
+
+  async function captureInverse(change) {
+    const { verb, args } = change;
+    // A tracked edit is undone in Word — reject the revision — which is better than any
+    // inverse we could apply: Word knows exactly what it changed. So there is none here.
+    if (tracksThis(verb)) return null;
+    if (verb === "word.replace_paragraph") {
+      const out = await run(async (ctx) => {
+        const paragraphs = ctx.document.body.paragraphs;
+        paragraphs.load("items/text");
+        await ctx.sync();
+        const p = paragraphs.items[args.index];
+        return p ? p.text : null;
+      });
+      return out == null ? null : { verb: "word.replace_paragraph", args: { index: args.index, text: out, keep_style: true } };
+    }
+    if (verb === "word.replace_selection") {
+      const out = await run(async (ctx) => {
+        const sel = ctx.document.getSelection();
+        sel.load("text");
+        await ctx.sync();
+        return sel.text;
+      });
+      // With nothing selected the text goes in at the cursor, and nothing afterwards marks
+      // where: "replace the selection with nothing" would then act on whatever happens
+      // to be selected. No undo is better than one that edits the wrong place.
+      return out ? { verb: "word.replace_selection", args: { text: out } } : null;
+    }
+    if (verb === "word.search_replace") {
+      // Replacing A→B is undone by replacing B→A, which is only safe for the *one*
+      // occurrence we replaced: the all=true form is refused by the catalogue instead.
+      return { verb: "word.search_replace", args: { query: args.replace, replace: args.query, all: args.all ?? false } };
+    }
+    if (verb === "word.set_style_format") {
+      // The style's font as it is now, for whichever of the five settings the change
+      // touches: undo is the same verb with those values. A setting the style inherits
+      // (Word reports null) is left alone — there is nothing of its own to put back.
+      const was = await run(async (ctx) => {
+        const style = await styleNamed(ctx, args.style);
+        const font = style.font;
+        font.load("color,size,bold,italic,name");
+        await ctx.sync();
+        return { color: font.color ?? null, size: font.size ?? null, bold: font.bold ?? null, italic: font.italic ?? null, font: font.name ?? null };
+      }).catch(() => null);
+      if (!was) return null;
+      const back = { style: args.style };
+      if (args.color !== undefined && was.color) back.color = was.color;
+      if (args.size !== undefined && was.size) back.size = was.size;
+      if (args.bold !== undefined && was.bold !== null) back.bold = was.bold;
+      if (args.italic !== undefined && was.italic !== null) back.italic = was.italic;
+      if (args.font !== undefined && was.font) back.font = was.font;
+      return { verb: "word.set_style_format", args: back };
+    }
+    if (verb === "word.apply_style") {
+      const previous = await run(async (ctx) => {
+        if (args.target === "paragraph") {
+          const paragraphs = ctx.document.body.paragraphs;
+          paragraphs.load("items/style");
+          await ctx.sync();
+          return paragraphs.items[args.index ?? 0]?.style ?? "Normal";
+        }
+        const sel = ctx.document.getSelection();
+        sel.load("style");
+        await ctx.sync();
+        return sel.style ?? "Normal";
+      });
+      return { verb: "word.apply_style", args: { style: previous, target: args.target ?? "selection", index: args.index } };
+    }
+    if (verb === "word.set_track_changes") {
+      const out = await run(async (ctx) => {
+        const doc = ctx.document;
+        doc.load("changeTrackingMode");
+        await ctx.sync();
+        return doc.changeTrackingMode;
+      });
+      return { verb: "word.set_track_changes", args: { mode: { TrackAll: "trackAll", TrackMineOnly: "trackMineOnly" }[out] ?? "off" } };
+    }
+    if (verb === "word.update_headers_footers") {
+      // As OOXML, so a page-number field in the old header comes back as a field.
+      const before = await run(async (ctx) => {
+        const sections = await sectionsOf(ctx, args.section);
+        const read = sections.map(({ section, index }) => ({
+          index,
+          header: args.header !== undefined || args.per_section ? section.getHeader("Primary").getOoxml() : null,
+          footer: args.footer !== undefined || args.per_section ? section.getFooter("Primary").getOoxml() : null,
+        }));
+        await ctx.sync();
+        return read.map((r) => ({ section: r.index, ...(r.header ? { header_ooxml: r.header.value } : {}), ...(r.footer ? { footer_ooxml: r.footer.value } : {}) }));
+      });
+      return { verb: "word.update_headers_footers", args: { per_section: before } };
+    }
+    if (verb === "word.set_table_cell") {
+      // The text and whatever formatting the change touched, as they were: shading is the
+      // cell's, colour and weight are the font's, and each is put back separately.
+      const was = await run(async (ctx) => {
+        const { table } = await tableAt(ctx, args.table);
+        const cell = table.getCell(args.row, args.col);
+        cell.load("value,shadingColor");
+        if (args.fill !== undefined || args.text_color !== undefined || args.bold !== undefined) cell.body.font.load("color,bold");
+        await ctx.sync();
+        return {
+          text: cell.value,
+          shading: cell.shadingColor,
+          colour: cell.body?.font?.color ?? null,
+          bold: Boolean(cell.body?.font?.bold),
+        };
+      });
+      if (was.text === undefined) return null;
+      const back = { table: args.table, row: args.row, col: args.col, text: was.text };
+      if (args.fill !== undefined && was.shading !== undefined) back.fill = was.shading;
+      if (args.text_color !== undefined && was.colour !== null) back.text_color = was.colour;
+      if (args.bold !== undefined) back.bold = was.bold;
+      return { verb: "word.set_table_cell", args: back };
+    }
+    if (verb === "word.add_table_row") {
+      const rows = await run(async (ctx) => (await tableAt(ctx, args.table)).rows);
+      return { verb: "word.delete_table_row", args: { table: args.table, index: Number.isInteger(args.index) && args.index < rows ? Math.max(0, args.index) : rows } };
+    }
+    if (verb === "word.delete_table_row") {
+      const values = await run(async (ctx) => (await tableAt(ctx, args.table)).values?.[args.index]);
+      return values ? { verb: "word.add_table_row", args: { table: args.table, index: args.index, values } } : null;
+    }
+    if (verb === "word.resolve_comment") return { verb: "word.resolve_comment", args: { comment_id: args.comment_id, resolved: args.resolved === false } };
+    if (verb === "word.set_page_setup") {
+      const before = await run(async (ctx) => {
+        const sections = await sectionsOf(ctx, args.section);
+        for (const { section } of sections) section.pageSetup.load("orientation,paperSize,topMargin,bottomMargin,leftMargin,rightMargin");
+        await ctx.sync();
+        return sections.map(({ section, index }) => {
+          const s = section.pageSetup;
+          return { section: index, orientation: s.orientation, paper_size: s.paperSize, margins: { top: s.topMargin, bottom: s.bottomMargin, left: s.leftMargin, right: s.rightMargin } };
+        });
+      });
+      return { verb: "word.set_page_setup", args: { per_section: before } };
+    }
+    if (verb === "word.insert_comment") return { verb: "word.delete_comment", args: { text: args.text ?? "" } };
+    return null;
+  }
+
+  /** What is selected, for the chip in the composer. */
+  async function selection() {
+    try {
+      const sel = await impl["word.read_selection"]();
+      const words = sel.text.trim() ? sel.text.trim().split(/\s+/).length : 0;
+      return { label: `¶${sel.paragraph}`, paragraph: sel.paragraph, text: clip(sel.text, 80), words, detail: words ? `${words} word${words === 1 ? "" : "s"} selected` : "cursor" };
+    } catch {
+      return null;
+    }
+  }
+
+  /** The headings a person can name with @. */
+  async function mentionables() {
+    const snap = await impl["word.snapshot"]();
+    return { headings: snap.outline.map((h) => ({ index: h.index, text: clip(h.text, 60) })) };
+  }
+
+  async function facts() {
+    const stats = await impl["word.read_document_stats"]();
+    return { paragraphs: stats.paragraphs, words: stats.words };
+  }
+
+  async function capabilities() {
+    const stats = await impl["word.read_document_stats"]();
+    return {
+      kind: "word",
+      requirements: { WordApi: "1.1" },
+      unavailable: UNAVAILABLE,
+      documentId: docIdFrom(documentUrl),
+      url: documentUrl,
+      readOnly: false,
+      size: { unit: "paragraphs", value: stats.paragraphs },
+      limits: { maxRead: LIMITS.chars, maxWrite: LIMITS.chars },
+    };
+  }
+
+  async function snapshot({ budgetTokens = 1000 } = {}) {
+    const snap = await impl["word.snapshot"]();
+    let selection = null;
+    try {
+      const sel = await impl["word.read_selection"]();
+      selection = { text: sel.text, style: sel.style, paragraphIndex: sel.paragraph ?? 0 };
+    } catch { /* nothing selected */ }
+    const data = {
+      title: documentUrl ? documentUrl.split("/").pop() : "document",
+      outline: snap.outline,
+      selection,
+      size: { unit: "paragraphs", value: snap.paragraphs },
+    };
+    return fitToBudget(data, { budgetTokens, render: (d) => snapshotText("word", d) });
+  }
+
+  async function navigate(anchor) {
+    const parsed = parseAnchor(anchor);
+    if (!parsed || parsed.kind !== "word" || typeof parsed.index !== "number") return;
+    const index = parsed.index;
+    await run(async (ctx) => {
+      const paragraphs = ctx.document.body.paragraphs;
+      paragraphs.load("items/text");
+      await ctx.sync();
+      let target = paragraphs.items[index];
+      if (target && parsed.hash) {
+        // Re-anchor: the paragraph may have moved since the citation was made.
+        const wanted = parsed.hash;
+        if (hashText(target.text) !== wanted) {
+          for (let i = Math.max(0, index - 20); i < Math.min(paragraphs.items.length, index + 20); i++) {
+            if (hashText(paragraphs.items[i].text) === wanted) {
+              target = paragraphs.items[i];
+              break;
+            }
+          }
+        }
+      }
+      if (target) target.select();
+      await ctx.sync();
+    });
+  }
+
+  return {
+    kind: "word",
+    documentUrl,
+    capabilities,
+    facts,
+    snapshot,
+    selection,
+    mentionables,
+    execute,
+    captureInverse,
+    /** Make text edits as tracked changes (and restore the document's own setting after each). */
+    setTrackEdits(on) {
+      trackEdits = Boolean(on);
+      return trackEdits;
+    },
+    tracksEdits: () => trackEdits,
+    navigate,
+    preview: (change) => change.preview,
+    version: () => version,
+    bumpVersion: () => (version += 1),
+    withLock(fn) {
+      const next = queue.then(fn, fn);
+      queue = next.catch(() => {});
+      return next;
+    },
+    __impl: impl,
+  };
+}
+
+function docIdFrom(url) {
+  const base = String(url ?? "untitled-word");
+  let h = 0x811c9dc5;
+  for (let i = 0; i < base.length; i++) {
+    h ^= base.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `doc_${h.toString(36)}`;
+}

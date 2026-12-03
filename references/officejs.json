@@ -1,0 +1,229 @@
+{
+  "note": "Curated Office.js index for the office.lookup_api tool. Deliberately not exhaustive: it is the slice this add-in uses, so the model reads real signatures instead of inventing them.",
+  "entries": [
+    {
+      "host": "Excel",
+      "name": "Excel.run",
+      "since": "1.1",
+      "signature": "Excel.run(batch) \u2192 Promise",
+      "note": "Every Excel operation is batched: load, sync, mutate, sync."
+    },
+    {
+      "host": "Excel",
+      "name": "Range.values",
+      "since": "1.1",
+      "signature": "range.values = 2-D array",
+      "note": "Assignment requires the exact shape of the range; pad with null, not empty string."
+    },
+    {
+      "host": "Excel",
+      "name": "Range.formulas",
+      "since": "1.1",
+      "signature": "range.formulas = 2-D array",
+      "note": "A1 formulas. Numbers come back as numbers for non-formula cells."
+    },
+    {
+      "host": "Excel",
+      "name": "Range.numberFormat",
+      "since": "1.1",
+      "signature": "range.numberFormat = '0.0%'",
+      "note": "One format string applies to the whole range."
+    },
+    {
+      "host": "Excel",
+      "name": "Range.getUsedRangeOrNullObject",
+      "since": "1.1",
+      "signature": "worksheet.getUsedRangeOrNullObject()",
+      "note": "Returns an object with isNullObject for an empty sheet."
+    },
+    {
+      "host": "Excel",
+      "name": "Range.getRangeByIndexes",
+      "since": "1.1",
+      "signature": "worksheet.getRangeByIndexes(row, col, rows, cols)",
+      "note": "Zero-based; safer than building A1 strings for computed regions."
+    },
+    {
+      "host": "Excel",
+      "name": "Range.rowHidden",
+      "since": "1.2",
+      "signature": "range.rowHidden = true",
+      "note": "Hides the whole rows covered by the range."
+    },
+    {
+      "host": "Excel",
+      "name": "Range.columnHidden",
+      "since": "1.2",
+      "signature": "range.columnHidden = true",
+      "note": "Hides the whole columns covered by the range."
+    },
+    {
+      "host": "Excel",
+      "name": "Range.merge",
+      "since": "1.1",
+      "signature": "range.merge() / range.unmerge()",
+      "note": "Only the top-left value survives a merge."
+    },
+    {
+      "host": "Excel",
+      "name": "Worksheet.tables.add",
+      "since": "1.2",
+      "signature": "worksheet.tables.add(range, hasHeaders)",
+      "note": "A table gives filter buttons and structured references."
+    },
+    {
+      "host": "Excel",
+      "name": "Worksheet.charts.add",
+      "since": "1.1",
+      "signature": "worksheet.charts.add(type, sourceRange, 'Auto')",
+      "note": "Then setPosition(startCell, endCell) or leave it floating."
+    },
+    {
+      "host": "Excel",
+      "name": "Worksheet.pivotTables.add",
+      "since": "1.8",
+      "signature": "worksheet.pivotTables.add(name, source, dest)",
+      "note": "Field layout via pivot.rowHierarchies / columnHierarchies / dataHierarchies."
+    },
+    {
+      "host": "Excel",
+      "name": "Worksheet.comments",
+      "since": "1.10",
+      "signature": "worksheet.comments",
+      "note": "Comment threads; a comment has replies and a resolved flag."
+    },
+    {
+      "host": "Excel",
+      "name": "Workbook.names",
+      "since": "1.3",
+      "signature": "workbook.names.add(name, '=Sheet1!A1')",
+      "note": "Defined names are workbook-level unless qualified."
+    },
+    {
+      "host": "Excel",
+      "name": "Worksheet.protection",
+      "since": "1.1",
+      "signature": "worksheet.protection.protect() / unprotect()",
+      "note": "Check protection.protected before promising a write."
+    },
+    {
+      "host": "Excel",
+      "name": "Application.calculate",
+      "since": "1.1",
+      "signature": "workbook.application.calculate('Full')",
+      "note": "Needed to read a computed value right after writing an input."
+    },
+    {
+      "host": "Excel",
+      "name": "Range.getOoxml",
+      "since": "1.1",
+      "signature": "range.getOoxml() / range.insertOoxml(xml, 'Replace')",
+      "note": "Escape hatch for formats the object model omits."
+    },
+    {
+      "host": "Word",
+      "name": "Word.run",
+      "since": "1.1",
+      "signature": "Word.run(batch) \u2192 Promise",
+      "note": "Same batching model as Excel; paragraphs load lazily."
+    },
+    {
+      "host": "Word",
+      "name": "Paragraph.insertText",
+      "since": "1.1",
+      "signature": "paragraph.insertText(text, 'Replace')",
+      "note": "A text replace can reset numbering: re-apply the style afterwards."
+    },
+    {
+      "host": "Word",
+      "name": "Document.changeTrackingMode",
+      "since": "1.4",
+      "signature": "document.changeTrackingMode = 'TrackAll'",
+      "note": "Native tracked changes; restore the previous mode in a finally block."
+    },
+    {
+      "host": "Word",
+      "name": "Range.insertComment",
+      "since": "1.4",
+      "signature": "range.insertComment(text)",
+      "note": "Returns a Comment with reply() and a resolved flag."
+    },
+    {
+      "host": "Word",
+      "name": "Body.insertTable",
+      "since": "1.3",
+      "signature": "body.insertTable(rows, cols, 'End', values)",
+      "note": "Passing values avoids per-cell writes."
+    },
+    {
+      "host": "Word",
+      "name": "Range.insertHyperlink",
+      "since": "1.1",
+      "signature": "range.insertHyperlink(url, text, screenTip)",
+      "note": "Insert the display text first, then link the range."
+    },
+    {
+      "host": "Word",
+      "name": "Body.getOoxml",
+      "since": "1.1",
+      "signature": "body.getOoxml()",
+      "note": "Returns { value } with WordprocessingML for the body."
+    },
+    {
+      "host": "Word",
+      "name": "Document.getStyles",
+      "since": "1.5",
+      "signature": "document.getStyles()",
+      "note": "Style names are localised: read them, do not guess them."
+    },
+    {
+      "host": "Word",
+      "name": "Body.insertBreak",
+      "since": "1.1",
+      "signature": "body.insertBreak('Page', 'End')",
+      "note": "Page, line and column breaks go through one API."
+    },
+    {
+      "host": "PowerPoint",
+      "name": "PowerPoint.run",
+      "since": "1.1",
+      "signature": "PowerPoint.run(batch) \u2192 Promise",
+      "note": "The thinnest host: slides and shapes, not text runs."
+    },
+    {
+      "host": "PowerPoint",
+      "name": "SlideCollection.add",
+      "since": "1.1",
+      "signature": "slides.add({ layoutId, slideMasterId })",
+      "note": "The only template-faithful way to create a slide."
+    },
+    {
+      "host": "PowerPoint",
+      "name": "Slide.duplicate",
+      "since": "1.1",
+      "signature": "slide.duplicate()",
+      "note": "Duplicate an exemplar, then substitute text: the reliable template trick."
+    },
+    {
+      "host": "PowerPoint",
+      "name": "Slide.notesSlide",
+      "since": "1.1",
+      "signature": "slide.notesSlide.body",
+      "note": "Speaker notes; write them with the slide, not in a second pass."
+    },
+    {
+      "host": "PowerPoint",
+      "name": "Shape.textFrame.textRange",
+      "since": "1.1",
+      "signature": "shape.textFrame.textRange.text",
+      "note": "Setting .text replaces every paragraph in the shape."
+    },
+    {
+      "host": "PowerPoint",
+      "name": "SlideCollection.addFromBase64",
+      "since": "1.2",
+      "signature": "slides.addFromBase64(base64, options)",
+      "note": "The OOXML escape hatch for PowerPoint."
+    }
+  ]
+}

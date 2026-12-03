@@ -1,0 +1,124 @@
+// Before and after, for the review card (docs/14 §5).
+//
+// A card is a claim about one action; the diff is the evidence. Both functions are pure
+// so the card can be tested without a document: the pane reads "before" from the host
+// and hands the two sides here.
+
+const blank = (v) => v === null || v === undefined || v === "";
+const same = (a, b) => (blank(a) && blank(b)) || String(a) === String(b);
+const isFormula = (v) => typeof v === "string" && v.startsWith("=");
+
+/**
+ * Cell-by-cell comparison of what is there with what is proposed.
+ *
+ * @param {Array<Array>|null} before  what the range holds now (null: unknown, or a new sheet)
+ * @param {Array<Array>} after        what the change would write
+ * @param {{maxRows?: number, maxCols?: number}} [caps]  the pane shows at most 20 × 12
+ * @returns {{rows:number, cols:number, shownRows:number, shownCols:number, changed:number,
+ *            overwritten:number, formulasOverwritten:number, known:boolean,
+ *            cells:Array<Array<{value, was, changed:boolean, formula:boolean, wasFormula:boolean}>>}}
+ */
+export function gridDiff(before, after, { maxRows = 20, maxCols = 12 } = {}) {
+  const matrix = Array.isArray(after) ? after.map((row) => (Array.isArray(row) ? row : [row])) : [];
+  const rows = matrix.length;
+  const cols = matrix.reduce((n, row) => Math.max(n, row.length), 0);
+  const known = Array.isArray(before);
+  let changed = 0;
+  let overwritten = 0;
+  let formulasOverwritten = 0;
+
+  const all = matrix.map((row, r) =>
+    Array.from({ length: cols }, (_, c) => {
+      const value = row[c] ?? null;
+      const was = known ? before[r]?.[c] ?? null : null;
+      const differs = known ? !same(was, value) : !blank(value);
+      if (differs) {
+        changed += 1;
+        if (known && !blank(was)) {
+          overwritten += 1;
+          if (isFormula(was)) formulasOverwritten += 1;
+        }
+      }
+      return { value, was, changed: differs, formula: isFormula(value), wasFormula: isFormula(was) };
+    }),
+  );
+
+  const shownRows = Math.min(rows, maxRows);
+  const shownCols = Math.min(cols, maxCols);
+  return {
+    rows,
+    cols,
+    shownRows,
+    shownCols,
+    changed,
+    overwritten,
+    formulasOverwritten,
+    known,
+    cells: all.slice(0, shownRows).map((row) => row.slice(0, shownCols)),
+  };
+}
+
+/** What a grid change costs, as the sentence that sits above the buttons. */
+export function gridWarning(diff) {
+  if (!diff.known || !diff.overwritten) return "";
+  const cells = `${diff.overwritten} cell${diff.overwritten === 1 ? "" : "s"} that already ${diff.overwritten === 1 ? "has" : "have"} content`;
+  if (!diff.formulasOverwritten) return `Replaces ${cells}.`;
+  const formulas = `${diff.formulasOverwritten} formula${diff.formulasOverwritten === 1 ? "" : "s"}`;
+  return diff.formulasOverwritten === diff.overwritten ? `Replaces ${formulas}.` : `Replaces ${cells}, including ${formulas}.`;
+}
+
+/**
+ * Word-level diff: the longest run of words both sides share stays, the rest is marked.
+ *
+ * @returns {Array<{op:"same"|"del"|"ins", text:string}>}  in reading order; joining the
+ *          "same" + "ins" texts gives `after`, "same" + "del" gives `before`
+ */
+export function wordDiff(before, after, { maxWords = 500 } = {}) {
+  const a = tokens(before);
+  const b = tokens(after);
+  if (!a.length && !b.length) return [];
+  // Too long to compare word by word in a pane: say what was replaced, whole.
+  if (a.length > maxWords || b.length > maxWords) {
+    return [
+      ...(a.length ? [{ op: "del", text: a.join("") }] : []),
+      ...(b.length ? [{ op: "ins", text: b.join("") }] : []),
+    ];
+  }
+
+  // Longest common subsequence, by table.
+  const width = b.length + 1;
+  const table = new Uint16Array((a.length + 1) * width);
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      table[i * width + j] = a[i] === b[j] ? table[(i + 1) * width + j + 1] + 1 : Math.max(table[(i + 1) * width + j], table[i * width + j + 1]);
+    }
+  }
+
+  const out = [];
+  const push = (op, text) => {
+    const last = out[out.length - 1];
+    if (last && last.op === op) last.text += text;
+    else out.push({ op, text });
+  };
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      push("same", a[i]);
+      i += 1;
+      j += 1;
+    } else if (table[(i + 1) * width + j] >= table[i * width + j + 1]) {
+      push("del", a[i++]);
+    } else {
+      push("ins", b[j++]);
+    }
+  }
+  while (i < a.length) push("del", a[i++]);
+  while (j < b.length) push("ins", b[j++]);
+  return out;
+}
+
+/** Words and the spaces between them, so the pieces join back into the original text. */
+function tokens(text) {
+  return String(text ?? "").match(/\s+|[^\s]+/g) ?? [];
+}

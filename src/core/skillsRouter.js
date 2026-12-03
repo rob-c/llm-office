@@ -1,0 +1,102 @@
+// Which skill is worth offering for this request (docs/14 §8, docs/11 §8).
+//
+// Deliberately dumb and explainable — no embeddings, no network — but measured: the
+// corpus in test/skill-corpus.mjs is how people really ask, and this has to get it right.
+// The vocabulary comes from the skills themselves, so an author tunes routing in the
+// SKILL.md, not here:
+//   · `keywords:` in the front matter — words and phrases people use ("board pack",
+//     "what changed", "#N/A"); the strongest signal;
+//   · the quoted phrases of its "Use this when …" line;
+//   · its name, then its description.
+// A word that names a part of every document (sheet, cell, slide) never qualifies a skill
+// on its own: "move slide 4 to the end" wants no playbook.
+
+const STOP = new Set([
+  "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "this", "that", "these", "those",
+  "is", "are", "be", "it", "its", "my", "me", "we", "you", "please", "can", "could", "would", "will",
+  "make", "use", "using", "into", "from", "about", "all", "some", "any", "do", "does", "i", "i'm", "our",
+  "there", "they", "their", "them", "what", "which", "how", "why", "when", "up", "out", "so", "but", "at", "by",
+  "add", "put", "get", "set", "need", "want", "just", "each", "every", "now", "new", "one",
+]);
+const GENERIC = new Set(["sheet", "cell", "column", "row", "slide", "document", "workbook", "file", "page", "text", "number", "word", "title", "table", "chart", "formula", "spreadsheet", "data"]);
+
+/** "#N/A", "#REF!" … are one token: they are the strongest sign of a formula problem. */
+const normalise = (text) => String(text ?? "").toLowerCase().replace(/#(?:n\/a|ref!?|value!?|div\/0!?|name\??|num!?|null!?|spill!?|calc!?)/g, " xlerror ");
+
+export function stem(word) {
+  let w = word.replace(/'s$/, "");
+  if (w.length > 4 && w.endsWith("ies")) return `${w.slice(0, -3)}y`;
+  if (w.length > 6 && w.endsWith("er") && !w.endsWith("eer")) return w.slice(0, -2); // plainer, clearer, cleaner
+  if (w.length > 5 && w.endsWith("ing")) w = w.slice(0, -3);
+  else if (w.length > 4 && w.endsWith("ed")) w = w.slice(0, -2);
+  else if (w.length > 3 && w.endsWith("es") && /(ss|x|ch|sh)es$/.test(w)) w = w.slice(0, -2);
+  else if (w.length > 3 && w.endsWith("s") && !w.endsWith("ss")) w = w.slice(0, -1);
+  return w;
+}
+
+/** Every word, stemmed, in order (for phrases); and the ones that carry meaning. */
+function tokens(text) {
+  const all = normalise(text).split(/[^a-z0-9+']+/).filter(Boolean).map(stem);
+  return { all, content: all.filter((w) => w.length > 1 && !STOP.has(w)) };
+}
+
+const phraseIn = (haystack, phrase) => ` ${haystack.join(" ")} `.includes(` ${phrase.join(" ")} `);
+
+/** The quoted phrases in a skill's "Use this when …" paragraph. */
+export function triggersOf(body) {
+  const para = /Use (?:this|it) when([\s\S]*?)(?:\n\s*\n|$)/.exec(String(body ?? ""))?.[1] ?? "";
+  return [...para.matchAll(/["“]([^"”]{3,80})["”]/g)].map((m) => m[1]);
+}
+
+/**
+ * @param {{request: string, host?: string, skills: Array<{name, description, hosts?, keywords?, triggers?}>, limit?: number}} opts
+ * @returns {Array<{name, description, score, reason}>}
+ */
+export function suggestSkills({ request = "", host = null, skills = [], limit = 2 } = {}) {
+  const asked = tokens(request);
+  if (!asked.content.length) return [];
+
+  const scored = [];
+  for (const skill of skills) {
+    const hosts = skill.hosts ?? [];
+    if (host && hosts.length && !hosts.includes(host)) continue; // never another host's skill
+    let score = 0;
+    const hits = [];
+    const matched = new Set(); // words a keyword already counted, so a name does not count them twice
+    const hit = (points, why) => {
+      score += points;
+      hits.push(why);
+    };
+
+    for (const keyword of skill.keywords ?? []) {
+      const k = tokens(keyword).all;
+      if (!k.length) continue;
+      // a phrase is more specific than any one word, so it outweighs one
+      if (k.length > 1 ? phraseIn(asked.all, k) : asked.content.includes(k[0]) && !GENERIC.has(k[0])) {
+        hit(k.length > 1 ? 6 : 4, keyword);
+        for (const w of k) matched.add(w);
+      }
+    }
+    for (const trigger of skill.triggers ?? []) {
+      const t = new Set(tokens(trigger).content.filter((w) => !GENERIC.has(w)));
+      const shared = asked.content.filter((w) => t.has(w));
+      if (new Set(shared).size >= 2) hit(4, `“${trigger}”`);
+    }
+    const nameParts = tokens(skill.name.replace(/^(excel|word|ppt)-/, "")).content;
+    for (const w of new Set(asked.content)) if (!GENERIC.has(w) && !matched.has(w) && nameParts.includes(w)) hit(3, w);
+    // The description counts too — a skill installed without keywords must still be
+    // reachable — but one shared word is an echo; two are a match.
+    const described = new Set(tokens(skill.description).content);
+    const echoed = [...new Set(asked.content)].filter((w) => !GENERIC.has(w) && described.has(w));
+    score += echoed.length;
+    if (echoed.length >= 2) hit(2, echoed.slice(0, 2).join(" "));
+
+    if (!hits.length) continue; // a description echo alone is not a reason to offer a playbook
+    if (host && hosts.includes(host)) score += 1;
+    if (score < 4) continue;
+    const unique = [...new Set(hits)].slice(0, 3);
+    scored.push({ name: skill.name, description: skill.description, score, reason: `matches ${unique.join(", ")}` });
+  }
+
+  return scored.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name)).slice(0, limit);
+}

@@ -1,0 +1,219 @@
+// Anchors and citations.
+//
+// A citation is a claim about where something is. It has to survive the
+// document moving underneath it, so Word anchors carry a text hash and the
+// pane re-anchors by searching a window when the index no longer matches.
+
+export function hashText(text) {
+  // Small, stable, non-cryptographic: we only need to recognise the paragraph.
+  let h = 0x811c9dc5;
+  const s = String(text ?? "").trim().slice(0, 120);
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0").slice(0, 4);
+}
+
+export function excelAnchor(sheet, address) {
+  return `excel:${sheet}!${address}`;
+}
+
+export function wordAnchor(index, text) {
+  return `word:¶${index}#${hashText(text)}`;
+}
+
+export function pptAnchor(slideIndex, shapeName) {
+  return shapeName ? `ppt:${slideIndex}/${shapeName}` : `ppt:${slideIndex}`;
+}
+
+export function parseAnchor(anchor) {
+  if (typeof anchor !== "string") return null;
+  const m = /^(excel|word|ppt|outlook):(.*)$/.exec(anchor);
+  if (!m) return null;
+  const [, kind, rest] = m;
+
+  if (kind === "excel") {
+    const bang = rest.lastIndexOf("!");
+    if (bang === -1) return { kind, sheet: rest };
+    return { kind, sheet: rest.slice(0, bang), address: rest.slice(bang + 1) };
+  }
+  if (kind === "word") {
+    const mm = /^¶?(\d+)(?:#([0-9a-f]{1,8}))?$/.exec(rest);
+    if (!mm) return { kind, raw: rest };
+    return { kind, index: Number(mm[1]), hash: mm[2] ?? null };
+  }
+  if (kind === "ppt") {
+    const [slide, ...shape] = rest.split("/");
+    return { kind, slide: Number(slide), shape: shape.join("/") || null };
+  }
+  return { kind, raw: rest };
+}
+
+/**
+ * Markdown in, safe HTML out.
+ *
+ * Everything is escaped first, so no tag in the model's text survives; what comes out is
+ * built here: paragraphs, lists, tables, code, emphasis, `office:` citations, and plain URLs
+ * rendered as inert text. A clickable `https:` link inside a pane next to a confidential
+ * document is a phishing channel, so it is not clickable.
+ *
+ * It is called on every streamed chunk, so half-written input (an open code fence, a
+ * table with only its header) must still render as something sensible.
+ */
+export function renderMarkdown(text) {
+  const escaped = String(text ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+
+  const lines = escaped.split(/\r?\n/);
+  const out = [];
+  let para = [];
+  let list = null; // "ul" | "ol"
+
+  const closePara = () => {
+    if (para.length) out.push(`<p>${para.map(inline).join("<br>")}</p>`);
+    para = [];
+  };
+  const closeList = () => {
+    if (list) out.push(`</${list}>`);
+    list = null;
+  };
+  const closeAll = () => {
+    closePara();
+    closeList();
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trimEnd();
+
+    // ``` fenced code: verbatim until the closing fence (or the end, while streaming)
+    if (/^\s*```/.test(line)) {
+      closeAll();
+      const body = [];
+      for (i += 1; i < lines.length && !/^\s*```\s*$/.test(lines[i]); i++) body.push(lines[i]);
+      out.push(`<pre class="md-code"><code>${body.join("\n")}</code></pre>`);
+      continue;
+    }
+
+    // | a | b |  followed by  |---|---|  is a table
+    if (isRow(line) && isDivider(lines[i + 1])) {
+      closeAll();
+      const head = cells(line);
+      const rows = [];
+      for (i += 2; i < lines.length && isRow(lines[i]); i++) rows.push(cells(lines[i]));
+      i -= 1;
+      out.push(
+        `<div class="md-table"><table><thead><tr>${head.map((c) => `<th scope="col">${inline(c)}</th>`).join("")}</tr></thead>` +
+          `<tbody>${rows.map((r) => `<tr>${head.map((_, c) => `<td>${inline(r[c] ?? "")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`,
+      );
+      continue;
+    }
+
+    if (!line.trim()) {
+      closeAll();
+      continue;
+    }
+
+    // Headings are demoted to a bold line: an H1 has no place in a 320 px pane.
+    const heading = /^\s*#{1,6}\s+(.*?)\s*#*$/.exec(line);
+    if (heading) {
+      closeAll();
+      out.push(`<p class="md-h">${inline(heading[1])}</p>`);
+      continue;
+    }
+
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      closeAll();
+      out.push("<hr>");
+      continue;
+    }
+
+    const bullet = /^\s*[-*·•]\s+(.*)$/.exec(line);
+    const numbered = /^\s*\d{1,3}[.)]\s+(.*)$/.exec(line);
+    if (bullet || numbered) {
+      closePara();
+      const kind = bullet ? "ul" : "ol";
+      if (list !== kind) {
+        closeList();
+        out.push(`<${kind}>`);
+        list = kind;
+      }
+      out.push(`<li>${inline((bullet ?? numbered)[1])}</li>`);
+      continue;
+    }
+
+    const quote = /^\s*&gt;\s?(.*)$/.exec(line);
+    if (quote) {
+      closeAll();
+      out.push(`<blockquote>${inline(quote[1])}</blockquote>`);
+      continue;
+    }
+
+    closeList();
+    para.push(line.trim());
+  }
+  closeAll();
+  return out.join("");
+}
+
+const isRow = (line) => typeof line === "string" && /^\s*\|.*\|\s*$/.test(line);
+const isDivider = (line) => typeof line === "string" && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line) && line.includes("-");
+const cells = (line) => line.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+
+function inline(text) {
+  // Code spans are lifted out first so "=B2*C2" inside backticks is not read as emphasis.
+  const code = [];
+  const held = text.replace(/`([^`]+)`/g, (m, body) => `\u0000${code.push(body) - 1}\u0000`);
+  return held
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, href) =>
+      href.startsWith("office:") ? citationChip(label, href) : `<span class="url">${label} (${href})</span>`,
+    )
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/__([^_]+)__/g, "<strong>$1</strong>")
+    .replace(/(^|[\s(])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
+    .replace(/(^|[\s(])_([^_\s][^_]*)_(?=$|[\s).,;:!?])/g, "$1<em>$2</em>")
+    .replace(/~~([^~]+)~~/g, "<del>$1</del>")
+    .replace(/\u0000(\d+)\u0000/g, (m, n) => `<code>${code[Number(n)]}</code>`);
+}
+
+function citationChip(label, href) {
+  const anchor = href.slice("office:".length);
+  return `<button class="citation" type="button" data-anchor="${escapeAttr(anchor)}" title="Go to ${escapeAttr(
+    label,
+  )}">${label}</button>`;
+}
+
+function escapeAttr(s) {
+  return String(s).replace(/"/g, "&quot;").replace(/</g, "&lt;");
+}
+
+const EXCEL_CITE = /\[([A-Za-z0-9_ .'&-]{1,40})!(\$?[A-Z]{1,3}\$?\d{1,7}(?::\$?[A-Z]{1,3}\$?\d{1,7})?)\]/g;
+const WORD_CITE = /\[¶\s?(\d{1,5})(?:\s?[-–—]\s?¶?\s?(\d{1,5}))?\]/g;
+const PPT_CITE = /\[[Ss]lides?\s+(\d{1,4})(?:\s?[-–—]\s?(\d{1,4}))?\]/g;
+
+/**
+ * Models are told to cite as [Sheet1!B12], [¶14] and [slide 3]; turn those into `office:`
+ * citations when rendering. Text inside backticks is left alone: a formula quoted as
+ * code is not a claim about where something is.
+ */
+export function linkifyCitations(text, { host = "excel" } = {}) {
+  const link = (part) => {
+    if (host === "excel") {
+      return part.replace(EXCEL_CITE, (m, sheet, address) => `[${sheet}!${address}](office:excel:${sheet}!${address.replace(/\$/g, "")})`);
+    }
+    if (host === "word") {
+      return part.replace(WORD_CITE, (m, from, to) => `[¶${from}${to ? `–${to}` : ""}](office:word:¶${from})`);
+    }
+    if (host === "powerpoint" || host === "ppt") {
+      // People count slides from 1; the anchor counts from 0.
+      return part.replace(PPT_CITE, (m, from, to) => `[slide ${from}${to ? `–${to}` : ""}](office:ppt:${Math.max(0, Number(from) - 1)})`);
+    }
+    return part;
+  };
+  return String(text ?? "")
+    .split(/(```[\s\S]*?(?:```|$)|`[^`\n]+`)/)
+    .map((part, i) => (i % 2 ? part : link(part)))
+    .join("");
+}

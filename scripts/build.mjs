@@ -39,8 +39,12 @@ export const MANIFEST_HOSTS = ["Workbook", "Document", "Presentation"];
 // ───────────────────────────────────────────────────────────────────── module graph
 
 const STATIC_IMPORT = /^[ \t]*import\s*\{([\s\S]*?)\}[ \t]*from[ \t]*(["'])([^"']+)\2[ \t]*;?/gm;
+const BARE_IMPORT = /^[ \t]*import[ \t]*(["'])([^"']+)\1[ \t]*;?/gm;
 const EXPORT_LIST = /^[ \t]*export[ \t]*\{([^}]*)\}[ \t]*;?/gm;
+const EXPORT_STAR = /^[ \t]*export[ \t]*\*[ \t]*from[ \t]*(["'])([^"']+)\1[ \t]*;?/gm;
 const EXPORT_DECL = /^[ \t]*export[ \t]+(async[ \t]+function[ \t]*\*?|function[ \t]*\*?|class|const|let|var)[ \t]+([A-Za-z_$][\w$]*)/gm;
+const DYNAMIC_IMPORT = /\bimport\s*\(\s*(["'])([^"']+)\1\s*\)/g;
+const META_URL = /\bimport\.meta\.url\b/g;
 
 /** A specifier as a repository path, the way `new URL(spec, from)` would resolve it. */
 export function resolveSpecifier(spec, from) {
@@ -65,13 +69,20 @@ const bindings = (list) =>
  */
 export function transformModule(source, key) {
   const exported = new Map();
+  const stars = [];
   let body = source;
 
+  body = body.replace(EXPORT_STAR, (_whole, _quote, spec) => {
+    const name = `__llmStar${stars.length}`;
+    stars.push(name);
+    return `const ${name} = await __llmRequire(${JSON.stringify(resolveSpecifier(spec, key))});`;
+  });
   body = body.replace(STATIC_IMPORT, (_whole, list, _quote, spec) => {
     const names = bindings(list);
     const binding = names.map(({ from, to }) => (from === to ? from : `${from}: ${to}`)).join(", ");
     return `const { ${binding} } = await __llmRequire(${JSON.stringify(resolveSpecifier(spec, key))});`;
   });
+  body = body.replace(BARE_IMPORT, (_whole, _quote, spec) => `await __llmRequire(${JSON.stringify(resolveSpecifier(spec, key))});`);
   body = body.replace(EXPORT_LIST, (_whole, list) => {
     for (const { from, to } of bindings(list)) exported.set(to, from);
     return "";
@@ -80,8 +91,12 @@ export function transformModule(source, key) {
     exported.set(name, name);
     return `${kind} ${name}`;
   });
+  body = body.replace(DYNAMIC_IMPORT, (_whole, _quote, spec) => `__llmRequire(${JSON.stringify(resolveSpecifier(spec, key))})`);
+  body = body.replace(META_URL, "__llmUrl");
 
   for (const [pattern, what] of [
+    [/^[ \t]*export\s+\*/m, "export * from"],
+    [/^[ \t]*export\s+\{[^}]*\}\s*from/m, "export { … } from"],
     [/^[ \t]*export\s/m, "export"],
     [/^[ \t]*import\s/m, "import"],
   ]) {
@@ -89,7 +104,8 @@ export function transformModule(source, key) {
   }
 
   const names = [...exported.entries()].map(([to, from]) => (to === from ? to : `${to}: ${from}`));
-  if (names.length) body += `\n__llmExport({ ${names.join(", ")} });\n`;
+  const all = [...stars.map((name) => `...${name}`), ...names];
+  if (all.length) body += `\n__llmExport({ ${all.join(", ")} });\n`;
   return body;
 }
 
@@ -102,7 +118,12 @@ export function bundle(entry = "src/ui/app.js", root = ROOT) {
     seen.add(key);
     const source = readFileSync(join(root, key), "utf8");
     const deps = [];
-    for (const match of source.matchAll(STATIC_IMPORT)) deps.push(resolveSpecifier(match[3], key));
+    for (const pattern of [STATIC_IMPORT, BARE_IMPORT, EXPORT_STAR]) {
+      pattern.lastIndex = 0;
+      for (const match of source.matchAll(pattern)) deps.push(resolveSpecifier(match[match.length - 1], key));
+    }
+    DYNAMIC_IMPORT.lastIndex = 0;
+    for (const match of source.matchAll(DYNAMIC_IMPORT)) deps.push(resolveSpecifier(match[2], key));
     for (const dep of deps) visit(dep);
     order.push([key, transformModule(source, key)]);
   };
@@ -150,14 +171,76 @@ function faviconLinks() {
 
 const sha256 = (text) => `sha256-${createHash("sha256").update(text, "utf8").digest("base64")}`;
 
+const safeJson = (value) => JSON.stringify(value).replace(/<\/script/gi, "<\\/script");
+
+const SKILL_FRONT_MATTER = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/;
+
+function parseSkillFile(text, fallbackName) {
+  const match = SKILL_FRONT_MATTER.exec(String(text ?? ""));
+  if (!match) return { name: fallbackName, description: "", hosts: [], version: null, keywords: [], triggers: [], body: String(text ?? "").trim() };
+  const meta = {};
+  for (const line of match[1].split(/\r?\n/)) {
+    const kv = /^([a-zA-Z_-]+)\s*:\s*(.*)$/.exec(line.trim());
+    if (!kv) continue;
+    let value = kv[2].trim().replace(/^["']|["']$/g, "");
+    if (value.startsWith("[") && value.endsWith("]")) {
+      value = value.slice(1, -1).split(",").map((s) => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+    }
+    meta[kv[1]] = value;
+  }
+  const body = match[2].trim();
+  const triggers = [];
+  const section = /^##\s+When to use\b[^\n]*\n([\s\S]*?)(?=^##\s|\Z)/im.exec(body);
+  if (section) {
+    for (const line of section[1].split(/\r?\n/)) {
+      const bullet = /^\s*[-*]\s+(.+)$/.exec(line);
+      if (bullet) triggers.push(bullet[1].trim());
+    }
+  }
+  return {
+    name: meta.name || fallbackName,
+    description: meta.description || "",
+    hosts: Array.isArray(meta.hosts) ? meta.hosts : meta.hosts ? [meta.hosts] : [],
+    version: meta.version == null ? null : /^\d+$/.test(String(meta.version)) ? Number(meta.version) : meta.version,
+    keywords: Array.isArray(meta.keywords) ? meta.keywords : meta.keywords ? [meta.keywords] : [],
+    triggers,
+    body,
+  };
+}
+
+/** Inline all SKILL.md packs from skills/ into the bundle so the pane needs no server. */
+export function inlineSkills(dir = join(ROOT, "skills")) {
+  if (!existsSync(dir)) return [];
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const file = join(dir, entry.name, "SKILL.md");
+    if (!existsSync(file)) continue;
+    out.push(parseSkillFile(readFileSync(file, "utf8"), entry.name));
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Inline static JSON assets (the Office.js reference index) keyed by repo path. */
+export function inlineAssets(root = ROOT) {
+  const out = {};
+  const apiRef = join(root, "references/officejs.json");
+  if (existsSync(apiRef)) out["references/officejs.json"] = readFileSync(apiRef, "utf8");
+  return out;
+}
+
 // ─────────────────────────────────────────────────────────────────────── the page
 
 /** The whole page: template, stylesheet, one script, and the policy that pins the script. */
 export function buildPage({ template, css, pagesUrl, origins = null }) {
   const order = bundle();
+  const skills = inlineSkills();
+  const assets = inlineAssets();
   const script = [
     "// llm-office, built. One file: this script is the whole pane.",
-    `globalThis.__LLM_OFFICE_PAGES__ = ${JSON.stringify(pagesUrl)};`,
+    `globalThis.__LLM_OFFICE_PAGES__ = ${safeJson(pagesUrl)};`,
+    `globalThis.__LLM_OFFICE_SKILLS__ = ${safeJson(skills)};`,
+    `globalThis.__LLM_OFFICE_ASSETS__ = ${safeJson(assets)};`,
     RUNTIME,
     ...order.map(([key, body]) => `__llmDefine(${JSON.stringify(key)}, async (__llmExports, __llmRequire, __llmUrl, __llmExport) => {\n${body}\n});`),
     `__llmRequire(${JSON.stringify("src/ui/app.js")}).catch((error) => console.error("[llm-office] the pane did not start:", error));`,

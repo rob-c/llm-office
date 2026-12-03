@@ -1,0 +1,255 @@
+// A1 notation, in JavaScript rather than in Excel.
+//
+// It is testable, and it lets a write be described — and previewed — before
+// anything is touched. Every host that uses a grid addresses cells through this
+// module; nothing else in the codebase parses an address.
+
+export function columnToNumber(letters) {
+  let n = 0;
+  for (const ch of letters.toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64);
+  return n;
+}
+
+export function numberToColumn(n) {
+  let s = "";
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    s = String.fromCharCode(65 + rem) + s;
+    n = Math.floor((n - 1) / 26);
+  }
+  return s;
+}
+
+/** "B2" → { row: 2, col: 2 }. Throws on nonsense. */
+export function parseCell(text) {
+  const m = /^\$?([A-Za-z]{1,3})\$?(\d{1,7})$/.exec(String(text).trim());
+  if (!m) throw new Error(`${text} is not a cell address like B2`);
+  return { row: Number(m[2]), col: columnToNumber(m[1]) };
+}
+
+export function formatCell({ row, col }) {
+  return `${numberToColumn(col)}${row}`;
+}
+
+/**
+ * "B2", "B2:D20", "Sheet1!B2:D20", "A:A" (whole column), "1:1" (whole row).
+ * Whole row/column ranges come back with `entireColumn`/`entireRow` set so the
+ * caller can resolve them against the used range instead of a million cells.
+ */
+export function parseRange(text) {
+  const raw = String(text).trim();
+  const bang = raw.lastIndexOf("!");
+  const local = bang === -1 ? raw : raw.slice(bang + 1);
+  const sheet = bang === -1 ? null : raw.slice(0, bang).replace(/^'|'$/g, "");
+  const parts = local.split(":");
+  if (parts.length > 2) throw new Error(`${text} is not a range`);
+
+  const wholeColumn = /^\$?[A-Za-z]{1,3}$/.test(parts[0]) && (parts.length === 1 || /^\$?[A-Za-z]{1,3}$/.test(parts[1]));
+  const wholeRow = /^\$?\d{1,7}$/.test(parts[0]) && (parts.length === 1 || /^\$?\d{1,7}$/.test(parts[1]));
+
+  if (wholeColumn) {
+    const a = columnToNumber(parts[0].replace(/\$/g, ""));
+    const b = columnToNumber((parts[1] ?? parts[0]).replace(/\$/g, ""));
+    const out = {
+      entireColumn: true,
+      start: { row: 1, col: Math.min(a, b) },
+      end: { row: 1, col: Math.max(a, b) },
+    };
+    if (sheet) out.sheet = sheet;
+    return out;
+  }
+  if (wholeRow) {
+    const a = Number(parts[0].replace(/\$/g, ""));
+    const b = Number((parts[1] ?? parts[0]).replace(/\$/g, ""));
+    const out = {
+      entireRow: true,
+      start: { row: Math.min(a, b), col: 1 },
+      end: { row: Math.max(a, b), col: 1 },
+    };
+    if (sheet) out.sheet = sheet;
+    return out;
+  }
+
+  const start = parseCell(parts[0]);
+  const end = parts[1] ? parseCell(parts[1]) : start;
+  const out = {
+    start: { row: Math.min(start.row, end.row), col: Math.min(start.col, end.col) },
+    end: { row: Math.max(start.row, end.row), col: Math.max(start.col, end.col) },
+  };
+  if (sheet) out.sheet = sheet;
+  return out;
+}
+
+export function formatRange({ start, end, entireColumn, entireRow }) {
+  if (entireColumn) return `${numberToColumn(start.col)}:${numberToColumn(end.col)}`;
+  if (entireRow) return `${start.row}:${end.row}`;
+  const a = formatCell(start);
+  const b = formatCell(end);
+  return a === b ? a : `${a}:${b}`;
+}
+
+export function bounds({ start, end }) {
+  return {
+    r1: start.row - 1,
+    c1: start.col - 1,
+    r2: end.row - 1,
+    c2: end.col - 1,
+    rows: end.row - start.row + 1,
+    cols: end.col - start.col + 1,
+  };
+}
+
+export function fromBounds({ r1, c1, r2, c2 }) {
+  return {
+    start: { row: r1 + 1, col: c1 + 1 },
+    end: { row: r2 + 1, col: c2 + 1 },
+  };
+}
+
+/** The number of cells a range covers. Guards against "A:A" being 1 048 576. */
+export function cellCount(range) {
+  if (range.entireColumn || range.entireRow) return Infinity;
+  return (range.end.row - range.start.row + 1) * (range.end.col - range.start.col + 1);
+}
+
+export function addressWithSheet(sheet, address) {
+  return sheet ? `${sheet}!${address}` : address;
+}
+
+/** 'Q1 Sales'!  — a sheet name as a formula writes it. */
+export function quoteSheet(name) {
+  return `'${String(name).replace(/'/g, "''")}'`;
+}
+
+// A reference with no sheet in front of it: A1, $B$2, A1:C9, B:B, 2:5. It must not follow
+// "!" (already qualified), ":" (second half of a range), or a name character, and must not
+// be followed by "(" (LOG10) or more name characters. No lookbehind: an older WebKit
+// refuses the whole module for one.
+const BARE_REF =
+  /(^|[^A-Za-z0-9_.!$:])(\$?[A-Za-z]{1,3}\$?\d{1,7}(?::\$?[A-Za-z]{1,3}\$?\d{1,7})?|\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3}|\$?\d{1,7}:\$?\d{1,7})(?![A-Za-z0-9_(.!])/g;
+
+/**
+ * Give every sheet-less reference in a formula a sheet, so the formula means the same
+ * thing wherever it is evaluated. Text in double quotes and quoted sheet names are
+ * left exactly as they are.
+ *
+ *   qualifyFormula('=SUMIF(B2:B33,"North",F2:F33)', "Sales")
+ *     → =SUMIF('Sales'!B2:B33,"North",'Sales'!F2:F33)
+ */
+export function qualifyFormula(formula, sheet) {
+  const text = String(formula ?? "");
+  if (!sheet) return text;
+  const prefix = `${quoteSheet(sheet)}!`;
+  return text
+    .split(/("(?:[^"]|"")*"|'(?:[^']|'')*'![$A-Za-z0-9:]*)/)
+    .map((part, i) => (i % 2 ? part : part.replace(BARE_REF, (m, before, ref) => `${before}${prefix}${ref}`)))
+    .join("");
+}
+
+const A1_REF = String.raw`\$?[A-Za-z]{1,3}\$?\d{1,7}(?::\$?[A-Za-z]{1,3}\$?\d{1,7})?`;
+const ANY_REF = new RegExp(String.raw`(?:('(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!)?(${A1_REF})(?![A-Za-z0-9_(.!])`, "g");
+
+/**
+ * The cells a formula reads, in the order it names them: its direct precedents, from
+ * the text alone. `sheet` is where the formula lives, for references that name none.
+ *
+ *   formulaReferences("=SUM(B2:B9)/Targets!$C$1", "Sales")
+ *     → [{sheet:"Sales", address:"B2:B9"}, {sheet:"Targets", address:"C1"}]
+ */
+export function formulaReferences(formula, sheet = null) {
+  // Blank out text in double quotes, keeping the length so positions still line up.
+  const text = String(formula ?? "").replace(/"(?:[^"]|"")*"/g, (m) => `"${" ".repeat(m.length - 2)}"`);
+  const out = [];
+  const seen = new Set();
+  for (const m of text.matchAll(ANY_REF)) {
+    // A bare reference must not be the tail of a name (Rate2024) or of another reference.
+    if (!m[1] && m.index > 0 && /[A-Za-z0-9_.$:!']/.test(text[m.index - 1])) continue;
+    const on = m[1] ? m[1].replace(/^'|'$/g, "").replace(/''/g, "'") : sheet;
+    const address = m[2].replace(/\$/g, "").toUpperCase();
+    const key = `${on}!${address}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ sheet: on, address });
+  }
+  return out;
+}
+
+// ────────────────────────────────────────────── a formula, or text that starts with "="?
+
+// 10, 2.5, .5, 50%: a number as a formula writes it — no sign (that is an operator) and no
+// thousands separators (those make "1,200" two arguments).
+const LITERAL_NUMBER = /^(?:\d+(?:\.\d+)?|\.\d+)%?$/;
+const CELL_REF = /^\$?[A-Za-z]{1,3}\$?\d{1,7}$/;
+// SUM(, AVERAGE(, IFERROR(: a call. What is inside the brackets is Excel's business —
+// "B3:B10", ">1", a quoted string, an array constant — so only the shape is checked.
+const FORMULA_CALL = /^[A-Za-z_][A-Za-z0-9_.]*\(/;
+// 'My Sheet'!B4 and Sales!B4: a reference that names its sheet.
+const SHEET_REF = /^(?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!\$?[A-Za-z]{1,3}\$?\d{1,7}$/;
+const OPERATORS = "+-*/^&=<>";
+
+/** Where the bracket opened at `open` closes, or -1. Text between double quotes is skipped. */
+function closing(text, open) {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === '"') {
+      i = text.indexOf('"', i + 1);
+      if (i < 0) return -1;
+    } else if (text[i] === "(") depth += 1;
+    else if (text[i] === ")" && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** One operand: a number, a cell, a call, a quoted string, or a whole bracketed expression. */
+function isOperand(text) {
+  const s = text.trim();
+  if (LITERAL_NUMBER.test(s) || CELL_REF.test(s) || SHEET_REF.test(s) || /^"[^"]*"$/.test(s)) return true;
+  const open = s.indexOf("(");
+  if (open < 0 || closing(s, open) !== s.length - 1) return false;
+  if (FORMULA_CALL.test(s)) return true;
+  return open === 0 && isExpression(s.slice(1, -1));
+}
+
+/** Operands joined by operators at the top level: "B14-B4", "2*(B3+B4)", 'A1&" of "&B1'. */
+function isExpression(text) {
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      i = text.indexOf('"', i + 1);
+      if (i < 0) return false;
+    } else if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      if (--depth < 0) return false;
+    } else if (!depth && OPERATORS.includes(ch)) {
+      // A sign in front of the first operand is part of it: "=+2", "=-B4".
+      if (!i && (ch === "+" || ch === "-")) from = 1;
+      else if (!isOperand(text.slice(from, i))) return false;
+      else from = i + 1;
+    }
+  }
+  // Balanced brackets, then the operands: checked in this order so an unclosed bracket is
+  // refused by the scan that finds it rather than as a side effect of the count.
+  return isOperand(text.slice(from)) && depth === 0;
+}
+
+/**
+ * Is this string a formula, or text that happens to begin with "="?
+ *
+ * Live, 2026-12-01: in four of four workbooks the model wrote its totals with
+ * `write_range`, the sheet showed the literal "=SUM(C4:C9)", and the warning the result
+ * carried changed nothing. Keeping every "=" string as text protects nothing —
+ * `write_formulas` takes any formula anyway — and loses what the model meant, so the
+ * shape decides: a call, or an arithmetic expression of references, numbers and
+ * operators with balanced brackets, is a formula; "= not applicable" and "=see note"
+ * are text.
+ *
+ *   looksLikeFormula("=SUM(B3:B10)")     → true    looksLikeFormula("=B14-B4") → true
+ *   looksLikeFormula("=AVERAGE(B2:B9)") → true    looksLikeFormula("= not applicable") → false
+ */
+export function looksLikeFormula(value) {
+  if (typeof value !== "string") return false;
+  const text = value.trim();
+  return text.startsWith("=") && isExpression(text.slice(1));
+}

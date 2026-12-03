@@ -436,3 +436,338 @@ h3 {
 .spacer {
   flex: 1;
 }
+
+/* ── toolbar, mode selector, undo bar ───────────────────────────────────── */
+
+.chat-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+
+.chat-toolbar select {
+  width: auto;
+  padding: 2px 6px;
+  font-size: 12px;
+}
+
+.chat-toolbar button {
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+.undo-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.undo-bar button {
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+/* ── markdown & clickable citations ─────────────────────────────────────── */
+
+.msg .body {
+  white-space: normal;
+}
+
+.msg.user .body {
+  white-space: pre-wrap;
+}
+
+.msg .body p {
+  margin: 0 0 6px;
+}
+
+.msg .body p:last-child {
+  margin-bottom: 0;
+}
+
+.msg .body ul,
+.msg .body ol {
+  margin: 4px 0 6px;
+  padding-left: 18px;
+}
+
+.msg .body pre {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 6px 8px;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+  margin: 4px 0 6px;
+}
+
+.msg .body code {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.msg .body table {
+  border-collapse: collapse;
+  font-size: 12px;
+  margin: 6px 0;
+  width: 100%;
+}
+
+.msg .body th,
+.msg .body td {
+  border: 1px solid var(--line);
+  padding: 3px 6px;
+  text-align: left;
+}
+
+.msg .body th {
+  background: var(--surface);
+}
+
+.cite {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--accent);
+  cursor: pointer;
+  vertical-align: baseline;
+}
+
+.cite:hover {
+  border-color: var(--accent);
+}
+
+/* ── review cards & ask_person prompt ───────────────────────────────────── */
+
+.review-card,
+.ask-card {
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--warn);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.review-card.destructive {
+  border-left-color: var(--bad);
+}
+
+.review-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 4px 0;
+  border-top: 1px dotted var(--line);
+}
+
+.review-item:first-of-type {
+  border-top: none;
+}
+
+.review-item-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.review-why {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.risk-tag {
+  font-family: var(--mono);
+  font-size: 10px;
+  text-transform: uppercase;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  color: var(--muted);
+  flex: none;
+}
+
+.risk-tag.destructive {
+  color: var(--bad);
+  border-color: var(--bad);
+}
+
+.risk-tag.overwrite,
+.risk-tag.structural {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.ask-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.warning-banner {
+  border: 1px solid var(--warn);
+  border-radius: var(--radius);
+  padding: 6px 8px;
+  font-size: 12px;
+  color: var(--warn);
+  background: var(--surface);
+}
+
+/* ── timed auto-apply pill, insights, @mentions, attachments, diffs ─────── */
+
+.yolo-timer {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--warn);
+  color: var(--warn);
+}
+
+.insights {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: center;
+  margin-top: 4px;
+}
+
+.insight-chip {
+  font-size: 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: var(--surface);
+  color: var(--fg);
+}
+
+.insight-chip.warn {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.mention-menu {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
+  max-height: 150px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.mention-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 0;
+  text-align: left;
+  font-size: 12px;
+  background: transparent;
+}
+
+.mention-item:hover {
+  background: var(--surface);
+}
+
+.attachments-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.attachment-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-family: var(--mono);
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.attachment-pill button {
+  border: none;
+  padding: 0 2px;
+  background: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.diff-preview {
+  margin-top: 4px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 11px;
+  max-height: 120px;
+  overflow: auto;
+}
+
+.diff-del {
+  color: var(--bad);
+  text-decoration: line-through;
+}
+
+.diff-ins {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.diff-grid {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 11px;
+}
+
+.diff-grid td {
+  border: 1px solid var(--line);
+  padding: 2px 4px;
+}
+
+.diff-grid td.changed {
+  background: rgba(47, 111, 79, 0.12);
+}
+
+.diff-grid td.formula {
+  color: var(--accent);
+}
+
+.confirm-delete {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--bad);
+}
+
+.confirm-delete input {
+  width: 96px;
+  padding: 3px 6px;
+  font-family: var(--mono);
+  font-size: 12px;
+}

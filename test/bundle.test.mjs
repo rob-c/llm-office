@@ -150,9 +150,19 @@ test("no file in the repository or the bundle mentions the sibling project, its 
 
 test("the page contains no address but the ones in the inventory", () => {
   const allowed = new Set(URL_INVENTORY.map((entry) => entry.url));
-  // The build's placeholder Pages URL and the two CSP loopback sources are the only
-  // other strings that look like addresses, and each is accounted for here.
-  const extra = [fresh.pagesUrl, fresh.pagesUrl.replace(/\/$/, ""), "http://localhost:*", "http://127.0.0.1:*", `${BUNDLE_ORIGIN}/`];
+  // The build's placeholder Pages URL, the two CSP loopback sources, and the seven standard
+  // OOXML XML namespace URIs required by Word's insertOoxml flat-OPC format (never fetched)
+  // are the only other strings that look like addresses, and each is accounted for here.
+  const ooxmlNamespaces = [
+    "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "http://schemas.openxmlformats.org/drawingml/2006/main",
+    "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+    "http://schemas.microsoft.com/office/2006/xmlPackage",
+    "http://schemas.openxmlformats.org/package/2006/relationships",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument",
+  ];
+  const extra = [fresh.pagesUrl, fresh.pagesUrl.replace(/\/$/, ""), "http://localhost:*", "http://127.0.0.1:*", `${BUNDLE_ORIGIN}/`, ...ooxmlNamespaces];
   for (const url of extra) allowed.add(url);
   const unknown = urlsIn(page).filter((url) => !allowed.has(url) && ![...allowed].some((known) => url.startsWith(known)));
   assert.deepEqual(unknown, [], "an address is in the page that the inventory does not explain");
