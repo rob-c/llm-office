@@ -340,8 +340,8 @@ function chatView() {
     },
   });
 
-  const sendButton = h("button", { type: "button", class: "primary", id: "send", disabled: !configured, onclick: () => send() }, "Send");
-  const stopButton = h("button", { type: "button", class: "secondary", id: "stop", hidden: true, onclick: () => stop() }, "Stop");
+  const sendButton = h("button", { type: "button", class: "primary", id: "send", disabled: !configured || state.streaming, onclick: () => send() }, "Send");
+  const stopButton = h("button", { type: "button", class: "secondary", id: "stop", hidden: !state.streaming, onclick: () => stop() }, "Stop");
 
   const footer = h(
     "div",
@@ -460,8 +460,11 @@ async function send() {
   }
 
   input.value = "";
+  document.querySelector("#transcript .empty")?.remove();
   transcriptPush({ kind: "user", text });
   document.getElementById("transcript")?.append(userBubble(text));
+  const entry = { kind: "assistant", text: "", thinking: "", chips: [] };
+  transcriptPush(entry);
   const bubble = openBubble();
   setStreaming(true);
   state.abort = new AbortController();
@@ -481,33 +484,46 @@ async function send() {
       onEvent: (event) => {
         if (event.type === "text") {
           streamingText.push(event.text);
+          entry.text += event.text;
           bubble.appendText(event.text);
         } else if (event.type === "thinking") {
+          entry.thinking += event.text;
           bubble.appendThinking(event.text);
         } else if (event.type === "tool_start") {
-          bubble.chip(`${event.name}…`, null);
+          const label = `${event.name}…`;
+          entry.chips.push({ label, ok: null });
+          bubble.chip(label, null);
         } else if (event.type === "tool_result") {
-          bubble.chip(event.ok ? `${event.name} ok` : `${event.name} failed`, event.ok);
+          const label = event.ok ? `${event.name} ok` : `${event.name} failed`;
+          entry.chips.push({ label, ok: event.ok });
+          bubble.chip(label, event.ok);
         }
       },
       signal: state.abort.signal,
     });
+    entry.text = result.text;
     state.messages = [...result.messages, { role: "assistant", content: result.text }];
-    transcriptPush({ kind: "assistant", text: result.text });
   } catch (error) {
     const aborted = error?.name === "AbortError" || state.abort?.signal.aborted;
     if (aborted) {
+      entry.text += "\n(stopped)";
       bubble.appendText("\n(stopped)");
       if (streamingText.length) state.messages = [...entered, { role: "assistant", content: streamingText.join("") }];
     } else {
       const message = error?.message ?? String(error);
-      bubble.fail(message === UNREACHABLE ? "Could not reach the model server." : message, hintFor(error));
+      const display = message === UNREACHABLE ? "Could not reach the model server." : message;
+      entry.text = entry.text ? `${entry.text}\n${display}` : display;
+      bubble.fail(display, hintFor(error));
       state.messages = entered;
     }
-    if (error && error.code) bubble.chip(error.code, false);
+    if (error && error.code) {
+      entry.chips.push({ label: error.code, ok: false });
+      bubble.chip(error.code, false);
+    }
   } finally {
     setStreaming(false);
     state.abort = null;
+    if (!bubble.node.isConnected && state.view === "chat") render();
   }
 }
 
