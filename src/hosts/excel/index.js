@@ -251,14 +251,46 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
         const ws = ctx.workbook.worksheets.getItem(sheet);
         ws.load("name");
         const range = ws.getRange(address);
-        range.load("text");
+        range.load(["text", "values", "columnCount", "format/font/size"]);
         await ctx.sync();
+        const colCount = Math.min(Number(range.columnCount) || (range.text?.[0]?.length ?? 0), 26);
+        const colWidths = [];
+        if (colCount > 0 && typeof range.getColumn === "function") {
+          const cols = [];
+          for (let c = 0; c < colCount; c += 1) {
+            const col = range.getColumn(c);
+            col.format.load("columnWidth");
+            cols.push(col);
+          }
+          try {
+            await ctx.sync();
+            for (const col of cols) colWidths.push(Number(col.format?.columnWidth));
+          } catch {
+            /* fall back to displayed-text check only */
+          }
+        }
+        const fontSize = Number(range.format?.font?.size) || 11;
         const columns = [];
-        (range.text ?? []).forEach((row, r) =>
+        const rows = range.text ?? [];
+        const vals = range.values ?? [];
+        rows.forEach((row, r) =>
           (row ?? []).forEach((shown, c) => {
-            if (!ONLY_HASHES.test(String(shown ?? "").trim())) return;
+            const text = String(shown ?? "").trim();
+            if (!text) return;
             const col = start.col + c;
-            if (!columns.includes(col)) columns.push(col);
+            if (columns.includes(col)) return;
+            if (ONLY_HASHES.test(text)) {
+              columns.push(col);
+              return;
+            }
+            // Excel for Mac returns the formatted number in range.text rather than "####",
+            // so also compare the actual column width (points) against the width a numeric
+            // value needs to render without overflowing into ####.
+            const width = colWidths[c];
+            if (typeof vals[r]?.[c] === "number" && Number.isFinite(width) && width > 0) {
+              const needed = text.length * (fontSize * 0.45) + 3;
+              if (width < needed) columns.push(col);
+            }
           }),
         );
         if (!columns.length) return null;

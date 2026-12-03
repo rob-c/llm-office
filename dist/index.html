@@ -6,7 +6,7 @@
     <!-- The policy is written here by scripts/build.mjs, first in the head, before
          anything that could make a request. It is a meta element because GitHub Pages
          sends no CSP header and a static file cannot. -->
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ltE9QA2W7eD1ObYBJbGBFJ9XxiAdCmmZvs2xOoFKijM=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-WN9+DPlVMP/J8Mg4C7i1xggG1L6LSHefZ/k/f0GJ3jE=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
   <meta name="referrer" content="no-referrer" />
   <meta http-equiv="X-DNS-Prefetch-Control" content="off" />
     <!--
@@ -10285,14 +10285,46 @@ function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, recalcT
         const ws = ctx.workbook.worksheets.getItem(sheet);
         ws.load("name");
         const range = ws.getRange(address);
-        range.load("text");
+        range.load(["text", "values", "columnCount", "format/font/size"]);
         await ctx.sync();
+        const colCount = Math.min(Number(range.columnCount) || (range.text?.[0]?.length ?? 0), 26);
+        const colWidths = [];
+        if (colCount > 0 && typeof range.getColumn === "function") {
+          const cols = [];
+          for (let c = 0; c < colCount; c += 1) {
+            const col = range.getColumn(c);
+            col.format.load("columnWidth");
+            cols.push(col);
+          }
+          try {
+            await ctx.sync();
+            for (const col of cols) colWidths.push(Number(col.format?.columnWidth));
+          } catch {
+            /* fall back to displayed-text check only */
+          }
+        }
+        const fontSize = Number(range.format?.font?.size) || 11;
         const columns = [];
-        (range.text ?? []).forEach((row, r) =>
+        const rows = range.text ?? [];
+        const vals = range.values ?? [];
+        rows.forEach((row, r) =>
           (row ?? []).forEach((shown, c) => {
-            if (!ONLY_HASHES.test(String(shown ?? "").trim())) return;
+            const text = String(shown ?? "").trim();
+            if (!text) return;
             const col = start.col + c;
-            if (!columns.includes(col)) columns.push(col);
+            if (columns.includes(col)) return;
+            if (ONLY_HASHES.test(text)) {
+              columns.push(col);
+              return;
+            }
+            // Excel for Mac returns the formatted number in range.text rather than "####",
+            // so also compare the actual column width (points) against the width a numeric
+            // value needs to render without overflowing into ####.
+            const width = colWidths[c];
+            if (typeof vals[r]?.[c] === "number" && Number.isFinite(width) && width > 0) {
+              const needed = text.length * (fontSize * 0.45) + 3;
+              if (width < needed) columns.push(col);
+            }
           }),
         );
         if (!columns.length) return null;
@@ -12071,9 +12103,21 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
         // not where the model thought it went (seen live, 2026-12-01).
         const before = await paragraphCount(ctx);
         const at = replacing ? await selectionParagraph(ctx) : null;
-        target.insertOoxml(xml, replacing ? "Replace" : "End");
-        await ctx.sync();
-        const placed = landedAt(replacing ? at.index : before);
+        if (replacing) {
+          target.insertOoxml(xml, "Replace");
+          await ctx.sync();
+        } else {
+          // Word joins body.insertOoxml(..., "End") onto the previous paragraph (inheriting
+          // its heading style). Create a fresh Normal paragraph first, then replace it so
+          // the inserted OOXML lands cleanly on its own paragraph(s).
+          const anchor = ctx.document.body.insertParagraph("", "End");
+          anchor.style = "Normal";
+          await ctx.sync();
+          anchor.insertOoxml(xml, "Replace");
+          await ctx.sync();
+        }
+        const after = await paragraphCount(ctx);
+        const placed = landedAt(replacing ? at.index : Math.min(before, Math.max(0, after - 1)));
         const notes = [];
         if (wrapped) notes.push("The fragment was wrapped in a flat OPC package: Word's insertOoxml takes a package, not a bare fragment.");
         if (styled) {
@@ -12840,7 +12884,11 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
 
     async "word.list_bookmarks"() {
       return run(async (ctx) => {
-        const res = ctx.document.body.getBookmarks(true, true);
+        const range = ctx.document.body.getRange("Whole");
+        if (typeof range.getBookmarks !== "function") {
+          throw new HostError(CODES.UNSUPPORTED, "this Word build cannot list bookmarks (needs WordApi 1.4)");
+        }
+        const res = range.getBookmarks(true, true);
         await ctx.sync();
         return { bookmarks: res.value ?? [] };
       });
@@ -13181,24 +13229,28 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
     if (verb === "word.set_table_cell") {
       // The text and whatever formatting the change touched, as they were: shading is the
       // cell's, colour and weight are the font's, and each is put back separately.
+      const wantsFont = args.text_color !== undefined || args.bold !== undefined;
       const was = await run(async (ctx) => {
-        const { table } = await tableAt(ctx, args.table);
+        const { table, rows, cols } = await tableAt(ctx, args.table);
+        if (!Number.isInteger(args.row) || !Number.isInteger(args.col) || args.row < 0 || args.col < 0 || args.row >= rows || args.col >= cols) {
+          return null;
+        }
         const cell = table.getCell(args.row, args.col);
         cell.load("value,shadingColor");
-        if (args.fill !== undefined || args.text_color !== undefined || args.bold !== undefined) cell.body.font.load("color,bold");
+        if (wantsFont) cell.body.font.load("color,bold");
         await ctx.sync();
         return {
           text: cell.value,
           shading: cell.shadingColor,
-          colour: cell.body?.font?.color ?? null,
-          bold: Boolean(cell.body?.font?.bold),
+          colour: wantsFont ? (cell.body?.font?.color ?? null) : null,
+          bold: wantsFont ? Boolean(cell.body?.font?.bold) : undefined,
         };
       });
-      if (was.text === undefined) return null;
+      if (!was || was.text === undefined) return null;
       const back = { table: args.table, row: args.row, col: args.col, text: was.text };
       if (args.fill !== undefined && was.shading !== undefined) back.fill = was.shading;
       if (args.text_color !== undefined && was.colour !== null) back.text_color = was.colour;
-      if (args.bold !== undefined) back.bold = was.bold;
+      if (args.bold !== undefined && was.bold !== undefined) back.bold = was.bold;
       return { verb: "word.set_table_cell", args: back };
     }
     if (verb === "word.add_table_row") {
@@ -14537,10 +14589,24 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
         if (!slide) throw new HostError(CODES.BOUNDS, `there is no slide ${(index ?? 0) + 1}`);
         const items = (await namedShapes(ctx, slide)).slice(0, LIMITS.shapes);
         const texts = await textsOf(ctx, items);
-        const shapes = items.map((s, i) => ({
-          name: s.name,
-          ...(texts[i] === null ? { kind: kindOf(s), text: "" } : { text: clip(texts[i], LIMITS.chars) }),
-        }));
+        const shapes = [];
+        for (let i = 0; i < items.length; i += 1) {
+          const s = items[i];
+          if (texts[i] !== null) {
+            shapes.push({ name: s.name, text: clip(texts[i], LIMITS.chars) });
+            continue;
+          }
+          const kind = kindOf(s);
+          if (kind === "table") {
+            const rows = await tableValuesOf(ctx, s);
+            if (rows) {
+              const joined = rows.map((row) => row.join(" | ")).join("\n");
+              shapes.push({ name: s.name, kind, rows, text: clip(joined, LIMITS.chars) });
+              continue;
+            }
+          }
+          shapes.push({ name: s.name, kind, text: "" });
+        }
         let notes = null;
         if (args.include_notes && slide.notesSlide) {
           slide.notesSlide.load("body/text");
@@ -14669,12 +14735,37 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
           if (hits.length >= max) break;
           const items = await namedShapes(ctx, slide);
           const texts = await textsOf(ctx, items);
-          items.forEach((shape, n) => {
-            const text = texts[n] ?? "";
-            const at = text.toLowerCase().indexOf(query.toLowerCase());
-            if (at === -1 || hits.length >= max) return;
-            hits.push({ slide: index, shape: shape.name, text: clip(text.slice(Math.max(0, at - 40)), 160), anchor: pptAnchor(index, shape.name) });
-          });
+          const lowerQuery = query.toLowerCase();
+          for (let n = 0; n < items.length; n += 1) {
+            if (hits.length >= max) break;
+            const shape = items[n];
+            if (texts[n] !== null) {
+              const text = texts[n] ?? "";
+              const at = text.toLowerCase().indexOf(lowerQuery);
+              if (at !== -1) {
+                hits.push({ slide: index, shape: shape.name, text: clip(text.slice(Math.max(0, at - 40)), 160), anchor: pptAnchor(index, shape.name) });
+              }
+            } else if (kindOf(shape) === "table") {
+              const rows = await tableValuesOf(ctx, shape);
+              if (!rows) continue;
+              for (let r = 0; r < rows.length && hits.length < max; r += 1) {
+                for (let c = 0; c < rows[r].length && hits.length < max; c += 1) {
+                  const cellText = rows[r][c] ?? "";
+                  const at = cellText.toLowerCase().indexOf(lowerQuery);
+                  if (at !== -1) {
+                    hits.push({
+                      slide: index,
+                      shape: shape.name,
+                      row: r,
+                      col: c,
+                      text: clip(cellText.slice(Math.max(0, at - 40)), 160),
+                      anchor: pptAnchor(index, shape.name),
+                    });
+                  }
+                }
+              }
+            }
+          }
         }
         return { query, hits, slides: slides.items.length, ...(span.whole ? {} : { from: span.from, to: span.to }) };
       });
@@ -15460,19 +15551,49 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
       });
     },
 
-    async "ppt.hide_slide"(args = {}) {
-      return run(async (ctx) => {
-        const slide = await shapesOf(ctx, targetIndex(args));
-        const hidden = args.hidden !== false;
-        slide.load("isHidden");
-        await ctx.sync();
-        const before = Boolean(slide.isHidden);
-        slide.isHidden = hidden;
-        await ctx.sync();
-        return { ok: true, slide: targetIndex(args), hidden, before };
-      });
+    async "ppt.hide_slide"() {
+      // Office.js PowerPoint.Slide has no slide-visibility property in any shipped
+      // requirement set; refuse explicitly rather than silently setting an inert proxy field.
+      throw new HostError(CODES.UNSUPPORTED, NO_HIDE_SLIDE);
     },
   };
+
+  const NO_HIDE_SLIDE = "Office.js does not expose slide visibility in PowerPoint yet; hide or unhide the slide in PowerPoint's slide list instead";
+
+  /** Read a PowerPoint table shape's 2D cell text (PowerPointApi 1.8), or null if unavailable. */
+  async function tableValuesOf(ctx, shape) {
+    if (typeof shape?.getTable !== "function") return null;
+    try {
+      const table = shape.getTable();
+      table.load("values");
+      await ctx.sync();
+      if (Array.isArray(table.values)) {
+        return table.values.map((row) => (Array.isArray(row) ? row.map((cell) => String(cell ?? "")) : []));
+      }
+    } catch { /* fall back to row/column cell reads below */ }
+    try {
+      const table = shape.getTable();
+      table.load(["rowCount", "columnCount"]);
+      await ctx.sync();
+      const rCount = Math.min(Number(table.rowCount) || 0, 50);
+      const cCount = Math.min(Number(table.columnCount) || 0, 20);
+      if (!rCount || !cCount || typeof table.getCellOrNullObject !== "function") return null;
+      const grid = [];
+      for (let r = 0; r < rCount; r += 1) {
+        const row = [];
+        for (let c = 0; c < cCount; c += 1) {
+          const cell = table.getCellOrNullObject(r, c);
+          cell.load(["isNullObject", "text"]);
+          row.push(cell);
+        }
+        grid.push(row);
+      }
+      await ctx.sync();
+      return grid.map((row) => row.map((cell) => (cell.isNullObject ? "" : String(cell.text ?? ""))));
+    } catch {
+      return null;
+    }
+  }
 
   /** A slide's shapes with name and type loaded. */
   async function namedShapes(ctx, slide) {
@@ -15886,7 +16007,10 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
       requirements: { PowerPointApi: "1.1" },
       // Speaker notes exist in some versions of PowerPoint's API and not in others;
       // where the Slide class has no notesSlide the verb is not offered at all.
-      unavailable: notesMissing ? { "ppt.set_notes": NO_NOTES } : {},
+      unavailable: {
+        ...(notesMissing ? { "ppt.set_notes": NO_NOTES } : {}),
+        "ppt.hide_slide": NO_HIDE_SLIDE,
+      },
       documentId: docIdFrom(documentUrl),
       url: documentUrl,
       readOnly: false,
@@ -18676,7 +18800,11 @@ async function boot() {
         }
       };
       const gated = gateVerbs(VERBS, { isSetSupported });
-      const unavailable = new Set(Object.keys(state.adapter.unavailable ?? {}));
+      const caps = typeof state.adapter.capabilities === "function" ? await state.adapter.capabilities().catch(() => null) : null;
+      const unavailable = new Set([
+        ...Object.keys(state.adapter.unavailable ?? {}),
+        ...Object.keys(caps?.unavailable ?? {}),
+      ]);
       state.supportedVerbs = gated.supported.filter((name) => !unavailable.has(name) && !VERBS[name]?.gated);
       state.skills = installedSkillsFor(hostKind);
       state.slashCommands = slashCommandsFor(hostKind, state.skills);

@@ -2633,7 +2633,11 @@ async function boot() {
         }
       };
       const gated = gateVerbs(VERBS, { isSetSupported });
-      const unavailable = new Set(Object.keys(state.adapter.unavailable ?? {}));
+      const caps = typeof state.adapter.capabilities === "function" ? await state.adapter.capabilities().catch(() => null) : null;
+      const unavailable = new Set([
+        ...Object.keys(state.adapter.unavailable ?? {}),
+        ...Object.keys(caps?.unavailable ?? {}),
+      ]);
       state.supportedVerbs = gated.supported.filter((name) => !unavailable.has(name) && !VERBS[name]?.gated);
       state.skills = installedSkillsFor(hostKind);
       state.slashCommands = slashCommandsFor(hostKind, state.skills);

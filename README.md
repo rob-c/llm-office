@@ -291,7 +291,7 @@ sets so the model is only offered tools this installation can actually run.
 | --- | --- | --- |
 | **Excel** (`Excel.run`) | **88** | Multi-cell range read/write with live formulas (`=AVERAGE(...)`, `=SUM(...)`), formatting, number formats, accounting borders (`grid`/`box`/`total`), print & PDF page setup, find & replace, duplicate removal, tab colour-coding, internal workbook navigation links, row/column outline grouping, structured tables (create, insert calculated columns, total rows, styles), charts, pivot tables, slicers, conditional formatting, data validation, autofilter, sort, fill-down, named ranges, comments, goal seek, formula evaluation, **one-shot `inspect_formulas` model audit**, **one-shot `summarize_column` statistical profiler**, precedent/dependent tracing, sheet management, range image capture |
 | **Word** (`Word.run`) | **50** | Paragraph-window reading & in-place editing preserving styles, direct paragraph/selection formatting, styled headings (`H1`–`H6`), section breaks, search & replace, named style restyling, native footnotes & bookmarks, tables (insert, read, bulk `style_table` zebra banding, cell styling, add/delete rows), bulleted/numbered lists, headers & footers, dynamic fields & TOC, comments & replies, tracked changes (list, accept, reject), flat-OPC OOXML insertion, page setup, images, **one-shot `document_audit`** (heading skips, placeholders, long sentences) |
-| **PowerPoint** (`PowerPoint.run`) | **35** | Deck outline snapshots, live slide & shape selection reading, layout & theme reading, add/duplicate/move/hide/delete slides, solid slide backgrounds, apply layouts, text & bullet editing, text boxes, shapes & diagrams, shape fill/outline/transparency styling, **multi-shape `align_shapes` & distribution**, **one-shot KPI `add_callout_card`**, tables & per-cell `format_table_cell`, theme-coloured Canvas 2D PNG charts, speaker notes, find & replace across slides, slide image capture, **one-shot `deck_audit`** (untitled slides, dense text, overlaps, placeholders) |
+| **PowerPoint** (`PowerPoint.run`) | **34 active** | Deck outline snapshots, live slide & shape selection reading, layout & theme reading, add/duplicate/move/delete slides, solid slide backgrounds, apply layouts, text & bullet editing, text boxes, shapes & diagrams, shape fill/outline/transparency styling, **multi-shape `align_shapes` & distribution**, **one-shot KPI `add_callout_card`**, tables (create, read cells, search text, per-cell `format_table_cell`), theme-coloured Canvas 2D PNG charts, speaker notes (when exposed by host), find & replace across slides, slide image capture, **one-shot `deck_audit`** (untitled slides, dense text, overlaps, placeholders) |
 | **Meta-tools & Skills** | **7 + 14 skills** | `meta.skills_list`, `meta.skills_suggest`, `meta.skills_load` (**14 bundled playbooks** covering financial model audits, executive dashboards, data profiling, sensitivity tables, scenarios, data cleanup, formula debugging, Word academic polish / plain-English / redline summaries, PowerPoint outlines / visual polish / speaker notes), `meta.lookup_api` (offline Office.js index), `meta.ask_person`, `meta.changeset_preview` |
 
 **Editing modes & safety stack** (controlled in the Chat toolbar when editing is enabled in Settings):
@@ -314,10 +314,7 @@ The pane opens on Settings the first time, and nothing can be sent until it is f
 | Authentication | One of: bearer token (`Authorization: Bearer …`), username and password (HTTP basic), a custom header (name and value, e.g. `api-key`), or nothing for a server with auth switched off. |
 | Tools | Whether the model may read the current selection. A second switch allows writing into the document, and is off by default. |
 
-Settings are saved to `localStorage` under one key (`llm-office.settings.v1`) when you
-press **Save**, and **Clear all settings** removes that key — base URL, model and every
-credential with it. Local storage is plain text in your browser profile, not a keychain:
-anybody who can run code in that profile, or read its files, can read it.
+Settings — including any optional saved server profiles for 1-click switching from the header — are saved to `localStorage` under one key (`llm-office.settings.v1`) only when you press **Save** or **Save profile** (**List models** queries your draft without saving it). **Clear all** removes that key — active settings, every saved profile, and every credential with it. Local storage is plain text in your browser profile, not a keychain: anybody who can run code in that profile, or read its files, can read it.
 
 The **Network** panel lists the origin the guard allows, every request made this session,
 and every request refused, from the guard's own memory.
@@ -387,9 +384,9 @@ can change that. The rule in practice:
   the loopback address;
 - page over https → `https://`: fine, subject to CORS and the server's certificate.
 
-The WebKit webview (Office on macOS) is stricter about loopback over http. If a local
-http server is unreachable on a Mac and reachable on Windows, that is the reason, and the
-answer is TLS in front of the server.
+The WebKit webview (Office on macOS) blocks plain-http loopback (`http://localhost` and `http://127.0.0.1`) from an `https` pane before any request leaves the app, so the pane shows its general unreachable error. Use `https://localhost` with a certificate trusted by macOS Keychain (or a TLS proxy) when running a local server on a Mac.
+
+**Request payload size with tools enabled.** Offering the full host tool catalogue adds ~100–135 KB of tool schemas to each chat request. Frontier and modern mid-size models handle this cleanly; very small local models with tight context windows (e.g. 4K–8K tokens) will need either a larger context setting or document tools switched off in Settings.
 
 **What GitHub can and cannot see.** GitHub Pages is a static file host: it serves
 `index.html`, the icons and the manifest, and it sees what any web server sees about that
@@ -456,31 +453,25 @@ the bundle has no route to. `test/bundle.test.mjs` fails if that file grows an a
 bundle cannot contact or drops one it can, and if this section stops naming an address the page
 contains.
 
-### What could not be verified without a real Office host
+### What has been verified, and what has not
 
-Checked here: the built file byte for byte, the settings and client code in Node, the guard
-against a stub server on `127.0.0.1`, and the built page loaded in a plain Chromium browser
-outside Office — where it renders under its own policy, settings survive a reload, a
-streamed turn reaches a local stub with the configured header, and the guard refuses another
-origin's fetch, its WebSocket and its beacon. That run is what caught the guard calling the
-native `fetch` without its window (`Illegal invocation`); there is now a test for it.
+**Verified on macOS Desktop Office (Excel, Word, PowerPoint) and headless Chromium:**
+- The unified three-host manifest (`manifest.xml`) is accepted by Excel, Word, and PowerPoint on macOS, the ribbon button opens the pane, and `Office.onReady` settles cleanly.
+- `localStorage` persists settings separately inside each macOS Office app.
+- The runtime Network Guard patches survive WKWebView (macOS) and Chromium with zero unexpected requests back to the Pages origin across live multi-round tool sessions.
+- WKWebView on macOS blocks plain `http://localhost` from an `https` pane, while `https://localhost` with a locally trusted certificate works cleanly.
+- Automated tests (`npm test`) verify the built bundle byte for byte, CSP pinning, settings, client, guard, all 173 verb routes, next-query completion, and a real headless Chromium load.
 
-None of the following has been run in Excel, Word or PowerPoint, on the desktop or on the
-web, so none of it is claimed:
+**Not yet verified in real hosts (do not assume without testing):**
 
 | Not verified | Why it matters |
 | --- | --- |
-| That the manifest is accepted by a host, that the ribbon button opens the pane, and that `Office.onReady` settles as expected | the build checks structure, Ids, hosts and the absence of a host-specific requirement set — not Office's own validation |
-| `getSelectedDataAsync` and `setSelectedDataAsync` in all three hosts | the code uses only the common API, which is the documented common subset, and "documented" is not "observed" |
-| **Mixed content, loopback**: an https page reaching `http://localhost` or `http://127.0.0.1` | expected to be *allowed* — both are potentially trustworthy — and this is the shape most people will use. Also unverified in the WebKit webview on macOS, which is stricter about plain-http loopback than Chromium, so a server that works on Windows may not work on a Mac |
-| **Mixed content, LAN**: an https page reaching `http://192.168.1.9:8080`, `http://gpu-box.local:8000` or any other non-loopback plain http address | expected to be *blocked* before a request exists, by the webview and not by this code; the settings screen only warns, and the pane then reports it as "could not be reached", which is what a browser cannot distinguish from CORS or a refused key |
-| `localStorage` inside Office webviews: persistence and partitioning | Office on the web runs the pane in an iframe on `*.officeapps.live.com` / `*.sharepoint.com`, where a browser may partition or block storage by top-level site; WebView2 keeps its own profile; clearing the Office cache may take the settings with it. A cleared or blocked store means an empty settings screen, or a Save that reports the settings are kept for this session only |
-| That one manifest with three `Hosts` and three `VersionOverrides` blocks is accepted by every one of the three hosts, and that the ribbon button appears in each | the tests check the structure Office documents — three hosts, one group and one control per host with distinct ids, no single host's requirement set — but Office's own validation and rendering only run in Office. `npm run sideload -- status` proves the file is where the app looks, not that the app took it |
-| What the sideloader's `reg.exe` call does on a real Windows machine, and whether the app reads `HKCU\Software\Microsoft\Office\16.0\WEF\Developer\<Id>` as the manifest path | the command is printed by `--dry-run` and never executed by the tests, which would otherwise write to a real user's registry. Its key and value name follow the documented sideload-location behaviour, and that is as far as this repository can check it |
-| That a manifest update, a new pane URL or a changed origin behaves as expected on a host that has cached an older version | Office caches a sideloaded manifest under `Wef/{…}/Manifests/<Id>_<Version>`; a stale copy would point the pane at an old address. The README says how to clear that cache |
-| Whether Office's own network monitor shows any request from Office.js that this page's policy would then block | the policy names Microsoft's origin rather than each file, so it should not — but it has not been watched in a real webview |
-| Whether the guard's patches survive an Office webview's hardening | the patches replace `fetch`, `XMLHttpRequest.open`, `WebSocket`, `EventSource`, `sendBeacon` and `RTCPeerConnection`; they are proven in Chromium and in Node, not in WebView2 or WKWebView, where a sealed global would leave only the policy |
-| Anything about the server end: CORS headers, a certificate the machine trusts, a proxy in front of a hosted API | those are facts about your server; check with `curl -i -H "Origin: https://<user>.github.io" {base}/models` |
+| **Windows Desktop (WebView2) and Office on the web** | All real-Office runs so far were on macOS Desktop; WebView2 and browser iframe storage partitioning (`*.officeapps.live.com` / `*.sharepoint.com`) have not been tested end to end |
+| **Mixed content, loopback on Windows** (`https` page → `http://localhost`) | Expected to be allowed in WebView2 (Chromium) and confirmed blocked in WKWebView (macOS) |
+| **Mixed content, LAN** (`http://192.168.x.x` or LAN hostnames) | Expected to be blocked by every webview; Settings warns and the pane reports unreachable |
+| **Windows `reg.exe` sideload registration** | Printed by `--dry-run` and unit-tested, never run against a real Windows registry |
+| **Manifest cache invalidation** on Office updates | Office caches sideloaded manifests under `Wef/…/Manifests/`; clearing that cache may be needed after URL or manifest changes |
+| **Your model server's CORS & TLS setup** | Check with `curl -i -H "Origin: https://<user>.github.io" {base}/models` |
 
 ## What enforces it
 

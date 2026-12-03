@@ -401,9 +401,21 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         // not where the model thought it went (seen live, 2026-12-01).
         const before = await paragraphCount(ctx);
         const at = replacing ? await selectionParagraph(ctx) : null;
-        target.insertOoxml(xml, replacing ? "Replace" : "End");
-        await ctx.sync();
-        const placed = landedAt(replacing ? at.index : before);
+        if (replacing) {
+          target.insertOoxml(xml, "Replace");
+          await ctx.sync();
+        } else {
+          // Word joins body.insertOoxml(..., "End") onto the previous paragraph (inheriting
+          // its heading style). Create a fresh Normal paragraph first, then replace it so
+          // the inserted OOXML lands cleanly on its own paragraph(s).
+          const anchor = ctx.document.body.insertParagraph("", "End");
+          anchor.style = "Normal";
+          await ctx.sync();
+          anchor.insertOoxml(xml, "Replace");
+          await ctx.sync();
+        }
+        const after = await paragraphCount(ctx);
+        const placed = landedAt(replacing ? at.index : Math.min(before, Math.max(0, after - 1)));
         const notes = [];
         if (wrapped) notes.push("The fragment was wrapped in a flat OPC package: Word's insertOoxml takes a package, not a bare fragment.");
         if (styled) {
@@ -1170,7 +1182,11 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
 
     async "word.list_bookmarks"() {
       return run(async (ctx) => {
-        const res = ctx.document.body.getBookmarks(true, true);
+        const range = ctx.document.body.getRange("Whole");
+        if (typeof range.getBookmarks !== "function") {
+          throw new HostError(CODES.UNSUPPORTED, "this Word build cannot list bookmarks (needs WordApi 1.4)");
+        }
+        const res = range.getBookmarks(true, true);
         await ctx.sync();
         return { bookmarks: res.value ?? [] };
       });
@@ -1511,24 +1527,28 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     if (verb === "word.set_table_cell") {
       // The text and whatever formatting the change touched, as they were: shading is the
       // cell's, colour and weight are the font's, and each is put back separately.
+      const wantsFont = args.text_color !== undefined || args.bold !== undefined;
       const was = await run(async (ctx) => {
-        const { table } = await tableAt(ctx, args.table);
+        const { table, rows, cols } = await tableAt(ctx, args.table);
+        if (!Number.isInteger(args.row) || !Number.isInteger(args.col) || args.row < 0 || args.col < 0 || args.row >= rows || args.col >= cols) {
+          return null;
+        }
         const cell = table.getCell(args.row, args.col);
         cell.load("value,shadingColor");
-        if (args.fill !== undefined || args.text_color !== undefined || args.bold !== undefined) cell.body.font.load("color,bold");
+        if (wantsFont) cell.body.font.load("color,bold");
         await ctx.sync();
         return {
           text: cell.value,
           shading: cell.shadingColor,
-          colour: cell.body?.font?.color ?? null,
-          bold: Boolean(cell.body?.font?.bold),
+          colour: wantsFont ? (cell.body?.font?.color ?? null) : null,
+          bold: wantsFont ? Boolean(cell.body?.font?.bold) : undefined,
         };
       });
-      if (was.text === undefined) return null;
+      if (!was || was.text === undefined) return null;
       const back = { table: args.table, row: args.row, col: args.col, text: was.text };
       if (args.fill !== undefined && was.shading !== undefined) back.fill = was.shading;
       if (args.text_color !== undefined && was.colour !== null) back.text_color = was.colour;
-      if (args.bold !== undefined) back.bold = was.bold;
+      if (args.bold !== undefined && was.bold !== undefined) back.bold = was.bold;
       return { verb: "word.set_table_cell", args: back };
     }
     if (verb === "word.add_table_row") {

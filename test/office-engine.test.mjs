@@ -477,3 +477,191 @@ test("partial apply advances changeset documentVersion so remaining review cards
   assert.equal(rest.applied.length, 2);
   assert.equal(ran.length, 3);
 });
+
+test("Excel narrow-column detection catches narrow numeric columns even when range.text returns formatted digits", async () => {
+  const mkRange = () => ({
+    address: "Sheet1!Q3",
+    text: [["1,234,567"]],
+    values: [[1234567]],
+    columnCount: 1,
+    numberFormat: [["#,##0"]],
+    format: { font: { size: 11 }, columnWidth: 2 },
+    load() {},
+    getColumn() {
+      return { format: { columnWidth: 2, load() {} } };
+    },
+  });
+  const ws = {
+    name: "Sheet1",
+    load() {},
+    getRange: () => mkRange(),
+  };
+  const Excel = {
+    async run(fn) {
+      return fn({
+        workbook: {
+          worksheets: {
+            getItem: () => ws,
+            getActiveWorksheet: () => ws,
+          },
+        },
+        async sync() {},
+      });
+    },
+  };
+  const adapter = createExcelAdapter({ Excel });
+  const res = await adapter.execute({ verb: "excel.set_number_format", args: { sheet: "Sheet1", address: "Q3", format: "#,##0" } });
+  assert.deepEqual(res.too_narrow.columns, ["Q"]);
+  assert.match(res.too_narrow.hint, /excel\.autofit/);
+});
+
+test("Word fixes: insert_ooxml creates fresh Normal paragraph, set_table_cell undo guards unloaded font & bounds, list_bookmarks uses Range", async () => {
+  const ops = [];
+  let fontLoaded = false;
+  let paragraphs = [{ text: "Attendees", style: "Heading 2" }];
+  const fakeTable = {
+    rowCount: 2,
+    values: [["Region", "Change"], ["North", "+8%"]],
+    load() {},
+    getCell(r, c) {
+      if (r >= 2 || c >= 2) throw new Error("ItemNotFound");
+      return {
+        value: this.values[r][c],
+        shadingColor: "#FFFFFF",
+        load() {},
+        body: {
+          font: {
+            load() { fontLoaded = true; },
+            get color() {
+              if (!fontLoaded) throw new Error("PropertyNotLoaded: color");
+              return "#000000";
+            },
+            get bold() {
+              if (!fontLoaded) throw new Error("PropertyNotLoaded: bold");
+              return false;
+            },
+          },
+        },
+      };
+    },
+  };
+  const Word = {
+    async run(fn) {
+      return fn({
+        document: {
+          body: {
+            paragraphs: {
+              get items() { return paragraphs; },
+              load() {},
+            },
+            tables: {
+              items: [fakeTable],
+              load() {},
+            },
+            insertParagraph(text, loc) {
+              const p = {
+                text,
+                style: "Normal",
+                insertOoxml(_xml, mode) {
+                  ops.push({ kind: "para.insertOoxml", mode, style: this.style });
+                },
+              };
+              if (loc === "End") paragraphs.push(p);
+              ops.push({ kind: "body.insertParagraph", loc });
+              return p;
+            },
+            insertOoxml() {
+              ops.push({ kind: "body.insertOoxml" });
+            },
+            getRange(scope) {
+              return {
+                getBookmarks(hidden, custom) {
+                  ops.push({ kind: "range.getBookmarks", scope, hidden, custom });
+                  return { value: ["ExtraMark"] };
+                },
+              };
+            },
+          },
+        },
+        async sync() {},
+      });
+    },
+  };
+
+  const adapter = createWordAdapter({ Word });
+
+  // Item 7: insert_ooxml at end isolates into a fresh Normal paragraph
+  const ooxmlRes = await adapter.execute({ verb: "word.insert_ooxml", args: { location: "end", ooxml: "<w:p><w:r><w:t>Ada Lovelace</w:t></w:r></w:p>" } });
+  assert.equal(ops.some((o) => o.kind === "body.insertOoxml"), false, "must not call body.insertOoxml directly at end");
+  assert.ok(ops.some((o) => o.kind === "para.insertOoxml" && o.mode === "Replace" && o.style === "Normal"));
+  assert.equal(ooxmlRes.paragraph, 1);
+
+  // Item 8: set_table_cell captureInverse with text only never touches unloaded font, and returns null out-of-bounds
+  const invTextOnly = await adapter.captureInverse({ verb: "word.set_table_cell", args: { table: 0, row: 1, col: 1, text: "+9%" } });
+  assert.deepEqual(invTextOnly, { verb: "word.set_table_cell", args: { table: 0, row: 1, col: 1, text: "+8%" } });
+  const invOutOfBounds = await adapter.captureInverse({ verb: "word.set_table_cell", args: { table: 0, row: 9, col: 0, text: "x" } });
+  assert.equal(invOutOfBounds, null);
+  await assert.rejects(
+    () => adapter.execute({ verb: "word.set_table_cell", args: { table: 0, row: 9, col: 0, text: "x" } }),
+    /2 rows and 2 columns/,
+  );
+
+  // Item 9: list_bookmarks calls body.getRange("Whole").getBookmarks(true, true)
+  const bm = await adapter.execute({ verb: "word.list_bookmarks", args: {} });
+  assert.deepEqual(bm.bookmarks, ["ExtraMark"]);
+  assert.ok(ops.some((o) => o.kind === "range.getBookmarks" && o.scope === "Whole"));
+});
+
+test("PowerPoint fixes: hide_slide is marked unavailable & refuses, and read_slide/find_text read table cells", async () => {
+  const tableShape = {
+    name: "Table 1",
+    type: "Table",
+    load() {},
+    getTable() {
+      return {
+        values: [["Region", "Change"], ["North", "+8%"]],
+        load() {},
+      };
+    },
+  };
+  const titleShape = {
+    name: "Title 1",
+    type: "Placeholder",
+    textFrame: { textRange: { text: "Regional Summary" } },
+    load() {},
+  };
+  const slide = {
+    id: "s1",
+    shapes: { items: [titleShape, tableShape], load() {} },
+    load() {},
+  };
+  const PowerPoint = {
+    async run(fn) {
+      return fn({
+        presentation: {
+          slides: { items: [slide], load() {} },
+        },
+        async sync() {},
+      });
+    },
+  };
+
+  const adapter = createPptAdapter({ PowerPoint });
+
+  // Item 10: hide_slide is marked unavailable and refuses rather than faking success
+  const caps = await adapter.capabilities();
+  assert.ok(caps.unavailable["ppt.hide_slide"], "ppt.hide_slide must be in capabilities().unavailable");
+  await assert.rejects(() => adapter.execute({ verb: "ppt.hide_slide", args: { slide: 0, hidden: true } }), /does not expose slide visibility/);
+
+  // Item 11: read_slide returns table rows & text, and find_text matches inside table cells
+  const read = await adapter.execute({ verb: "ppt.read_slide", args: { index: 0 } });
+  const tbl = read.shapes.find((s) => s.name === "Table 1");
+  assert.deepEqual(tbl.rows, [["Region", "Change"], ["North", "+8%"]]);
+  assert.match(tbl.text, /North/);
+
+  const found = await adapter.execute({ verb: "ppt.find_text", args: { query: "North" } });
+  assert.equal(found.hits.length, 1);
+  assert.equal(found.hits[0].shape, "Table 1");
+  assert.equal(found.hits[0].row, 1);
+  assert.equal(found.hits[0].col, 0);
+});

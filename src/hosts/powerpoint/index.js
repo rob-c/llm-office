@@ -313,10 +313,24 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         if (!slide) throw new HostError(CODES.BOUNDS, `there is no slide ${(index ?? 0) + 1}`);
         const items = (await namedShapes(ctx, slide)).slice(0, LIMITS.shapes);
         const texts = await textsOf(ctx, items);
-        const shapes = items.map((s, i) => ({
-          name: s.name,
-          ...(texts[i] === null ? { kind: kindOf(s), text: "" } : { text: clip(texts[i], LIMITS.chars) }),
-        }));
+        const shapes = [];
+        for (let i = 0; i < items.length; i += 1) {
+          const s = items[i];
+          if (texts[i] !== null) {
+            shapes.push({ name: s.name, text: clip(texts[i], LIMITS.chars) });
+            continue;
+          }
+          const kind = kindOf(s);
+          if (kind === "table") {
+            const rows = await tableValuesOf(ctx, s);
+            if (rows) {
+              const joined = rows.map((row) => row.join(" | ")).join("\n");
+              shapes.push({ name: s.name, kind, rows, text: clip(joined, LIMITS.chars) });
+              continue;
+            }
+          }
+          shapes.push({ name: s.name, kind, text: "" });
+        }
         let notes = null;
         if (args.include_notes && slide.notesSlide) {
           slide.notesSlide.load("body/text");
@@ -445,12 +459,37 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           if (hits.length >= max) break;
           const items = await namedShapes(ctx, slide);
           const texts = await textsOf(ctx, items);
-          items.forEach((shape, n) => {
-            const text = texts[n] ?? "";
-            const at = text.toLowerCase().indexOf(query.toLowerCase());
-            if (at === -1 || hits.length >= max) return;
-            hits.push({ slide: index, shape: shape.name, text: clip(text.slice(Math.max(0, at - 40)), 160), anchor: pptAnchor(index, shape.name) });
-          });
+          const lowerQuery = query.toLowerCase();
+          for (let n = 0; n < items.length; n += 1) {
+            if (hits.length >= max) break;
+            const shape = items[n];
+            if (texts[n] !== null) {
+              const text = texts[n] ?? "";
+              const at = text.toLowerCase().indexOf(lowerQuery);
+              if (at !== -1) {
+                hits.push({ slide: index, shape: shape.name, text: clip(text.slice(Math.max(0, at - 40)), 160), anchor: pptAnchor(index, shape.name) });
+              }
+            } else if (kindOf(shape) === "table") {
+              const rows = await tableValuesOf(ctx, shape);
+              if (!rows) continue;
+              for (let r = 0; r < rows.length && hits.length < max; r += 1) {
+                for (let c = 0; c < rows[r].length && hits.length < max; c += 1) {
+                  const cellText = rows[r][c] ?? "";
+                  const at = cellText.toLowerCase().indexOf(lowerQuery);
+                  if (at !== -1) {
+                    hits.push({
+                      slide: index,
+                      shape: shape.name,
+                      row: r,
+                      col: c,
+                      text: clip(cellText.slice(Math.max(0, at - 40)), 160),
+                      anchor: pptAnchor(index, shape.name),
+                    });
+                  }
+                }
+              }
+            }
+          }
         }
         return { query, hits, slides: slides.items.length, ...(span.whole ? {} : { from: span.from, to: span.to }) };
       });
@@ -1236,19 +1275,49 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       });
     },
 
-    async "ppt.hide_slide"(args = {}) {
-      return run(async (ctx) => {
-        const slide = await shapesOf(ctx, targetIndex(args));
-        const hidden = args.hidden !== false;
-        slide.load("isHidden");
-        await ctx.sync();
-        const before = Boolean(slide.isHidden);
-        slide.isHidden = hidden;
-        await ctx.sync();
-        return { ok: true, slide: targetIndex(args), hidden, before };
-      });
+    async "ppt.hide_slide"() {
+      // Office.js PowerPoint.Slide has no slide-visibility property in any shipped
+      // requirement set; refuse explicitly rather than silently setting an inert proxy field.
+      throw new HostError(CODES.UNSUPPORTED, NO_HIDE_SLIDE);
     },
   };
+
+  const NO_HIDE_SLIDE = "Office.js does not expose slide visibility in PowerPoint yet; hide or unhide the slide in PowerPoint's slide list instead";
+
+  /** Read a PowerPoint table shape's 2D cell text (PowerPointApi 1.8), or null if unavailable. */
+  async function tableValuesOf(ctx, shape) {
+    if (typeof shape?.getTable !== "function") return null;
+    try {
+      const table = shape.getTable();
+      table.load("values");
+      await ctx.sync();
+      if (Array.isArray(table.values)) {
+        return table.values.map((row) => (Array.isArray(row) ? row.map((cell) => String(cell ?? "")) : []));
+      }
+    } catch { /* fall back to row/column cell reads below */ }
+    try {
+      const table = shape.getTable();
+      table.load(["rowCount", "columnCount"]);
+      await ctx.sync();
+      const rCount = Math.min(Number(table.rowCount) || 0, 50);
+      const cCount = Math.min(Number(table.columnCount) || 0, 20);
+      if (!rCount || !cCount || typeof table.getCellOrNullObject !== "function") return null;
+      const grid = [];
+      for (let r = 0; r < rCount; r += 1) {
+        const row = [];
+        for (let c = 0; c < cCount; c += 1) {
+          const cell = table.getCellOrNullObject(r, c);
+          cell.load(["isNullObject", "text"]);
+          row.push(cell);
+        }
+        grid.push(row);
+      }
+      await ctx.sync();
+      return grid.map((row) => row.map((cell) => (cell.isNullObject ? "" : String(cell.text ?? ""))));
+    } catch {
+      return null;
+    }
+  }
 
   /** A slide's shapes with name and type loaded. */
   async function namedShapes(ctx, slide) {
@@ -1662,7 +1731,10 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       requirements: { PowerPointApi: "1.1" },
       // Speaker notes exist in some versions of PowerPoint's API and not in others;
       // where the Slide class has no notesSlide the verb is not offered at all.
-      unavailable: notesMissing ? { "ppt.set_notes": NO_NOTES } : {},
+      unavailable: {
+        ...(notesMissing ? { "ppt.set_notes": NO_NOTES } : {}),
+        "ppt.hide_slide": NO_HIDE_SLIDE,
+      },
       documentId: docIdFrom(documentUrl),
       url: documentUrl,
       readOnly: false,
