@@ -596,18 +596,47 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
         range.load(["address", "rowCount", "columnCount"]);
         ws.load("name");
         await ctx.sync();
-        return { sheet: ws.name, address: bareAddress(range.address) };
+        let addr = bareAddress(range.address);
+        const parsed = parseRange(addr);
+        if (parsed.entireRow || parsed.entireColumn) {
+          const used = ws.getUsedRangeOrNullObject(true);
+          used.load(["isNullObject", "address"]);
+          await ctx.sync();
+          if (used.isNullObject) return { sheet: ws.name, address: null };
+          const hit = range.getIntersectionOrNullObject?.(used);
+          if (hit) {
+            hit.load(["isNullObject", "address"]);
+            await ctx.sync();
+            addr = hit.isNullObject ? null : bareAddress(hit.address);
+          } else {
+            const u = parseRange(bareAddress(used.address));
+            addr = formatRange({
+              start: { row: parsed.entireColumn ? u.start.row : parsed.start.row, col: parsed.entireRow ? u.start.col : parsed.start.col },
+              end: { row: parsed.entireColumn ? u.end.row : parsed.end.row, col: parsed.entireRow ? u.end.col : parsed.end.col },
+            });
+          }
+        }
+        return { sheet: ws.name, address: addr };
       });
+      if (!where.address) return { sheet: where.sheet, address: "", values: [], empty: true };
       return impl["excel.read_range"]({ sheet: where.sheet, address: where.address });
     },
 
     async "excel.list_tables"(args = {}) {
       return run(async (ctx) => {
-        const ws = sheetOf(ctx, args.sheet);
-        const tables = ws.tables;
-        tables.load("items/name,items/showHeaders");
+        if (args.sheet) {
+          const ws = sheetOf(ctx, args.sheet);
+          const tables = ws.tables;
+          tables.load("items/name,items/showHeaders");
+          await ctx.sync();
+          return { sheet: ws.name, tables: tables.items.map((t) => ({ name: t.name, sheet: ws.name, has_headers: t.showHeaders })) };
+        }
+        const tables = ctx.workbook.tables;
+        tables.load("items/name,items/showHeaders,items/worksheet/name");
         await ctx.sync();
-        return { sheet: ws.name, tables: tables.items.map((t) => ({ name: t.name, has_headers: t.showHeaders })) };
+        return {
+          tables: tables.items.map((t) => ({ name: t.name, sheet: t.worksheet?.name ?? null, has_headers: t.showHeaders })),
+        };
       });
     },
 
@@ -634,8 +663,15 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
       for (let r = 0; r < data.values.length && hits.length < max; r++) {
         for (let c = 0; c < data.values[r].length && hits.length < max; c++) {
           const v = data.values[r][c];
-          if (v != null && String(v).toLowerCase().includes(query)) {
-            hits.push({ cell: formatCell({ row: start.row + r, col: start.col + c }), value: v });
+          const f = data.formulas?.[r]?.[c];
+          const matchVal = v != null && String(v).toLowerCase().includes(query);
+          const matchFormula = typeof f === "string" && f.startsWith("=") && f.toLowerCase().includes(query);
+          if (matchVal || matchFormula) {
+            hits.push({
+              cell: formatCell({ row: start.row + r, col: start.col + c }),
+              value: v,
+              ...(typeof f === "string" && f.startsWith("=") ? { formula: f } : {}),
+            });
           }
         }
       }
@@ -772,6 +808,7 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
       const fill = normaliseColour(args.fill, "fill");
       const fontColour = normaliseColour(args.font_color, "font_color");
       const changed = [];
+      let resolvedSheet = args.sheet;
       await run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const range = ws.getRange(args.address);
@@ -780,11 +817,12 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
         if (args.number_format) { range.numberFormat = args.number_format; changed.push("number format"); }
         if (fill) { range.format.fill.color = fill; changed.push("fill"); }
         if (fontColour) { range.format.font.color = fontColour; changed.push("font colour"); }
-        if (args.wrap_text !== undefined) { range.format.wrapText = Boolean(args.wrap_text); changed.push("wrap"); }
+        if (args.wrap_text !== undefined && args.wrap_text !== null) { range.format.wrapText = Boolean(args.wrap_text); changed.push("wrap"); }
         if (args.horizontal_alignment) { range.format.horizontalAlignment = args.horizontal_alignment; changed.push("alignment"); }
         await ctx.sync();
+        resolvedSheet = ws.name;
       });
-      return { sheet: args.sheet, address: bareAddress(args.address), changed };
+      return { sheet: resolvedSheet, address: bareAddress(args.address), changed };
     },
 
     async "excel.set_number_format"(args = {}) {
@@ -853,9 +891,9 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     if (!fn) throw new HostError(CODES.UNSUPPORTED, `${verb} is not implemented for Excel in this build`);
     const reads = VERBS[verb]?.risk === "read";
     // Nothing written into a workbook may make Excel fetch something from outside it
-    // (core/external.js): a formula that is written as a value counts, and so does a
-    // defined name, a validation list, a conditional format or an OOXML fragment.
-    if (!reads) refuseExternalWrite({ host: "excel", verb, args });
+    // (core/external.js): excel.evaluate writes its formula to a scratch sheet and
+    // recalculates, so it MUST pass the same fence even in read-only mode.
+    if (!reads || verb === "excel.evaluate") refuseExternalWrite({ host: "excel", verb, args });
     // A read that follows a change must see what the change did to the formulas that
     // depend on it, or the model reasons from yesterday's numbers.
     const calculation = reads && unsettled && verb !== "excel.calculate" ? await settle() : null;

@@ -49,14 +49,15 @@ export async function restoreToPoint({ adapter, journal = [], messages = [], poi
   const undo = new Changeset({ documentVersion: adapter.version?.() ?? 0 });
   for (const change of plan.undo) undo.add({ ...change, state: "approved" });
   undo.approveAll();
-  const result = await applyChangeset(adapter, undo);
+  const result = await applyChangeset(adapter, undo, { preserveOrder: true });
 
   const failed = result.failed.length;
   const applied = result.applied.length;
   const irreversible = plan.irreversible.length;
+  const revertedIds = plan.undo.slice(0, applied).map((c) => c.id).filter(Boolean);
   const message = failed
     ? `Rewound ${applied} change(s); ${failed} could not be reversed.`
     : `Rewound ${applied} change(s)${irreversible ? `; ${irreversible} could not be undone` : ""}.`;
 
-  return { ok: failed === 0, applied, irreversible, failed, messages: plan.messages, message };
+  return { ok: failed === 0, applied, irreversible, failed, revertedIds, messages: plan.messages, message };
 }

@@ -178,8 +178,8 @@ export function extraVerbs(h) {
     async "excel.create_pivot"(args = {}) {
       return run(async (ctx) => {
         const src = args.source.includes("!") ? args.source : `${args.dest_sheet}!${args.source}`;
-        const [srcSheet, srcAddr] = src.split("!");
-        const sourceRange = ctx.workbook.worksheets.getItem(srcSheet).getRange(srcAddr);
+        const { sheet: srcSheet, address: srcAddr } = splitAddress(src);
+        const sourceRange = ctx.workbook.worksheets.getItem(srcSheet || args.dest_sheet).getRange(srcAddr);
         const dest = ctx.workbook.worksheets.getItem(args.dest_sheet).getRange(args.dest);
         const pivot = ctx.workbook.worksheets.getItem(args.dest_sheet).pivotTables.add(args.name, sourceRange, dest);
         for (const field of args.rows ?? []) pivot.rowHierarchies.add(pivot.hierarchies.getItem(field));
@@ -784,15 +784,28 @@ export function extraVerbs(h) {
 
     async "excel.read_table"(args = {}) {
       return run(async (ctx) => {
-        const ws = sheetOf(ctx, args.sheet);
-        const table = ws.tables.getItem(args.table);
+        const { table } = await tableOf(ctx, args);
+        table.load(["name", "showHeaders", "worksheet/name"]);
         const body = table.getDataBodyRange();
         body.load(["address", "values", "rowCount"]);
         await ctx.sync();
+        let headers = null;
+        if (table.showHeaders !== false) {
+          try {
+            const hr = table.getHeaderRowRange();
+            hr.load("values");
+            await ctx.sync();
+            headers = hr.values?.[0] ?? null;
+          } catch {
+            headers = null;
+          }
+        }
         const max = Math.min(args.max_rows ?? 100, LIMITS.tableRows);
         return {
-          table: args.table,
+          table: table.name,
+          sheet: table.worksheet?.name ?? args.sheet ?? null,
           address: bareAddress(body.address),
+          ...(headers ? { headers } : {}),
           rows: body.rowCount,
           values: body.values.slice(0, max),
           truncated: body.rowCount > max,
@@ -1092,48 +1105,73 @@ export function extraVerbs(h) {
 
     async "excel.set_borders"(args = {}) {
       guardAddress(args.address);
+      const preset = String(args.preset ?? "").toLowerCase();
+      if (!["grid", "box", "underline", "total", "none"].includes(preset)) {
+        throw new HostError(CODES.INVALID, `unknown border preset “${args.preset}”; use grid, box, underline, total, or none`);
+      }
+      const WEIGHTS = { hairline: "Hairline", thin: "Thin", medium: "Medium", thick: "Thick" };
+      const weight = WEIGHTS[String(args.weight ?? "Thin").toLowerCase()];
+      if (!weight) throw new HostError(CODES.INVALID, `unknown border weight “${args.weight}”; use Hairline, Thin, Medium, or Thick`);
       const color = args.color ? normaliseColour(args.color, "color") : null;
-      const weight = args.weight ?? "Thin";
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const range = ws.getRange(args.address);
+        range.load(["rowCount", "columnCount"]);
+        await ctx.sync();
         const setEdge = (edge, style, w = weight) => {
           const b = range.format.borders.getItem(edge);
           b.style = style;
           if (style !== "None") {
-            b.weight = w;
+            if (style !== "Double") b.weight = w;
             if (color) b.color = color;
           }
         };
-        const allEdges = ["EdgeTop", "EdgeBottom", "EdgeLeft", "EdgeRight", "InsideHorizontal", "InsideVertical"];
-        if (args.preset === "none") {
-          for (const e of allEdges) setEdge(e, "None");
-        } else if (args.preset === "grid") {
-          for (const e of allEdges) setEdge(e, "Continuous");
-        } else if (args.preset === "box") {
-          for (const e of ["EdgeTop", "EdgeBottom", "EdgeLeft", "EdgeRight"]) setEdge(e, "Continuous");
-        } else if (args.preset === "underline") {
+        const outerEdges = ["EdgeTop", "EdgeBottom", "EdgeLeft", "EdgeRight"];
+        const applicable = [...outerEdges];
+        if (range.rowCount > 1) applicable.push("InsideHorizontal");
+        if (range.columnCount > 1) applicable.push("InsideVertical");
+        if (preset === "none") {
+          for (const e of applicable) setEdge(e, "None");
+        } else if (preset === "grid") {
+          for (const e of applicable) setEdge(e, "Continuous");
+        } else if (preset === "box") {
+          for (const e of outerEdges) setEdge(e, "Continuous");
+        } else if (preset === "underline") {
           setEdge("EdgeBottom", "Continuous");
-        } else if (args.preset === "total") {
+        } else if (preset === "total") {
           setEdge("EdgeTop", "Continuous", "Thin");
-          setEdge("EdgeBottom", "Double", "Thick");
+          setEdge("EdgeBottom", "Double");
         }
         await ctx.sync();
-        return { sheet: ws.name, address: args.address, preset: args.preset };
+        return { sheet: ws.name, address: args.address, preset };
       });
     },
 
     async "excel.set_page_setup"(args = {}) {
+      const PAPERS = { letter: "Letter", a4: "A4", legal: "Legal", tabloid: "Tabloid", a3: "A3" };
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const ps = ws.pageLayout;
-        if (args.orientation) ps.orientation = args.orientation === "landscape" ? "Landscape" : "Portrait";
-        if (args.paper_size) ps.paperSize = args.paper_size;
+        if (args.orientation) {
+          const o = String(args.orientation).toLowerCase();
+          if (o !== "landscape" && o !== "portrait") throw new HostError(CODES.INVALID, `orientation must be landscape or portrait, got “${args.orientation}”`);
+          ps.orientation = o === "landscape" ? "Landscape" : "Portrait";
+        }
+        if (args.paper_size) {
+          const p = PAPERS[String(args.paper_size).toLowerCase()];
+          if (!p) throw new HostError(CODES.INVALID, `unsupported paper_size “${args.paper_size}”; use Letter, A4, Legal, Tabloid, or A3`);
+          ps.paperSize = p;
+        }
         if (typeof args.print_gridlines === "boolean") ps.printGridlines = args.print_gridlines;
-        if (args.print_title_rows) ps.setPrintTitleRows(String(args.print_title_rows));
+        if (args.print_title_rows) {
+          const rawRows = String(args.print_title_rows).trim();
+          const normRows = /^\d+$/.test(rawRows) ? `${rawRows}:${rawRows}` : rawRows;
+          ps.setPrintTitleRows(normRows);
+        }
         if (args.fit_to_pages_wide !== undefined || args.fit_to_pages_tall !== undefined) {
           ps.zoom = {
-            horizontalFitToPages: args.fit_to_pages_wide ?? 1,
+            scale: null,
+            horizontalFitToPages: args.fit_to_pages_wide ?? 0,
             verticalFitToPages: args.fit_to_pages_tall ?? 0,
           };
         }
@@ -1143,6 +1181,9 @@ export function extraVerbs(h) {
     },
 
     async "excel.find_and_replace"(args = {}) {
+      if (args.query === undefined || args.query === null || String(args.query) === "") {
+        throw new HostError(CODES.INVALID, "find_and_replace requires a non-empty query string");
+      }
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const target = args.address ? ws.getRange(args.address) : ws.getUsedRangeOrNullObject(true);
@@ -1165,18 +1206,27 @@ export function extraVerbs(h) {
         const range = ws.getRange(args.address);
         range.load("columnCount,address");
         await ctx.sync();
-        const cols = Array.isArray(args.columns) && args.columns.length
-          ? args.columns.map((c) => Math.max(0, Number(c) - 1))
-          : Array.from({ length: range.columnCount }, (_, i) => i);
+        let cols;
+        if (Array.isArray(args.columns) && args.columns.length) {
+          cols = args.columns.map((c) => {
+            const n = Number(c);
+            if (!Number.isInteger(n) || n < 1 || n > range.columnCount) {
+              throw new HostError(CODES.BOUNDS, `column ${c} is out of range (1..${range.columnCount}) for ${bareAddress(range.address)}`);
+            }
+            return n - 1;
+          });
+        } else {
+          cols = Array.from({ length: range.columnCount }, (_, i) => i);
+        }
         const res = range.removeDuplicates(cols, args.has_header !== false);
-        res.load("removedCount,uniqueRemainingCount");
+        res.load(["removed", "uniqueRemaining"]);
         await ctx.sync();
-        return { sheet: ws.name, address: bareAddress(range.address), removed: res.removedCount, remaining: res.uniqueRemainingCount };
+        return { sheet: ws.name, address: bareAddress(range.address), removed: res.removed, remaining: res.uniqueRemaining };
       });
     },
 
     async "excel.set_tab_color"(args = {}) {
-      const color = args.color ? normaliseColour(args.color, "color") : "";
+      const color = normaliseColour(args.color, "color") ?? "";
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         ws.load("tabColor");
@@ -1205,7 +1255,8 @@ export function extraVerbs(h) {
     },
 
     async "excel.group_rows"(args = {}) {
-      guardAddress(args.address);
+      const parsed = parseRange(args.address);
+      if (parsed.entireColumn) throw new HostError(CODES.INVALID, `${args.address} is a column range; pass rows like "2:4" to group_rows`);
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const range = ws.getRange(args.address).getEntireRow();
@@ -1217,7 +1268,8 @@ export function extraVerbs(h) {
     },
 
     async "excel.group_columns"(args = {}) {
-      guardAddress(args.address);
+      const parsed = parseRange(args.address);
+      if (parsed.entireRow) throw new HostError(CODES.INVALID, `${args.address} is a row range; pass columns like "B:C" to group_columns`);
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const range = ws.getRange(args.address).getEntireColumn();
@@ -1230,7 +1282,9 @@ export function extraVerbs(h) {
 
     async "excel.inspect_formulas"(args = {}) {
       const VOLATILE = /\b(INDIRECT|OFFSET|NOW|TODAY|RAND|RANDBETWEEN|CELL|INFO)\s*\(/i;
-      const ERRORS = new Set(["#DIV/0!", "#REF!", "#N/A", "#NAME?", "#VALUE!", "#NUM!", "#NULL!", "#SPILL!", "#CALC!"]);
+      // Match external workbook refs like '[Other.xlsx]Sheet1'!A1 or [Book2.xlsx]Sheet1!A1,
+      // NOT Excel Table structured references like [@Qty] or Table1[Price].
+      const EXTERNAL_BOOK = /\[[^\]\n]+\.(?:xlsx?|xlsm|xlsb|csv)\]|'\[[^\]\n]+\][^'\n]*'!/i;
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const target = args.address ? ws.getRange(args.address) : ws.getUsedRangeOrNullObject(true);
@@ -1263,11 +1317,11 @@ export function extraVerbs(h) {
               formulaCount += 1;
               colFormulaCounts[c] += 1;
               if (VOLATILE.test(f)) volatile.push({ cell: cellAddr(r, c), formula: f });
-              if (/\[[^\]]+\]/.test(f)) externalRefs.push({ cell: cellAddr(r, c), formula: f });
+              if (EXTERNAL_BOOK.test(f)) externalRefs.push({ cell: cellAddr(r, c), formula: f });
             } else if (typeof v === "number" && r > 0) {
               colNumberCells[c].push({ cell: cellAddr(r, c), value: v });
             }
-            if (typeof v === "string" && ERRORS.has(v)) {
+            if (typeof v === "string" && ERROR_VALUE.test(v)) {
               errors.push({ cell: cellAddr(r, c), error: v, formula: isF ? f : null });
             }
           }
@@ -1323,7 +1377,7 @@ export function extraVerbs(h) {
             freq.set(k, (freq.get(k) ?? 0) + 1);
           }
           const col = {
-            name: String(headers[c] ?? `Column ${c + 1}`),
+            name: String(headers[c] || `Column ${c + 1}`),
             count: vals.length,
             non_empty: nonEmpty.length,
             missing: vals.length - nonEmpty.length,
@@ -1334,7 +1388,13 @@ export function extraVerbs(h) {
             const sum = nums.reduce((a, b) => a + b, 0);
             const mean = sum / n;
             const variance = nums.reduce((a, x) => a + (x - mean) ** 2, 0) / n;
-            const quantile = (q) => nums[Math.min(n - 1, Math.max(0, Math.floor(q * (n - 1))))];
+            const quantile = (q) => {
+              const pos = q * (n - 1);
+              const lo = Math.floor(pos);
+              const hi = Math.ceil(pos);
+              const val = nums[lo] + (nums[hi] - nums[lo]) * (pos - lo);
+              return Math.round(val * 10000) / 10000;
+            };
             col.numeric = {
               count: n,
               min: nums[0],
@@ -1367,56 +1427,65 @@ export function extraVerbs(h) {
 
     async "excel.insert_table_column"(args = {}) {
       return run(async (ctx) => {
-        const ws = sheetOf(ctx, args.sheet);
-        const table = ws.tables.getItem(args.table);
-        const body = table.getDataBodyRange();
+        const { table } = await tableOf(ctx, args);
+        table.load(["name", "worksheet/name"]);
+        const col = table.columns.add(args.index ?? -1, null, String(args.name));
+        col.load("name");
+        await ctx.sync();
+        const body = col.getDataBodyRange();
         body.load("rowCount");
         await ctx.sync();
         const rows = body.rowCount || 0;
-        const colValues = [[String(args.name)]];
-        for (let i = 0; i < rows; i += 1) {
-          if (args.formula) colValues.push([String(args.formula)]);
-          else if (Array.isArray(args.values)) colValues.push([args.values[i] ?? ""]);
-          else colValues.push([""]);
+        if (rows > 0 && (args.formula || Array.isArray(args.values))) {
+          if (args.formula) {
+            body.formulas = Array.from({ length: rows }, () => [String(args.formula)]);
+          } else {
+            body.values = Array.from({ length: rows }, (_, i) => [args.values[i] ?? ""]);
+          }
+          await ctx.sync();
         }
-        const col = table.columns.add(args.index ?? -1, colValues, String(args.name));
-        col.load("name");
-        await ctx.sync();
-        return { sheet: ws.name, table: args.table, column: col.name, rows };
+        return { sheet: table.worksheet?.name ?? args.sheet ?? null, table: table.name, column: col.name, rows };
       });
     },
 
     async "excel.toggle_table_totals"(args = {}) {
       const SUBTOTAL_FN = { sum: 109, average: 101, count: 103, min: 105, max: 104 };
+      const escapeStructuredRef = (name) => String(name).replace(/(['[\]#@])/g, "'$1");
       return run(async (ctx) => {
-        const ws = sheetOf(ctx, args.sheet);
-        const table = ws.tables.getItem(args.table);
+        const { table } = await tableOf(ctx, args);
+        table.load(["name", "worksheet/name"]);
         const show = args.show !== false;
         table.showTotals = show;
+        await ctx.sync();
         if (show && args.totals && typeof args.totals === "object") {
           for (const [colName, spec] of Object.entries(args.totals)) {
-            const col = table.columns.getItem(colName);
+            const col = table.columns.getItemOrNullObject ? table.columns.getItemOrNullObject(colName) : table.columns.getItem(colName);
+            if (table.columns.getItemOrNullObject) {
+              col.load("isNullObject");
+              await ctx.sync();
+              if (col.isNullObject) throw new HostError(CODES.INVALID, `table ${table.name} has no column “${colName}”`);
+            }
             const totalCell = col.getTotalRowRange();
             const fnCode = SUBTOTAL_FN[String(spec).toLowerCase()];
-            if (fnCode) totalCell.formulas = [[`=SUBTOTAL(${fnCode},[${colName}])`]];
+            if (fnCode) totalCell.formulas = [[`=SUBTOTAL(${fnCode},[${escapeStructuredRef(colName)}])`]];
             else totalCell.values = [[String(spec)]];
           }
+          await ctx.sync();
         }
-        await ctx.sync();
-        return { sheet: ws.name, table: args.table, show_totals: show };
+        return { sheet: table.worksheet?.name ?? args.sheet ?? null, table: table.name, show_totals: show };
       });
     },
 
     async "excel.set_table_style"(args = {}) {
       return run(async (ctx) => {
-        const ws = sheetOf(ctx, args.sheet);
-        const table = ws.tables.getItem(args.table);
+        const { table } = await tableOf(ctx, args);
+        table.load(["name", "worksheet/name"]);
         if (args.style) table.style = String(args.style);
         if (typeof args.banded_rows === "boolean") table.showBandedRows = args.banded_rows;
         if (typeof args.banded_columns === "boolean") table.showBandedColumns = args.banded_columns;
         if (typeof args.filter_button === "boolean") table.showFilterButton = args.filter_button;
         await ctx.sync();
-        return { sheet: ws.name, table: args.table, style: args.style ?? null };
+        return { sheet: table.worksheet?.name ?? args.sheet ?? null, table: table.name, style: args.style ?? null };
       });
     },
   };

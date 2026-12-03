@@ -178,7 +178,13 @@ export async function* runAgent({
         return;
       }
       if (!failure.transient || attempt > retryAttempts) {
-        yield { type: "error", message: failure.message };
+        yield {
+          type: "error",
+          message: failure.message,
+          ...(failure.code ? { code: failure.code } : {}),
+          ...(failure.status ? { status: failure.status } : {}),
+          ...(failure.detail ? { detail: failure.detail } : {}),
+        };
         return;
       }
       const delayMs = retryDelayMs(attempt, failure.retryAfterMs, retryBaseMs, retryMaxMs);
@@ -235,11 +241,12 @@ export async function* runAgent({
       yield { type: "assistant", message: assistant };
 
       const repeats = [];
-      for (const call of assistant.tool_calls) {
+      for (let callIdx = 0; callIdx < assistant.tool_calls.length; callIdx += 1) {
+        const call = assistant.tool_calls[callIdx];
         if (signal?.aborted) {
           // Stop *between* actions, never half-way through one: the document is then in
           // a state the caller can describe exactly.
-          yield { type: "interrupted", stage: "between-actions", dispatched, remaining: assistant.tool_calls.length - dispatched };
+          yield { type: "interrupted", stage: "between-actions", dispatched, remaining: assistant.tool_calls.length - callIdx };
           return;
         }
         dispatched += 1;
@@ -366,8 +373,12 @@ function eventFailure(event) {
 }
 
 function thrownFailure(err) {
-  const message = String(err?.message || err);
-  return { message, status: null, retryAfterMs: null, transient: isTransient(null, message) };
+  const detail = typeof err?.detail === "string" && err.detail ? err.detail : "";
+  const baseMessage = String(err?.message || err);
+  const message = detail && !baseMessage.includes(detail) ? `${baseMessage} ${detail}` : baseMessage;
+  const status = Number.isFinite(Number(err?.status)) && Number(err.status) > 0 ? Number(err.status) : null;
+  const code = typeof err?.code === "string" && err.code ? err.code : null;
+  return { message, status, code, detail, retryAfterMs: null, transient: isTransient(status, message) };
 }
 
 function steerMessage(name, count) {

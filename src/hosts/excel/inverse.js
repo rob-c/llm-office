@@ -12,6 +12,7 @@ export function inverseFor(h) {
   /** Before-state for the inverse operation; null when there is none to capture. */
   return async function captureInverse(change) {
     const { verb, args } = change;
+    if (verb === "excel.append_rows" && args.table) return null;
     if (verb === "excel.write_range" || verb === "excel.write_formulas" || verb === "excel.append_rows") {
       const matrix = args.values ?? args.formulas;
       const rows = Array.isArray(matrix) ? matrix.length : 1;
@@ -31,14 +32,13 @@ export function inverseFor(h) {
       });
       return { verb: "excel.write_formulas", args: { sheet: where.sheet, address: before.address, formulas: before.formulas } };
     }
-    if (verb === "excel.append_rows" && args.table) return null;
     if (verb === "excel.format_range") {
       const before = await impl["excel.read_format"]({ sheet: args.sheet, address: args.address });
       const f = before.format;
       return {
         verb: "excel.format_range",
         args: {
-          sheet: args.sheet, address: args.address,
+          sheet: before.sheet, address: args.address,
           bold: f.bold, italic: f.italic, number_format: f.numberFormat,
           fill: f.fill, font_color: f.fontColor, wrap_text: f.wrapText,
           horizontal_alignment: f.horizontalAlignment,
@@ -105,24 +105,33 @@ export function inverseFor(h) {
       return ref ? { verb: "excel.set_named_range", args: { name: was.name, sheet: (ref[1] ?? ref[2]).replace(/''/g, "'"), address: ref[3].replace(/\$/g, "") } } : null;
     }
     if (verb === "excel.fill_down") {
-      const before = await impl["excel.read_range"]({ sheet: args.sheet, address: args.address });
-      const formulas = await run(async (ctx) => {
-        const ws = ctx.workbook.worksheets.getItem(before.sheet);
-        const range = ws.getRange(before.address);
-        range.load("formulas");
+      const before = await run(async (ctx) => {
+        const ws = sheetOf(ctx, args.sheet);
+        const range = ws.getRange(args.address);
+        range.load(["address", "formulas"]);
         await ctx.sync();
-        return range.formulas;
+        return { sheet: ws.name, address: bareAddress(range.address), formulas: range.formulas };
       });
-      return { verb: "excel.write_formulas", args: { sheet: before.sheet, address: before.address, formulas } };
+      return { verb: "excel.write_formulas", args: { sheet: before.sheet, address: before.address, formulas: before.formulas } };
     }
     if (verb === "excel.append_columns") {
       const rows = Array.isArray(args.values) ? args.values.length : 1;
-      const width = widthOf(toMatrix(args.values, rows, 1));
+      const width = Math.max(
+        1,
+        widthOf(Array.isArray(args.values) ? args.values : [args.values]),
+        Array.isArray(args.headers) ? args.headers.length : 0,
+      );
       const height = Array.isArray(args.headers) && args.headers.length ? rows + 1 : rows;
       const used = await usedRangeOf(args.sheet);
+      const sheetName = await run(async (ctx) => {
+        const ws = sheetOf(ctx, args.sheet);
+        ws.load("name");
+        await ctx.sync();
+        return ws.name;
+      });
       const startCol = used ? parseRange(used).end.col + 1 : 1;
       const address = `${numberToColumn(startCol)}1:${numberToColumn(startCol + width - 1)}${height}`;
-      return { verb: "excel.clear_range", args: { sheet: args.sheet, address, clear_type: "contents" } };
+      return { verb: "excel.clear_range", args: { sheet: sheetName, address, clear_type: "contents" } };
     }
     if (verb === "excel.copy_range") {
       // The destination is given as a corner, but the copy lands on a block the size of
@@ -148,30 +157,58 @@ export function inverseFor(h) {
         const fmt = range.format;
         fmt.load(["columnWidth", "rowHeight"]);
         await ctx.sync();
-        return { column_width: fmt.columnWidth, row_height: fmt.rowHeight };
+        return { sheet: ws.name, column_width: fmt.columnWidth, row_height: fmt.rowHeight };
       });
-      return {
-        verb: "excel.resize",
-        args: { sheet: args.sheet, address: args.address, ...(args.column_width ? { column_width: before.column_width } : {}), ...(args.row_height ? { row_height: before.row_height } : {}) },
-      };
+      const back = { sheet: before.sheet, address: args.address };
+      if (args.column_width && before.column_width) back.column_width = before.column_width;
+      if (args.row_height && before.row_height) back.row_height = before.row_height;
+      return back.column_width || back.row_height ? { verb: "excel.resize", args: back } : null;
     }
     if (verb === "excel.insert_columns") {
       return { verb: "excel.delete_columns", args: { sheet: args.sheet, address: args.address, count: args.count } };
     }
     if (verb === "excel.filter") return args.clear ? null : { verb: "excel.filter", args: { sheet: args.sheet, clear: true } };
     if (verb === "excel.insert_rows") {
-      // The same address and count as the insert, so both mean the same rows: with no
-      // count the insert takes the address's own height, and the undo used to take one.
       return { verb: "excel.delete_rows", args: { sheet: args.sheet, address: args.address, ...(args.count !== undefined ? { count: args.count } : {}) } };
     }
     if (verb === "excel.set_number_format") {
       const before = await impl["excel.read_format"]({ sheet: args.sheet, address: args.address });
-      return { verb: "excel.set_number_format", args: { sheet: args.sheet, address: args.address, format: before.format.numberFormat } };
+      return { verb: "excel.set_number_format", args: { sheet: before.sheet, address: args.address, format: before.format.numberFormat } };
+    }
+    if (verb === "excel.set_tab_color") {
+      const before = await run(async (ctx) => {
+        const ws = sheetOf(ctx, args.sheet);
+        ws.load(["name", "tabColor"]);
+        await ctx.sync();
+        return { sheet: ws.name, color: ws.tabColor ?? "" };
+      });
+      return { verb: "excel.set_tab_color", args: before };
+    }
+    if (verb === "excel.toggle_table_totals") {
+      const before = await run(async (ctx) => {
+        const { table } = await tableOf(ctx, args);
+        table.load(["name", "showTotals", "worksheet/name"]);
+        await ctx.sync();
+        return { sheet: table.worksheet?.name ?? args.sheet, table: table.name, show: Boolean(table.showTotals) };
+      });
+      return { verb: "excel.toggle_table_totals", args: before };
     }
     if (verb === "excel.hide_rows") return { verb: "excel.hide_rows", args: { ...args, hidden: args.hidden === false } };
     if (verb === "excel.hide_columns") return { verb: "excel.hide_columns", args: { ...args, hidden: args.hidden === false } };
     if (verb === "excel.merge_cells") return { verb: "excel.unmerge_cells", args: { sheet: args.sheet, address: args.address } };
-    if (verb === "excel.freeze_panes") return { verb: "excel.freeze_panes", args: { sheet: args.sheet, freeze: false } };
+    if (verb === "excel.freeze_panes") {
+      const before = await run(async (ctx) => {
+        const ws = sheetOf(ctx, args.sheet);
+        ws.load("name");
+        const loc = ws.freezePanes?.getLocationOrNullObject?.();
+        if (loc) loc.load(["isNullObject", "address"]);
+        await ctx.sync();
+        return { sheet: ws.name, address: loc && !loc.isNullObject ? bareAddress(loc.address) : null };
+      }).catch(() => ({ sheet: args.sheet, address: null }));
+      return before.address
+        ? { verb: "excel.freeze_panes", args: { sheet: before.sheet, address: before.address, freeze: true } }
+        : { verb: "excel.freeze_panes", args: { sheet: before.sheet, freeze: false } };
+    }
     if (verb === "excel.protect_sheet") return { verb: "excel.protect_sheet", args: { sheet: args.sheet, protect: args.protect === false } };
     if (verb === "excel.goal_seek") {
       const current = await impl["excel.read_range"]({ sheet: args.sheet, address: args.by_changing });

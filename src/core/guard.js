@@ -43,7 +43,7 @@ export function addressOf(raw, base = "https://bundle.invalid/") {
 }
 
 function freshCell() {
-  return { origin: "", home: "", homeRefused: 0, contacts: new Map(), refusals: [], installed: false, originals: {} };
+  return { origin: "", home: "", homeRefused: 0, refusedTotal: 0, contacts: new Map(), refusals: [], installed: false, originals: {} };
 }
 
 /**
@@ -77,6 +77,7 @@ function refuseIn(cell, kind, url, why = REASONS[kind] ?? REASONS.fetch) {
   // was downloaded from is the one a reader most wants to know was refused.
   if (cell.home && origin === cell.home && cell.home !== cell.origin) cell.homeRefused += 1;
   const entry = { at: nowMs(), kind, url: full, address, why };
+  cell.refusedTotal = (cell.refusedTotal ?? 0) + 1;
   cell.refusals.push(entry);
   if (cell.refusals.length > 50) cell.refusals.shift();
   return entry;
@@ -155,6 +156,7 @@ export function createNetworkGuard({ origin = "", window: win = null, fetchImpl 
           this.__llmBlocked = verdict.address;
           throw blocked(verdict.address);
         }
+        this.__llmBlocked = null;
         contactIn(cell, verdict.origin);
         return originalOpen.call(this, method, url, ...rest);
       };
@@ -232,7 +234,7 @@ export function createNetworkGuard({ origin = "", window: win = null, fetchImpl 
     report: () => ({
       allowed: cell.origin ? [cell.origin] : [],
       contacts: [...cell.contacts.entries()].map(([url, seen]) => ({ url, count: seen.count, first: seen.first, last: seen.last })),
-      refused: cell.refusals.length,
+      refused: cell.refusedTotal ?? cell.refusals.length,
       refusals: cell.refusals.slice(-20),
       // What went back to where the page came from. Unless the model server is on that very
       // origin (a self-hosted box serving both), `contacted` cannot be anything but zero.

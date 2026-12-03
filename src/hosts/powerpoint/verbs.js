@@ -70,7 +70,7 @@ def("ppt", "find_text", {
 
 def("ppt", "capture_slide", {
   risk: RISK.READ,
-  requires: { set: "PowerPointApi", version: "1.2" },
+  requires: { set: "PowerPointApi", version: "1.8" },
   description: "Render a slide as an image so you can see what it looks like. Use it to check layout and formatting.",
   parameters: {
     index: { type: "integer", description: "Zero-based slide index." },
@@ -124,6 +124,7 @@ def("ppt", "delete_slide", {
 def("ppt", "move_slide", {
   risk: RISK.STRUCTURAL,
   reversible: true,
+  requires: { set: "PowerPointApi", version: "1.8" },
   description: "Move a slide to a new position.",
   parameters: { from: { type: "integer" }, to: { type: "integer" } },
   required: ["from", "to"],
@@ -162,6 +163,7 @@ def("ppt", "set_shape_bullets", {
 def("ppt", "add_text_box", {
   risk: RISK.ADDITIVE,
   reversible: true,
+  requires: { set: "PowerPointApi", version: "1.4" },
   description: "Insert a text box on a slide.",
   parameters: {
     slide: S.index,
@@ -262,6 +264,7 @@ def("ppt", "add_shape", {
 def("ppt", "add_image", {
   risk: RISK.ADDITIVE,
   reversible: false,
+  requires: { set: "PowerPointApi", version: "1.5" },
   description: "Put a picture on a slide. Use `attachment` for a picture the user attached to the conversation (1 is the first); otherwise give base64 PNG or JPEG data. Never a URL: the pane does not fetch.",
   parameters: {
     slide: S.index,
@@ -279,6 +282,7 @@ def("ppt", "add_image", {
 def("ppt", "add_table", {
   risk: RISK.ADDITIVE,
   reversible: true,
+  requires: { set: "PowerPointApi", version: "1.8" },
   description: "Insert a table shape on a slide, optionally with a coloured header row and banded rows.",
   parameters: {
     slide: S.index,
@@ -316,6 +320,7 @@ def("ppt", "replace_text_everywhere", {
 def("ppt", "format_shape", {
   risk: RISK.OVERWRITE,
   reversible: true,
+  requires: { set: "PowerPointApi", version: "1.4" },
   description: "Format one shape's text: bold, italic, size, colour, alignment.",
   parameters: {
     slide: S.index,
@@ -342,7 +347,7 @@ def("ppt", "delete_shape", {
 def("ppt", "arrange_shape", {
   risk: RISK.STRUCTURAL,
   reversible: true,
-  requires: { set: "PowerPointApi", version: "1.1" },
+  requires: { set: "PowerPointApi", version: "1.8" },
   description:
     "Move one shape through the slide's stacking order, so a banner already drawn can go behind a title: back (behind everything), front (over everything), backward or forward (one place). Use it when an add reports that the new shape covers text.",
   parameters: {
@@ -357,7 +362,7 @@ def("ppt", "arrange_shape", {
 def("ppt", "move_shape", {
   risk: RISK.STRUCTURAL,
   reversible: true,
-  requires: { set: "PowerPointApi", version: "1.1" },
+  requires: { set: "PowerPointApi", version: "1.4" },
   description:
     "Move or resize a shape that is already on a slide, in points: give any of left, top, width, height and the rest stay where they are. Use it when an add reports that the new shape covers text — a top just below the text it covers puts the shape clear without deleting and redrawing it. Undo puts the old geometry back.",
   parameters: {
@@ -396,8 +401,8 @@ def("ppt", "get_selection", {
 
 def("ppt", "set_slide_background", {
   risk: RISK.OVERWRITE,
-  reversible: false,
-  requires: { set: "PowerPointApi", version: "1.4" },
+  reversible: true,
+  requires: { set: "PowerPointApi", version: "1.8" },
   description: "Set a solid background colour across a slide (960×540 full-bleed backdrop placed behind every shape, with readable foreground contrast recommendation).",
   parameters: {
     slide: S.index,
@@ -427,7 +432,7 @@ def("ppt", "set_shape_style", {
 def("ppt", "format_table_cell", {
   risk: RISK.OVERWRITE,
   reversible: false,
-  requires: { set: "PowerPointApi", version: "1.8" },
+  requires: { set: "PowerPointApi", version: "1.9" },
   description: "Update one cell inside an existing PowerPoint table shape: text, background fill, text colour, bold, and font size.",
   parameters: {
     slide: S.index,
@@ -490,7 +495,7 @@ def("ppt", "deck_audit", {
 
 def("ppt", "hide_slide", {
   risk: RISK.OVERWRITE,
-  reversible: true,
+  reversible: false,
   requires: { set: "PowerPointApi", version: "1.8" },
   description: "Hide or unhide a slide (for appendix or backup slides).",
   parameters: {

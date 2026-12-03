@@ -37,15 +37,20 @@ export function scan(text) {
  * Scan whatever a read returned: a grid, a list of paragraphs, or a blob of text.
  * Returns the same shape so the caller can attach one note.
  */
+const SKIP_KEYS = new Set(["anchor", "verb", "sheet", "address", "mime", "base64", "id", "kind", "type", "style", "error"]);
+
 export function scanPayload(payload) {
   const texts = [];
   const collect = (value, depth = 0) => {
-    if (depth > 4 || value == null) return;
-    if (typeof value === "string") texts.push(value);
-    else if (Array.isArray(value)) for (const item of value) collect(item, depth + 1);
-    else if (typeof value === "object") {
+    if (depth > 5 || value == null || texts.length >= 400) return;
+    if (typeof value === "string") {
+      if (value.length >= 8) texts.push(value);
+    } else if (Array.isArray(value)) {
+      for (const item of value) collect(item, depth + 1);
+    } else if (typeof value === "object") {
       for (const [key, item] of Object.entries(value)) {
-        if (key === "values" || key === "paragraphs" || key === "shapes" || key === "text" || key === "content") collect(item, depth + 1);
+        if (SKIP_KEYS.has(key)) continue;
+        collect(item, depth + 1);
       }
     }
   };

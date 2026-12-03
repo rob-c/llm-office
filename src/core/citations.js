@@ -34,20 +34,36 @@ export function parseAnchor(anchor) {
   const [, kind, rest] = m;
 
   if (kind === "excel") {
-    const bang = rest.lastIndexOf("!");
-    if (bang === -1) return { kind, sheet: rest };
-    return { kind, sheet: rest.slice(0, bang), address: rest.slice(bang + 1) };
+    const decoded = safeDecode(rest);
+    const bang = decoded.lastIndexOf("!");
+    if (bang === -1) return { kind, sheet: stripQuotes(decoded) };
+    return { kind, sheet: stripQuotes(decoded.slice(0, bang)), address: decoded.slice(bang + 1) };
   }
   if (kind === "word") {
-    const mm = /^¶?(\d+)(?:#([0-9a-f]{1,8}))?$/.exec(rest);
-    if (!mm) return { kind, raw: rest };
+    const decoded = safeDecode(rest);
+    const mm = /^¶?(\d+)(?:#([0-9a-f]{1,8}))?$/.exec(decoded);
+    if (!mm) return { kind, raw: decoded };
     return { kind, index: Number(mm[1]), hash: mm[2] ?? null };
   }
   if (kind === "ppt") {
-    const [slide, ...shape] = rest.split("/");
+    const decoded = safeDecode(rest);
+    const [slide, ...shape] = decoded.split("/");
     return { kind, slide: Number(slide), shape: shape.join("/") || null };
   }
-  return { kind, raw: rest };
+  return { kind, raw: safeDecode(rest) };
+}
+
+function safeDecode(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+function stripQuotes(name) {
+  const s = String(name ?? "");
+  return s.length >= 2 && s.startsWith("'") && s.endsWith("'") ? s.slice(1, -1).replace(/''/g, "'") : s;
 }
 
 /**
@@ -165,22 +181,26 @@ const cells = (line) => line.trim().replace(/^\||\|$/g, "").split("|").map((c) =
 function inline(text) {
   // Code spans are lifted out first so "=B2*C2" inside backticks is not read as emphasis.
   const code = [];
-  const held = text.replace(/`([^`]+)`/g, (m, body) => `\u0000${code.push(body) - 1}\u0000`);
+  const chips = [];
+  const held = text
+    .replace(/`([^`]+)`/g, (m, body) => `\u0000${code.push(body) - 1}\u0000`)
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, href) => {
+      const rendered = href.startsWith("office:") ? citationChip(label, href) : `<span class="url">${label} (${href})</span>`;
+      return `\u0001${chips.push(rendered) - 1}\u0001`;
+    });
   return held
-    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, href) =>
-      href.startsWith("office:") ? citationChip(label, href) : `<span class="url">${label} (${href})</span>`,
-    )
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/__([^_]+)__/g, "<strong>$1</strong>")
     .replace(/(^|[\s(])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
     .replace(/(^|[\s(])_([^_\s][^_]*)_(?=$|[\s).,;:!?])/g, "$1<em>$2</em>")
     .replace(/~~([^~]+)~~/g, "<del>$1</del>")
+    .replace(/\u0001(\d+)\u0001/g, (m, n) => chips[Number(n)])
     .replace(/\u0000(\d+)\u0000/g, (m, n) => `<code>${code[Number(n)]}</code>`);
 }
 
 function citationChip(label, href) {
-  const anchor = href.slice("office:".length);
-  return `<button class="citation" type="button" data-anchor="${escapeAttr(anchor)}" title="Go to ${escapeAttr(
+  const anchor = safeDecode(href.slice("office:".length));
+  return `<button class="cite" type="button" data-anchor="${escapeAttr(anchor)}" title="Go to ${escapeAttr(
     label,
   )}">${label}</button>`;
 }
@@ -201,7 +221,11 @@ const PPT_CITE = /\[[Ss]lides?\s+(\d{1,4})(?:\s?[-–—]\s?(\d{1,4}))?\]/g;
 export function linkifyCitations(text, { host = "excel" } = {}) {
   const link = (part) => {
     if (host === "excel") {
-      return part.replace(EXCEL_CITE, (m, sheet, address) => `[${sheet}!${address}](office:excel:${sheet}!${address.replace(/\$/g, "")})`);
+      return part.replace(EXCEL_CITE, (m, sheet, address) => {
+        const cleanSheet = stripQuotes(sheet);
+        const cleanAddr = address.replace(/\$/g, "");
+        return `[${cleanSheet}!${address}](office:excel:${encodeURIComponent(cleanSheet)}!${cleanAddr})`;
+      });
     }
     if (host === "word") {
       return part.replace(WORD_CITE, (m, from, to) => `[¶${from}${to ? `–${to}` : ""}](office:word:¶${from})`);

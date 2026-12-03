@@ -6,7 +6,7 @@
     <!-- The policy is written here by scripts/build.mjs, first in the head, before
          anything that could make a request. It is a meta element because GitHub Pages
          sends no CSP header and a static file cannot. -->
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-WN9+DPlVMP/J8Mg4C7i1xggG1L6LSHefZ/k/f0GJ3jE=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-F/A6uZ8IQgJs6Y69tr1u+CaaP4Z2QCiEGtUjp1WF9x4=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
   <meta name="referrer" content="no-referrer" />
   <meta http-equiv="X-DNS-Prefetch-Control" content="off" />
     <!--
@@ -1616,6 +1616,266 @@ globalThis.__LLM_OFFICE_ASSETS__ = {"references/officejs.json":"{\n  \"note\": \
   globalThis.__llmDefine = define;
 })();
 
+__llmDefine("src/core/a1.js", async (__llmExports, __llmRequire, __llmUrl, __llmExport) => {
+// A1 notation, in JavaScript rather than in Excel.
+//
+// It is testable, and it lets a write be described — and previewed — before
+// anything is touched. Every host that uses a grid addresses cells through this
+// module; nothing else in the codebase parses an address.
+
+function columnToNumber(letters) {
+  let n = 0;
+  for (const ch of letters.toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64);
+  return n;
+}
+
+function numberToColumn(n) {
+  let s = "";
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    s = String.fromCharCode(65 + rem) + s;
+    n = Math.floor((n - 1) / 26);
+  }
+  return s;
+}
+
+/** "B2" → { row: 2, col: 2 }. Throws on nonsense. */
+function parseCell(text) {
+  const m = /^\$?([A-Za-z]{1,3})\$?(\d{1,7})$/.exec(String(text).trim());
+  if (!m) throw new Error(`${text} is not a cell address like B2`);
+  return { row: Number(m[2]), col: columnToNumber(m[1]) };
+}
+
+function formatCell({ row, col }) {
+  return `${numberToColumn(col)}${row}`;
+}
+
+/**
+ * "B2", "B2:D20", "Sheet1!B2:D20", "A:A" (whole column), "1:1" (whole row).
+ * Whole row/column ranges come back with `entireColumn`/`entireRow` set so the
+ * caller can resolve them against the used range instead of a million cells.
+ */
+function parseRange(text) {
+  const raw = String(text).trim();
+  const bang = raw.lastIndexOf("!");
+  const local = bang === -1 ? raw : raw.slice(bang + 1);
+  const sheet = bang === -1 ? null : raw.slice(0, bang).replace(/^'|'$/g, "");
+  const parts = local.split(":");
+  if (parts.length > 2) throw new Error(`${text} is not a range`);
+
+  const wholeColumn = /^\$?[A-Za-z]{1,3}$/.test(parts[0]) && (parts.length === 1 || /^\$?[A-Za-z]{1,3}$/.test(parts[1]));
+  const wholeRow = /^\$?\d{1,7}$/.test(parts[0]) && (parts.length === 1 || /^\$?\d{1,7}$/.test(parts[1]));
+
+  if (wholeColumn) {
+    const a = columnToNumber(parts[0].replace(/\$/g, ""));
+    const b = columnToNumber((parts[1] ?? parts[0]).replace(/\$/g, ""));
+    const out = {
+      entireColumn: true,
+      start: { row: 1, col: Math.min(a, b) },
+      end: { row: 1, col: Math.max(a, b) },
+    };
+    if (sheet) out.sheet = sheet;
+    return out;
+  }
+  if (wholeRow) {
+    const a = Number(parts[0].replace(/\$/g, ""));
+    const b = Number((parts[1] ?? parts[0]).replace(/\$/g, ""));
+    const out = {
+      entireRow: true,
+      start: { row: Math.min(a, b), col: 1 },
+      end: { row: Math.max(a, b), col: 1 },
+    };
+    if (sheet) out.sheet = sheet;
+    return out;
+  }
+
+  const start = parseCell(parts[0]);
+  const end = parts[1] ? parseCell(parts[1]) : start;
+  const out = {
+    start: { row: Math.min(start.row, end.row), col: Math.min(start.col, end.col) },
+    end: { row: Math.max(start.row, end.row), col: Math.max(start.col, end.col) },
+  };
+  if (sheet) out.sheet = sheet;
+  return out;
+}
+
+function formatRange({ start, end, entireColumn, entireRow }) {
+  if (entireColumn) return `${numberToColumn(start.col)}:${numberToColumn(end.col)}`;
+  if (entireRow) return `${start.row}:${end.row}`;
+  const a = formatCell(start);
+  const b = formatCell(end);
+  return a === b ? a : `${a}:${b}`;
+}
+
+function bounds({ start, end }) {
+  return {
+    r1: start.row - 1,
+    c1: start.col - 1,
+    r2: end.row - 1,
+    c2: end.col - 1,
+    rows: end.row - start.row + 1,
+    cols: end.col - start.col + 1,
+  };
+}
+
+function fromBounds({ r1, c1, r2, c2 }) {
+  return {
+    start: { row: r1 + 1, col: c1 + 1 },
+    end: { row: r2 + 1, col: c2 + 1 },
+  };
+}
+
+/** The number of cells a range covers. Guards against "A:A" being 1 048 576. */
+function cellCount(range) {
+  if (range.entireColumn || range.entireRow) return Infinity;
+  return (range.end.row - range.start.row + 1) * (range.end.col - range.start.col + 1);
+}
+
+function addressWithSheet(sheet, address) {
+  return sheet ? `${sheet}!${address}` : address;
+}
+
+/** 'Q1 Sales'!  — a sheet name as a formula writes it. */
+function quoteSheet(name) {
+  return `'${String(name).replace(/'/g, "''")}'`;
+}
+
+// A reference with no sheet in front of it: A1, $B$2, A1:C9, B:B, 2:5. It must not follow
+// "!" (already qualified), ":" (second half of a range), or a name character, and must not
+// be followed by "(" (LOG10) or more name characters. No lookbehind: an older WebKit
+// refuses the whole module for one.
+const BARE_REF =
+  /(^|[^A-Za-z0-9_.!$:])(\$?[A-Za-z]{1,3}\$?\d{1,7}(?::\$?[A-Za-z]{1,3}\$?\d{1,7})?|\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3}|\$?\d{1,7}:\$?\d{1,7})(?![A-Za-z0-9_(.!])/g;
+
+/**
+ * Give every sheet-less reference in a formula a sheet, so the formula means the same
+ * thing wherever it is evaluated. Text in double quotes and quoted sheet names are
+ * left exactly as they are.
+ *
+ *   qualifyFormula('=SUMIF(B2:B33,"North",F2:F33)', "Sales")
+ *     → =SUMIF('Sales'!B2:B33,"North",'Sales'!F2:F33)
+ */
+function qualifyFormula(formula, sheet) {
+  const text = String(formula ?? "");
+  if (!sheet) return text;
+  const prefix = `${quoteSheet(sheet)}!`;
+  return text
+    .split(/("(?:[^"]|"")*"|'(?:[^']|'')*'![$A-Za-z0-9:]*)/)
+    .map((part, i) => (i % 2 ? part : part.replace(BARE_REF, (m, before, ref) => `${before}${prefix}${ref}`)))
+    .join("");
+}
+
+const A1_REF = String.raw`\$?[A-Za-z]{1,3}\$?\d{1,7}(?::\$?[A-Za-z]{1,3}\$?\d{1,7})?`;
+const ANY_REF = new RegExp(String.raw`(?:('(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!)?(${A1_REF})(?![A-Za-z0-9_(.!])`, "g");
+
+/**
+ * The cells a formula reads, in the order it names them: its direct precedents, from
+ * the text alone. `sheet` is where the formula lives, for references that name none.
+ *
+ *   formulaReferences("=SUM(B2:B9)/Targets!$C$1", "Sales")
+ *     → [{sheet:"Sales", address:"B2:B9"}, {sheet:"Targets", address:"C1"}]
+ */
+function formulaReferences(formula, sheet = null) {
+  // Blank out text in double quotes, keeping the length so positions still line up.
+  const text = String(formula ?? "").replace(/"(?:[^"]|"")*"/g, (m) => `"${" ".repeat(m.length - 2)}"`);
+  const out = [];
+  const seen = new Set();
+  for (const m of text.matchAll(ANY_REF)) {
+    // A bare reference must not be the tail of a name (Rate2024) or of another reference.
+    if (!m[1] && m.index > 0 && /[A-Za-z0-9_.$:!']/.test(text[m.index - 1])) continue;
+    const on = m[1] ? m[1].replace(/^'|'$/g, "").replace(/''/g, "'") : sheet;
+    const address = m[2].replace(/\$/g, "").toUpperCase();
+    const key = `${on}!${address}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ sheet: on, address });
+  }
+  return out;
+}
+
+// ────────────────────────────────────────────── a formula, or text that starts with "="?
+
+// 10, 2.5, .5, 50%: a number as a formula writes it — no sign (that is an operator) and no
+// thousands separators (those make "1,200" two arguments).
+const LITERAL_NUMBER = /^(?:\d+(?:\.\d+)?|\.\d+)%?$/;
+const CELL_REF = /^\$?[A-Za-z]{1,3}\$?\d{1,7}$/;
+// SUM(, AVERAGE(, IFERROR(: a call. What is inside the brackets is Excel's business —
+// "B3:B10", ">1", a quoted string, an array constant — so only the shape is checked.
+const FORMULA_CALL = /^[A-Za-z_][A-Za-z0-9_.]*\(/;
+// 'My Sheet'!B4 and Sales!B4: a reference that names its sheet.
+const SHEET_REF = /^(?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!\$?[A-Za-z]{1,3}\$?\d{1,7}$/;
+const OPERATORS = "+-*/^&=<>";
+
+/** Where the bracket opened at `open` closes, or -1. Text between double quotes is skipped. */
+function closing(text, open) {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === '"') {
+      i = text.indexOf('"', i + 1);
+      if (i < 0) return -1;
+    } else if (text[i] === "(") depth += 1;
+    else if (text[i] === ")" && --depth === 0) return i;
+  }
+  return -1;
+}
+
+/** One operand: a number, a cell, a call, a quoted string, or a whole bracketed expression. */
+function isOperand(text) {
+  const s = text.trim();
+  if (LITERAL_NUMBER.test(s) || CELL_REF.test(s) || SHEET_REF.test(s) || /^"[^"]*"$/.test(s)) return true;
+  const open = s.indexOf("(");
+  if (open < 0 || closing(s, open) !== s.length - 1) return false;
+  if (FORMULA_CALL.test(s)) return true;
+  return open === 0 && isExpression(s.slice(1, -1));
+}
+
+/** Operands joined by operators at the top level: "B14-B4", "2*(B3+B4)", 'A1&" of "&B1'. */
+function isExpression(text) {
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      i = text.indexOf('"', i + 1);
+      if (i < 0) return false;
+    } else if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      if (--depth < 0) return false;
+    } else if (!depth && OPERATORS.includes(ch)) {
+      // A sign in front of the first operand is part of it: "=+2", "=-B4".
+      if (!i && (ch === "+" || ch === "-")) from = 1;
+      else if (!isOperand(text.slice(from, i))) return false;
+      else from = i + 1;
+    }
+  }
+  // Balanced brackets, then the operands: checked in this order so an unclosed bracket is
+  // refused by the scan that finds it rather than as a side effect of the count.
+  return isOperand(text.slice(from)) && depth === 0;
+}
+
+/**
+ * Is this string a formula, or text that happens to begin with "="?
+ *
+ * Live, 2026-12-01: in four of four workbooks the model wrote its totals with
+ * `write_range`, the sheet showed the literal "=SUM(C4:C9)", and the warning the result
+ * carried changed nothing. Keeping every "=" string as text protects nothing —
+ * `write_formulas` takes any formula anyway — and loses what the model meant, so the
+ * shape decides: a call, or an arithmetic expression of references, numbers and
+ * operators with balanced brackets, is a formula; "= not applicable" and "=see note"
+ * are text.
+ *
+ *   looksLikeFormula("=SUM(B3:B10)")     → true    looksLikeFormula("=B14-B4") → true
+ *   looksLikeFormula("=AVERAGE(B2:B9)") → true    looksLikeFormula("= not applicable") → false
+ */
+function looksLikeFormula(value) {
+  if (typeof value !== "string") return false;
+  const text = value.trim();
+  return text.startsWith("=") && isExpression(text.slice(1));
+}
+
+__llmExport({ columnToNumber, numberToColumn, parseCell, formatCell, parseRange, formatRange, bounds, fromBounds, cellCount, addressWithSheet, quoteSheet, qualifyFormula, formulaReferences, looksLikeFormula });
+
+});
 __llmDefine("src/core/sse.js", async (__llmExports, __llmRequire, __llmUrl, __llmExport) => {
 // An OpenAI-compatible streaming response, turned into small uniform events.
 //
@@ -1654,10 +1914,12 @@ function classifyChunk(chunk) {
     events.push({ type: "thinking", text: reasoning });
   }
   if (typeof delta.content === "string" && delta.content) events.push({ type: "text", text: delta.content });
-  for (const call of delta.tool_calls || []) {
+  const toolCalls = delta.tool_calls || [];
+  for (let i = 0; i < toolCalls.length; i += 1) {
+    const call = toolCalls[i];
     events.push({
       type: "tool_call_delta",
-      index: call.index ?? 0,
+      index: call.index ?? i,
       id: call.id,
       name: call.function?.name,
       args: call.function?.arguments ?? "",
@@ -1701,18 +1963,101 @@ async function* streamEvents(response) {
     return;
   }
 
-  if (!type.includes("text/event-stream") || !response.body) {
-    // A buffered answer, or a server that ignored `stream: true`.
-    const text = await response.text();
-    const body = text.trim().startsWith("data:") ? text.replace(/^data:\s*/gm, "") : text;
-    let chunk = null;
+  // Split inline `<think>...</think>` blocks emitted inside delta.content by local servers
+  // (Ollama, llama.cpp, LM Studio) into `thinking` events so they render in the trace drawer.
+  let inThink = false;
+  let thinkCarry = "";
+  function* splitThink(text) {
+    let buf = thinkCarry + text;
+    thinkCarry = "";
+    while (buf.length) {
+      if (!inThink) {
+        const open = buf.indexOf("<think>");
+        if (open !== -1) {
+          if (open > 0) yield { type: "text", text: buf.slice(0, open) };
+          inThink = true;
+          buf = buf.slice(open + 7);
+          continue;
+        }
+        const partial = buf.match(/<(?:t(?:h(?:i(?:n(?:k)?)?)?)?)?$/);
+        if (partial && partial[0].length >= 1) {
+          const cut = buf.length - partial[0].length;
+          if (cut > 0) yield { type: "text", text: buf.slice(0, cut) };
+          thinkCarry = partial[0];
+          break;
+        }
+        yield { type: "text", text: buf };
+        break;
+      } else {
+        const close = buf.indexOf("</think>");
+        if (close !== -1) {
+          if (close > 0) yield { type: "thinking", text: buf.slice(0, close) };
+          inThink = false;
+          buf = buf.slice(close + 8);
+          continue;
+        }
+        const partial = buf.match(/<(?:\/(?:t(?:h(?:i(?:n(?:k)?)?)?)?)?)?$/);
+        if (partial && partial[0].length >= 1) {
+          const cut = buf.length - partial[0].length;
+          if (cut > 0) yield { type: "thinking", text: buf.slice(0, cut) };
+          thinkCarry = partial[0];
+          break;
+        }
+        yield { type: "thinking", text: buf };
+        break;
+      }
+    }
+  }
+  function* flushThink() {
+    if (!thinkCarry) return;
+    const tail = thinkCarry;
+    thinkCarry = "";
+    yield { type: inThink ? "thinking" : "text", text: tail };
+  }
+  function* emitChunk(chunk) {
+    for (const ev of classifyChunk(chunk)) {
+      if (ev.type === "text") yield* splitThink(ev.text);
+      else yield ev;
+    }
+  }
+  function* parseFrame(frame) {
+    const data = frame
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart())
+      .join("\n");
+    if (!data) return false;
+    if (data.trim() === DONE) return true;
+    let chunk;
     try {
-      chunk = JSON.parse(body);
+      chunk = JSON.parse(data);
     } catch {
-      yield { type: "error", message: `Could not read the response: ${body.slice(0, 200)}` };
+      return false;
+    }
+    yield* emitChunk(chunk);
+    return false;
+  }
+
+  if (!type.includes("text/event-stream") || !response.body) {
+    // A buffered JSON answer, or multi-frame SSE sent without an event-stream header.
+    const text = await response.text();
+    if (text.trimStart().startsWith("data:")) {
+      for (const frame of text.split(/\r?\n\r?\n/)) {
+        const ended = yield* parseFrame(frame);
+        if (ended) break;
+      }
+      yield* flushThink();
       return;
     }
-    for (const event of classifyChunk(chunk)) yield event;
+    let chunk = null;
+    try {
+      chunk = JSON.parse(text);
+    } catch {
+      yield { type: "error", message: `Could not read the response: ${text.slice(0, 200)}` };
+      return;
+    }
+    yield* emitChunk(chunk);
+    yield* flushThink();
     return;
   }
 
@@ -1721,27 +2066,23 @@ async function* streamEvents(response) {
   let buffer = "";
   for (;;) {
     const { done, value } = await reader.read();
-    if (done) break;
+    if (done) {
+      buffer += decoder.decode();
+      if (buffer.trim()) yield* parseFrame(buffer);
+      yield* flushThink();
+      break;
+    }
     buffer += decoder.decode(value, { stream: true });
     // Frames end at a blank line; \r\n tolerated. The tail is a partial frame and stays
     // in the buffer until the next read completes it.
     const frames = buffer.split(/\r?\n\r?\n/);
     buffer = frames.pop() ?? "";
     for (const frame of frames) {
-      const data = frame
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trimStart())
-        .join("\n");
-      if (!data) continue; // a keep-alive comment, or an `event:` line with no data
-      if (data.trim() === DONE) return;
-      let chunk;
-      try {
-        chunk = JSON.parse(data);
-      } catch {
-        continue;
+      const ended = yield* parseFrame(frame);
+      if (ended) {
+        yield* flushThink();
+        return;
       }
-      for (const event of classifyChunk(chunk)) yield event;
     }
   }
 }
@@ -1789,15 +2130,20 @@ function scan(text) {
  * Scan whatever a read returned: a grid, a list of paragraphs, or a blob of text.
  * Returns the same shape so the caller can attach one note.
  */
+const SKIP_KEYS = new Set(["anchor", "verb", "sheet", "address", "mime", "base64", "id", "kind", "type", "style", "error"]);
+
 function scanPayload(payload) {
   const texts = [];
   const collect = (value, depth = 0) => {
-    if (depth > 4 || value == null) return;
-    if (typeof value === "string") texts.push(value);
-    else if (Array.isArray(value)) for (const item of value) collect(item, depth + 1);
-    else if (typeof value === "object") {
+    if (depth > 5 || value == null || texts.length >= 400) return;
+    if (typeof value === "string") {
+      if (value.length >= 8) texts.push(value);
+    } else if (Array.isArray(value)) {
+      for (const item of value) collect(item, depth + 1);
+    } else if (typeof value === "object") {
       for (const [key, item] of Object.entries(value)) {
-        if (key === "values" || key === "paragraphs" || key === "shapes" || key === "text" || key === "content") collect(item, depth + 1);
+        if (SKIP_KEYS.has(key)) continue;
+        collect(item, depth + 1);
       }
     }
   };
@@ -2403,7 +2749,13 @@ async function* runAgent({
         return;
       }
       if (!failure.transient || attempt > retryAttempts) {
-        yield { type: "error", message: failure.message };
+        yield {
+          type: "error",
+          message: failure.message,
+          ...(failure.code ? { code: failure.code } : {}),
+          ...(failure.status ? { status: failure.status } : {}),
+          ...(failure.detail ? { detail: failure.detail } : {}),
+        };
         return;
       }
       const delayMs = retryDelayMs(attempt, failure.retryAfterMs, retryBaseMs, retryMaxMs);
@@ -2460,11 +2812,12 @@ async function* runAgent({
       yield { type: "assistant", message: assistant };
 
       const repeats = [];
-      for (const call of assistant.tool_calls) {
+      for (let callIdx = 0; callIdx < assistant.tool_calls.length; callIdx += 1) {
+        const call = assistant.tool_calls[callIdx];
         if (signal?.aborted) {
           // Stop *between* actions, never half-way through one: the document is then in
           // a state the caller can describe exactly.
-          yield { type: "interrupted", stage: "between-actions", dispatched, remaining: assistant.tool_calls.length - dispatched };
+          yield { type: "interrupted", stage: "between-actions", dispatched, remaining: assistant.tool_calls.length - callIdx };
           return;
         }
         dispatched += 1;
@@ -2591,8 +2944,12 @@ function eventFailure(event) {
 }
 
 function thrownFailure(err) {
-  const message = String(err?.message || err);
-  return { message, status: null, retryAfterMs: null, transient: isTransient(null, message) };
+  const detail = typeof err?.detail === "string" && err.detail ? err.detail : "";
+  const baseMessage = String(err?.message || err);
+  const message = detail && !baseMessage.includes(detail) ? `${baseMessage} ${detail}` : baseMessage;
+  const status = Number.isFinite(Number(err?.status)) && Number(err.status) > 0 ? Number(err.status) : null;
+  const code = typeof err?.code === "string" && err.code ? err.code : null;
+  return { message, status, code, detail, retryAfterMs: null, transient: isTransient(status, message) };
 }
 
 function steerMessage(name, count) {
@@ -3256,7 +3613,8 @@ const AFTER_WRITES = new Set([
   "excel.conditional_format", "excel.data_validation", "excel.autofit", "excel.fill_down", "excel.copy_range", "excel.goal_seek",
   "excel.update_pivot", "excel.sort_pivot", "excel.filter_pivot", "excel.refresh_pivot",
   "excel.set_borders", "excel.set_page_setup", "excel.remove_duplicates", "excel.toggle_table_totals", "excel.set_table_style", "excel.insert_table_column",
-  "word.insert_toc", "word.style_table", "ppt.apply_layout", "ppt.align_shapes",
+  "excel.add_table_row", "excel.delete_table_row",
+  "word.insert_toc", "word.style_table", "ppt.align_shapes",
 ]);
 
 class Changeset {
@@ -3440,7 +3798,7 @@ async function executeOne(adapter, change, { onEvent = () => {} } = {}) {
  * Apply an approved changeset. Partial application is normal and reported.
  * @returns {{applied: object[], failed: object[], skipped: object[], stale: boolean}}
  */
-async function applyChangeset(adapter, changeset, { onEvent = () => {} } = {}) {
+async function applyChangeset(adapter, changeset, { onEvent = () => {}, preserveOrder = false } = {}) {
   const version = adapter.version?.() ?? 0;
   if (changeset.documentVersion && version && changeset.documentVersion !== version) {
     return { applied: [], failed: [], skipped: changeset.pending, stale: true };
@@ -3449,10 +3807,11 @@ async function applyChangeset(adapter, changeset, { onEvent = () => {} } = {}) {
   const applied = [];
   const failed = [];
   const skipped = [];
+  const queue = preserveOrder ? changeset.approved : changeset.ordered();
 
   await adapter.withLock(async () => {
     let halted = false;
-    for (const change of changeset.ordered()) {
+    for (const change of queue) {
       if (halted) {
         change.state = "skipped";
         skipped.push(change);
@@ -3706,20 +4065,36 @@ function parseAnchor(anchor) {
   const [, kind, rest] = m;
 
   if (kind === "excel") {
-    const bang = rest.lastIndexOf("!");
-    if (bang === -1) return { kind, sheet: rest };
-    return { kind, sheet: rest.slice(0, bang), address: rest.slice(bang + 1) };
+    const decoded = safeDecode(rest);
+    const bang = decoded.lastIndexOf("!");
+    if (bang === -1) return { kind, sheet: stripQuotes(decoded) };
+    return { kind, sheet: stripQuotes(decoded.slice(0, bang)), address: decoded.slice(bang + 1) };
   }
   if (kind === "word") {
-    const mm = /^¶?(\d+)(?:#([0-9a-f]{1,8}))?$/.exec(rest);
-    if (!mm) return { kind, raw: rest };
+    const decoded = safeDecode(rest);
+    const mm = /^¶?(\d+)(?:#([0-9a-f]{1,8}))?$/.exec(decoded);
+    if (!mm) return { kind, raw: decoded };
     return { kind, index: Number(mm[1]), hash: mm[2] ?? null };
   }
   if (kind === "ppt") {
-    const [slide, ...shape] = rest.split("/");
+    const decoded = safeDecode(rest);
+    const [slide, ...shape] = decoded.split("/");
     return { kind, slide: Number(slide), shape: shape.join("/") || null };
   }
-  return { kind, raw: rest };
+  return { kind, raw: safeDecode(rest) };
+}
+
+function safeDecode(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+function stripQuotes(name) {
+  const s = String(name ?? "");
+  return s.length >= 2 && s.startsWith("'") && s.endsWith("'") ? s.slice(1, -1).replace(/''/g, "'") : s;
 }
 
 /**
@@ -3837,22 +4212,26 @@ const cells = (line) => line.trim().replace(/^\||\|$/g, "").split("|").map((c) =
 function inline(text) {
   // Code spans are lifted out first so "=B2*C2" inside backticks is not read as emphasis.
   const code = [];
-  const held = text.replace(/`([^`]+)`/g, (m, body) => `\u0000${code.push(body) - 1}\u0000`);
+  const chips = [];
+  const held = text
+    .replace(/`([^`]+)`/g, (m, body) => `\u0000${code.push(body) - 1}\u0000`)
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, href) => {
+      const rendered = href.startsWith("office:") ? citationChip(label, href) : `<span class="url">${label} (${href})</span>`;
+      return `\u0001${chips.push(rendered) - 1}\u0001`;
+    });
   return held
-    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, href) =>
-      href.startsWith("office:") ? citationChip(label, href) : `<span class="url">${label} (${href})</span>`,
-    )
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/__([^_]+)__/g, "<strong>$1</strong>")
     .replace(/(^|[\s(])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
     .replace(/(^|[\s(])_([^_\s][^_]*)_(?=$|[\s).,;:!?])/g, "$1<em>$2</em>")
     .replace(/~~([^~]+)~~/g, "<del>$1</del>")
+    .replace(/\u0001(\d+)\u0001/g, (m, n) => chips[Number(n)])
     .replace(/\u0000(\d+)\u0000/g, (m, n) => `<code>${code[Number(n)]}</code>`);
 }
 
 function citationChip(label, href) {
-  const anchor = href.slice("office:".length);
-  return `<button class="citation" type="button" data-anchor="${escapeAttr(anchor)}" title="Go to ${escapeAttr(
+  const anchor = safeDecode(href.slice("office:".length));
+  return `<button class="cite" type="button" data-anchor="${escapeAttr(anchor)}" title="Go to ${escapeAttr(
     label,
   )}">${label}</button>`;
 }
@@ -3873,7 +4252,11 @@ const PPT_CITE = /\[[Ss]lides?\s+(\d{1,4})(?:\s?[-–—]\s?(\d{1,4}))?\]/g;
 function linkifyCitations(text, { host = "excel" } = {}) {
   const link = (part) => {
     if (host === "excel") {
-      return part.replace(EXCEL_CITE, (m, sheet, address) => `[${sheet}!${address}](office:excel:${sheet}!${address.replace(/\$/g, "")})`);
+      return part.replace(EXCEL_CITE, (m, sheet, address) => {
+        const cleanSheet = stripQuotes(sheet);
+        const cleanAddr = address.replace(/\$/g, "");
+        return `[${cleanSheet}!${address}](office:excel:${encodeURIComponent(cleanSheet)}!${cleanAddr})`;
+      });
     }
     if (host === "word") {
       return part.replace(WORD_CITE, (m, from, to) => `[¶${from}${to ? `–${to}` : ""}](office:word:¶${from})`);
@@ -4342,7 +4725,19 @@ function createLlmClient({
   guard = null,
   timeoutMs = 180_000,
   retries = 2,
-  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  sleep = (ms, signal = null) =>
+    new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener?.("abort", onAbort);
+        resolve();
+      }, ms);
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+    }),
 } = {}) {
   const cfg = () => normalise(settings);
 
@@ -4398,12 +4793,12 @@ function createLlmClient({
     const s = cfg();
     const base = assertOrigin(s);
     const url = endpoint(s, CHAT_PATH);
-    const timeout = AbortSignal.timeout(timeoutMs);
-    const combined = signal ? AbortSignal.any([timeout, signal]) : timeout;
     const attempts = 1 + Math.max(0, Number(retries) || 0);
     let last = null;
 
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      const timeout = AbortSignal.timeout(timeoutMs);
+      const combined = signal ? AbortSignal.any([timeout, signal]) : timeout;
       let res;
       try {
         res = await call(url, {
@@ -4417,14 +4812,14 @@ function createLlmClient({
         if (signal?.aborted) throw error; // the person pressed Stop: never retry that
         last = asUnreachable(error, base);
         if (attempt === attempts) throw last;
-        await sleep(retryDelay(attempt));
+        await sleep(retryDelay(attempt), signal);
         continue;
       }
       if (res.ok) return res;
       const detail = await readErrorBody(res);
       last = new LlmError(`The server answered ${res.status}.`, { status: res.status, code: codeForStatus(res.status), detail });
       if (!RETRYABLE.has(res.status) || attempt === attempts) throw last;
-      await sleep(retryDelay(attempt, res.headers.get("retry-after")));
+      await sleep(retryDelay(attempt, res.headers.get("retry-after")), signal);
     }
     throw last ?? new LlmError("The request failed.", { status: 0, code: "UPSTREAM" });
   }
@@ -5251,7 +5646,7 @@ function addressOf(raw, base = "https://bundle.invalid/") {
 }
 
 function freshCell() {
-  return { origin: "", home: "", homeRefused: 0, contacts: new Map(), refusals: [], installed: false, originals: {} };
+  return { origin: "", home: "", homeRefused: 0, refusedTotal: 0, contacts: new Map(), refusals: [], installed: false, originals: {} };
 }
 
 /**
@@ -5285,6 +5680,7 @@ function refuseIn(cell, kind, url, why = REASONS[kind] ?? REASONS.fetch) {
   // was downloaded from is the one a reader most wants to know was refused.
   if (cell.home && origin === cell.home && cell.home !== cell.origin) cell.homeRefused += 1;
   const entry = { at: nowMs(), kind, url: full, address, why };
+  cell.refusedTotal = (cell.refusedTotal ?? 0) + 1;
   cell.refusals.push(entry);
   if (cell.refusals.length > 50) cell.refusals.shift();
   return entry;
@@ -5363,6 +5759,7 @@ function createNetworkGuard({ origin = "", window: win = null, fetchImpl = globa
           this.__llmBlocked = verdict.address;
           throw blocked(verdict.address);
         }
+        this.__llmBlocked = null;
         contactIn(cell, verdict.origin);
         return originalOpen.call(this, method, url, ...rest);
       };
@@ -5440,7 +5837,7 @@ function createNetworkGuard({ origin = "", window: win = null, fetchImpl = globa
     report: () => ({
       allowed: cell.origin ? [cell.origin] : [],
       contacts: [...cell.contacts.entries()].map(([url, seen]) => ({ url, count: seen.count, first: seen.first, last: seen.last })),
-      refused: cell.refusals.length,
+      refused: cell.refusedTotal ?? cell.refusals.length,
       refusals: cell.refusals.slice(-20),
       // What went back to where the page came from. Unless the model server is on that very
       // origin (a self-hosted box serving both), `contacted` cannot be anything but zero.
@@ -5888,11 +6285,21 @@ function preflight({ changes = [], facts = {} } = {}) {
   const live = changes.filter((change) => change && change.state !== "skipped");
   const valid = [];
   const stale = [];
+  // Clone mutable facts so creations earlier in the same batch (e.g. add_sheet followed by
+  // write_range on that new sheet, or add_slide followed by add_callout_card) validate cleanly.
+  const virtual = {
+    sheets: Array.isArray(facts.sheets) ? [...facts.sheets] : null,
+    paragraphs: typeof facts.paragraphs === "number" ? facts.paragraphs : null,
+    slides: typeof facts.slides === "number" ? facts.slides : null,
+  };
 
   for (const change of live) {
-    const problem = checkChange(change, facts);
+    const problem = checkChange(change, virtual);
     if (problem) stale.push({ id: change.id, preview: change.preview, verb: change.verb, reason: problem });
-    else valid.push(change);
+    else {
+      valid.push(change);
+      advanceVirtual(change, virtual);
+    }
   }
 
   const reason = stale.length
@@ -5905,6 +6312,30 @@ function preflight({ changes = [], facts = {} } = {}) {
   return { valid, stale, reason };
 }
 
+function advanceVirtual(change, virtual) {
+  const args = change?.args ?? {};
+  if (virtual.sheets) {
+    if (change.verb === "excel.add_sheet" && args.name) virtual.sheets.push(args.name);
+    else if (change.verb === "excel.duplicate_sheet" && args.new_name) virtual.sheets.push(args.new_name);
+    else if (change.verb === "excel.rename_sheet" && args.sheet && args.new_name) {
+      const idx = virtual.sheets.indexOf(args.sheet);
+      if (idx !== -1) virtual.sheets[idx] = args.new_name;
+    } else if (change.verb === "excel.delete_sheet" && args.sheet) {
+      const idx = virtual.sheets.indexOf(args.sheet);
+      if (idx !== -1) virtual.sheets.splice(idx, 1);
+    }
+  }
+  if (typeof virtual.paragraphs === "number") {
+    if (change.verb === "word.insert_paragraph" || change.verb === "word.insert_heading" || change.verb === "word.insert_text" || change.verb === "word.insert_ooxml") {
+      virtual.paragraphs += 1;
+    }
+  }
+  if (typeof virtual.slides === "number") {
+    if (change.verb === "ppt.add_slide" || change.verb === "ppt.duplicate_slide") virtual.slides += 1;
+    else if (change.verb === "ppt.delete_slide") virtual.slides = Math.max(0, virtual.slides - 1);
+  }
+}
+
 function checkChange(change, facts) {
   const args = change?.args ?? {};
   const host = String(change?.verb ?? "").split(".")[0];
@@ -5912,17 +6343,17 @@ function checkChange(change, facts) {
   if (host === "excel") {
     if (!Array.isArray(facts.sheets) || !facts.sheets.length) return null; // nothing to check against
 
-    // Creation is checked *first*: it has no `sheet` argument, and the sheet it must
-    // not collide with may have been created while the review was open.
-    if (change.verb === "excel.add_sheet" || change.verb === "excel.duplicate_sheet") {
-      const target = change.verb === "excel.add_sheet" ? args.name : args.new_name;
-      if (target && facts.sheets.includes(target)) return `a sheet called “${target}” already exists`;
+    if (change.verb === "excel.add_sheet") {
+      if (args.name && facts.sheets.includes(args.name)) return `a sheet called “${args.name}” already exists`;
+      return null;
+    }
+    if (change.verb === "excel.duplicate_sheet") {
+      if (args.sheet && !facts.sheets.includes(args.sheet)) return `sheet “${args.sheet}” is gone`;
+      if (args.new_name && facts.sheets.includes(args.new_name)) return `a sheet called “${args.new_name}” already exists`;
       return null;
     }
 
-    // Every sheet the change names has to still be there: a copy into a sheet that was
-    // deleted while the review was open fails at Apply, which is what this check is for.
-    const named = [args.sheet, args.dest_sheet].filter((name) => typeof name === "string" && name);
+    const named = [args.sheet, args.dest_sheet, args.target_sheet].filter((name) => typeof name === "string" && name);
     const gone = named.find((name) => !facts.sheets.includes(name));
     if (gone) return `sheet “${gone}” is gone`;
     return null;
@@ -5938,6 +6369,11 @@ function checkChange(change, facts) {
 
   if (host === "ppt") {
     if (typeof facts.slides !== "number") return null;
+    if (change.verb === "ppt.move_slide") {
+      if (typeof args.from === "number" && args.from >= facts.slides) return `there is no slide ${args.from + 1} any more (${facts.slides} slides)`;
+      if (typeof args.to === "number" && args.to >= facts.slides) return `there is no slide ${args.to + 1} any more (${facts.slides} slides)`;
+      return null;
+    }
     const index = typeof args.slide === "number" ? args.slide : typeof args.index === "number" ? args.index : null;
     if (index != null && index >= facts.slides) return `there is no slide ${index + 1} any more (${facts.slides} slides)`;
     return null;
@@ -6255,16 +6691,17 @@ async function restoreToPoint({ adapter, journal = [], messages = [], point, ext
   const undo = new Changeset({ documentVersion: adapter.version?.() ?? 0 });
   for (const change of plan.undo) undo.add({ ...change, state: "approved" });
   undo.approveAll();
-  const result = await applyChangeset(adapter, undo);
+  const result = await applyChangeset(adapter, undo, { preserveOrder: true });
 
   const failed = result.failed.length;
   const applied = result.applied.length;
   const irreversible = plan.irreversible.length;
+  const revertedIds = plan.undo.slice(0, applied).map((c) => c.id).filter(Boolean);
   const message = failed
     ? `Rewound ${applied} change(s); ${failed} could not be reversed.`
     : `Rewound ${applied} change(s)${irreversible ? `; ${irreversible} could not be undone` : ""}.`;
 
-  return { ok: failed === 0, applied, irreversible, failed, messages: plan.messages, message };
+  return { ok: failed === 0, applied, irreversible, failed, revertedIds, messages: plan.messages, message };
 }
 
 __llmExport({ restoreToPoint });
@@ -6923,7 +7360,7 @@ const RULES = [
  * OOXML rules, which are the ways *they* can be made to fetch something.
  */
 const RULES_FOR = {
-  excel: RULES,
+  excel: RULES.filter((rule) => !rule.hosts || rule.hosts.includes("excel")),
   word: RULES.filter((rule) => !rule.hosts || rule.hosts.includes("word")),
   powerpoint: RULES.filter((rule) => !rule.hosts || rule.hosts.includes("powerpoint")),
 };
@@ -6986,266 +7423,6 @@ function refuseExternalWrite({ host, verb, args } = {}) {
 }
 
 __llmExport({ externalReferenceIn, externalReferencesIn, refusalFor, refuseExternalWrite });
-
-});
-__llmDefine("src/core/a1.js", async (__llmExports, __llmRequire, __llmUrl, __llmExport) => {
-// A1 notation, in JavaScript rather than in Excel.
-//
-// It is testable, and it lets a write be described — and previewed — before
-// anything is touched. Every host that uses a grid addresses cells through this
-// module; nothing else in the codebase parses an address.
-
-function columnToNumber(letters) {
-  let n = 0;
-  for (const ch of letters.toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64);
-  return n;
-}
-
-function numberToColumn(n) {
-  let s = "";
-  while (n > 0) {
-    const rem = (n - 1) % 26;
-    s = String.fromCharCode(65 + rem) + s;
-    n = Math.floor((n - 1) / 26);
-  }
-  return s;
-}
-
-/** "B2" → { row: 2, col: 2 }. Throws on nonsense. */
-function parseCell(text) {
-  const m = /^\$?([A-Za-z]{1,3})\$?(\d{1,7})$/.exec(String(text).trim());
-  if (!m) throw new Error(`${text} is not a cell address like B2`);
-  return { row: Number(m[2]), col: columnToNumber(m[1]) };
-}
-
-function formatCell({ row, col }) {
-  return `${numberToColumn(col)}${row}`;
-}
-
-/**
- * "B2", "B2:D20", "Sheet1!B2:D20", "A:A" (whole column), "1:1" (whole row).
- * Whole row/column ranges come back with `entireColumn`/`entireRow` set so the
- * caller can resolve them against the used range instead of a million cells.
- */
-function parseRange(text) {
-  const raw = String(text).trim();
-  const bang = raw.lastIndexOf("!");
-  const local = bang === -1 ? raw : raw.slice(bang + 1);
-  const sheet = bang === -1 ? null : raw.slice(0, bang).replace(/^'|'$/g, "");
-  const parts = local.split(":");
-  if (parts.length > 2) throw new Error(`${text} is not a range`);
-
-  const wholeColumn = /^\$?[A-Za-z]{1,3}$/.test(parts[0]) && (parts.length === 1 || /^\$?[A-Za-z]{1,3}$/.test(parts[1]));
-  const wholeRow = /^\$?\d{1,7}$/.test(parts[0]) && (parts.length === 1 || /^\$?\d{1,7}$/.test(parts[1]));
-
-  if (wholeColumn) {
-    const a = columnToNumber(parts[0].replace(/\$/g, ""));
-    const b = columnToNumber((parts[1] ?? parts[0]).replace(/\$/g, ""));
-    const out = {
-      entireColumn: true,
-      start: { row: 1, col: Math.min(a, b) },
-      end: { row: 1, col: Math.max(a, b) },
-    };
-    if (sheet) out.sheet = sheet;
-    return out;
-  }
-  if (wholeRow) {
-    const a = Number(parts[0].replace(/\$/g, ""));
-    const b = Number((parts[1] ?? parts[0]).replace(/\$/g, ""));
-    const out = {
-      entireRow: true,
-      start: { row: Math.min(a, b), col: 1 },
-      end: { row: Math.max(a, b), col: 1 },
-    };
-    if (sheet) out.sheet = sheet;
-    return out;
-  }
-
-  const start = parseCell(parts[0]);
-  const end = parts[1] ? parseCell(parts[1]) : start;
-  const out = {
-    start: { row: Math.min(start.row, end.row), col: Math.min(start.col, end.col) },
-    end: { row: Math.max(start.row, end.row), col: Math.max(start.col, end.col) },
-  };
-  if (sheet) out.sheet = sheet;
-  return out;
-}
-
-function formatRange({ start, end, entireColumn, entireRow }) {
-  if (entireColumn) return `${numberToColumn(start.col)}:${numberToColumn(end.col)}`;
-  if (entireRow) return `${start.row}:${end.row}`;
-  const a = formatCell(start);
-  const b = formatCell(end);
-  return a === b ? a : `${a}:${b}`;
-}
-
-function bounds({ start, end }) {
-  return {
-    r1: start.row - 1,
-    c1: start.col - 1,
-    r2: end.row - 1,
-    c2: end.col - 1,
-    rows: end.row - start.row + 1,
-    cols: end.col - start.col + 1,
-  };
-}
-
-function fromBounds({ r1, c1, r2, c2 }) {
-  return {
-    start: { row: r1 + 1, col: c1 + 1 },
-    end: { row: r2 + 1, col: c2 + 1 },
-  };
-}
-
-/** The number of cells a range covers. Guards against "A:A" being 1 048 576. */
-function cellCount(range) {
-  if (range.entireColumn || range.entireRow) return Infinity;
-  return (range.end.row - range.start.row + 1) * (range.end.col - range.start.col + 1);
-}
-
-function addressWithSheet(sheet, address) {
-  return sheet ? `${sheet}!${address}` : address;
-}
-
-/** 'Q1 Sales'!  — a sheet name as a formula writes it. */
-function quoteSheet(name) {
-  return `'${String(name).replace(/'/g, "''")}'`;
-}
-
-// A reference with no sheet in front of it: A1, $B$2, A1:C9, B:B, 2:5. It must not follow
-// "!" (already qualified), ":" (second half of a range), or a name character, and must not
-// be followed by "(" (LOG10) or more name characters. No lookbehind: an older WebKit
-// refuses the whole module for one.
-const BARE_REF =
-  /(^|[^A-Za-z0-9_.!$:])(\$?[A-Za-z]{1,3}\$?\d{1,7}(?::\$?[A-Za-z]{1,3}\$?\d{1,7})?|\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3}|\$?\d{1,7}:\$?\d{1,7})(?![A-Za-z0-9_(.!])/g;
-
-/**
- * Give every sheet-less reference in a formula a sheet, so the formula means the same
- * thing wherever it is evaluated. Text in double quotes and quoted sheet names are
- * left exactly as they are.
- *
- *   qualifyFormula('=SUMIF(B2:B33,"North",F2:F33)', "Sales")
- *     → =SUMIF('Sales'!B2:B33,"North",'Sales'!F2:F33)
- */
-function qualifyFormula(formula, sheet) {
-  const text = String(formula ?? "");
-  if (!sheet) return text;
-  const prefix = `${quoteSheet(sheet)}!`;
-  return text
-    .split(/("(?:[^"]|"")*"|'(?:[^']|'')*'![$A-Za-z0-9:]*)/)
-    .map((part, i) => (i % 2 ? part : part.replace(BARE_REF, (m, before, ref) => `${before}${prefix}${ref}`)))
-    .join("");
-}
-
-const A1_REF = String.raw`\$?[A-Za-z]{1,3}\$?\d{1,7}(?::\$?[A-Za-z]{1,3}\$?\d{1,7})?`;
-const ANY_REF = new RegExp(String.raw`(?:('(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!)?(${A1_REF})(?![A-Za-z0-9_(.!])`, "g");
-
-/**
- * The cells a formula reads, in the order it names them: its direct precedents, from
- * the text alone. `sheet` is where the formula lives, for references that name none.
- *
- *   formulaReferences("=SUM(B2:B9)/Targets!$C$1", "Sales")
- *     → [{sheet:"Sales", address:"B2:B9"}, {sheet:"Targets", address:"C1"}]
- */
-function formulaReferences(formula, sheet = null) {
-  // Blank out text in double quotes, keeping the length so positions still line up.
-  const text = String(formula ?? "").replace(/"(?:[^"]|"")*"/g, (m) => `"${" ".repeat(m.length - 2)}"`);
-  const out = [];
-  const seen = new Set();
-  for (const m of text.matchAll(ANY_REF)) {
-    // A bare reference must not be the tail of a name (Rate2024) or of another reference.
-    if (!m[1] && m.index > 0 && /[A-Za-z0-9_.$:!']/.test(text[m.index - 1])) continue;
-    const on = m[1] ? m[1].replace(/^'|'$/g, "").replace(/''/g, "'") : sheet;
-    const address = m[2].replace(/\$/g, "").toUpperCase();
-    const key = `${on}!${address}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ sheet: on, address });
-  }
-  return out;
-}
-
-// ────────────────────────────────────────────── a formula, or text that starts with "="?
-
-// 10, 2.5, .5, 50%: a number as a formula writes it — no sign (that is an operator) and no
-// thousands separators (those make "1,200" two arguments).
-const LITERAL_NUMBER = /^(?:\d+(?:\.\d+)?|\.\d+)%?$/;
-const CELL_REF = /^\$?[A-Za-z]{1,3}\$?\d{1,7}$/;
-// SUM(, AVERAGE(, IFERROR(: a call. What is inside the brackets is Excel's business —
-// "B3:B10", ">1", a quoted string, an array constant — so only the shape is checked.
-const FORMULA_CALL = /^[A-Za-z_][A-Za-z0-9_.]*\(/;
-// 'My Sheet'!B4 and Sales!B4: a reference that names its sheet.
-const SHEET_REF = /^(?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!\$?[A-Za-z]{1,3}\$?\d{1,7}$/;
-const OPERATORS = "+-*/^&=<>";
-
-/** Where the bracket opened at `open` closes, or -1. Text between double quotes is skipped. */
-function closing(text, open) {
-  let depth = 0;
-  for (let i = open; i < text.length; i++) {
-    if (text[i] === '"') {
-      i = text.indexOf('"', i + 1);
-      if (i < 0) return -1;
-    } else if (text[i] === "(") depth += 1;
-    else if (text[i] === ")" && --depth === 0) return i;
-  }
-  return -1;
-}
-
-/** One operand: a number, a cell, a call, a quoted string, or a whole bracketed expression. */
-function isOperand(text) {
-  const s = text.trim();
-  if (LITERAL_NUMBER.test(s) || CELL_REF.test(s) || SHEET_REF.test(s) || /^"[^"]*"$/.test(s)) return true;
-  const open = s.indexOf("(");
-  if (open < 0 || closing(s, open) !== s.length - 1) return false;
-  if (FORMULA_CALL.test(s)) return true;
-  return open === 0 && isExpression(s.slice(1, -1));
-}
-
-/** Operands joined by operators at the top level: "B14-B4", "2*(B3+B4)", 'A1&" of "&B1'. */
-function isExpression(text) {
-  let depth = 0;
-  let from = 0;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === '"') {
-      i = text.indexOf('"', i + 1);
-      if (i < 0) return false;
-    } else if (ch === "(") depth += 1;
-    else if (ch === ")") {
-      if (--depth < 0) return false;
-    } else if (!depth && OPERATORS.includes(ch)) {
-      // A sign in front of the first operand is part of it: "=+2", "=-B4".
-      if (!i && (ch === "+" || ch === "-")) from = 1;
-      else if (!isOperand(text.slice(from, i))) return false;
-      else from = i + 1;
-    }
-  }
-  // Balanced brackets, then the operands: checked in this order so an unclosed bracket is
-  // refused by the scan that finds it rather than as a side effect of the count.
-  return isOperand(text.slice(from)) && depth === 0;
-}
-
-/**
- * Is this string a formula, or text that happens to begin with "="?
- *
- * Live, 2026-12-01: in four of four workbooks the model wrote its totals with
- * `write_range`, the sheet showed the literal "=SUM(C4:C9)", and the warning the result
- * carried changed nothing. Keeping every "=" string as text protects nothing —
- * `write_formulas` takes any formula anyway — and loses what the model meant, so the
- * shape decides: a call, or an arithmetic expression of references, numbers and
- * operators with balanced brackets, is a formula; "= not applicable" and "=see note"
- * are text.
- *
- *   looksLikeFormula("=SUM(B3:B10)")     → true    looksLikeFormula("=B14-B4") → true
- *   looksLikeFormula("=AVERAGE(B2:B9)") → true    looksLikeFormula("= not applicable") → false
- */
-function looksLikeFormula(value) {
-  if (typeof value !== "string") return false;
-  const text = value.trim();
-  return text.startsWith("=") && isExpression(text.slice(1));
-}
-
-__llmExport({ columnToNumber, numberToColumn, parseCell, formatCell, parseRange, formatRange, bounds, fromBounds, cellCount, addressWithSheet, quoteSheet, qualifyFormula, formulaReferences, looksLikeFormula });
 
 });
 __llmDefine("src/hosts/excel/verbs.js", async (__llmExports, __llmRequire, __llmUrl, __llmExport) => {
@@ -7439,6 +7616,7 @@ def("excel", "append_rows", {
 def("excel", "fill_down", {
   risk: RISK.OVERWRITE,
   reversible: true,
+  requires: { set: "ExcelApi", version: "1.9" },
   description: "Fill a range downwards from its first row (the classic 'copy this formula down').",
   parameters: {
     sheet: { ...S.sheet, description: "Required." },
@@ -7468,6 +7646,7 @@ def("excel", "append_columns", {
 def("excel", "move_range", {
   risk: RISK.STRUCTURAL,
   reversible: false,
+  requires: { set: "ExcelApi", version: "1.9" },
   description: "Move a range's values and formulas to another range, clearing the source.",
   parameters: {
     sheet: { ...S.sheet, description: "Source sheet." },
@@ -7495,6 +7674,7 @@ def("excel", "clear_range", {
 def("excel", "copy_range", {
   risk: RISK.OVERWRITE,
   reversible: true,
+  requires: { set: "ExcelApi", version: "1.9" },
   description: "Copy a range to another range (values and formulas).",
   parameters: {
     sheet: { ...S.sheet, description: "Source sheet." },
@@ -7570,6 +7750,7 @@ def("excel", "hide_columns", {
 def("excel", "merge_cells", {
   risk: RISK.STRUCTURAL,
   reversible: true,
+  requires: { set: "ExcelApi", version: "1.2" },
   description: "Merge a range into one cell. Only the top-left value survives.",
   parameters: { sheet: S.sheet, address: { ...S.address, description: "Required." } },
   required: ["address"],
@@ -7579,6 +7760,7 @@ def("excel", "merge_cells", {
 def("excel", "unmerge_cells", {
   risk: RISK.STRUCTURAL,
   reversible: false,
+  requires: { set: "ExcelApi", version: "1.2" },
   description: "Split merged cells apart. Cannot be merged back exactly, so cannot be undone.",
   parameters: { sheet: S.sheet, address: { ...S.address, description: "Required." } },
   required: ["address"],
@@ -7647,6 +7829,7 @@ def("excel", "delete_sheet", {
 def("excel", "duplicate_sheet", {
   risk: RISK.ADDITIVE,
   reversible: true,
+  requires: { set: "ExcelApi", version: "1.7" },
   description: "Duplicate a worksheet — the safe way to build a scenario.",
   parameters: { sheet: { ...S.sheet, description: "Source." }, new_name: { type: "string" } },
   required: ["sheet", "new_name"],
@@ -7760,9 +7943,10 @@ def("excel", "sort_range", {
 def("excel", "freeze_panes", {
   risk: RISK.OVERWRITE,
   reversible: true,
+  requires: { set: "ExcelApi", version: "1.7" },
   description: "Freeze rows/columns at a cell, or unfreeze the sheet.",
   parameters: { sheet: S.sheet, address: S.address, freeze: { type: "boolean" } },
-  preview: (a) => (a.freeze ? `Freeze panes at ${a.address ?? "A1"}` : "Unfreeze panes"),
+  preview: (a) => (a.freeze !== false ? `Freeze panes at ${a.address ?? "A2"}` : "Unfreeze panes"),
 });
 
 def("excel", "set_named_range", {
@@ -7778,6 +7962,7 @@ def("excel", "set_named_range", {
 def("excel", "protect_sheet", {
   risk: RISK.STRUCTURAL,
   reversible: true,
+  requires: { set: "ExcelApi", version: "1.2" },
   description: "Protect or unprotect a sheet.",
   parameters: { sheet: S.sheet, protect: { type: "boolean" } },
   preview: (a) => (a.protect === false ? "Unprotect sheet" : "Protect sheet"),
@@ -8345,6 +8530,7 @@ def("excel", "group_columns", {
 
 def("excel", "inspect_formulas", {
   risk: RISK.READ,
+  requires: { set: "ExcelApi", version: "1.4" },
   description:
     "One-shot formula audit of a sheet or range: reports formula errors (#REF!, #DIV/0!, etc.), hardcoded numeric constants embedded inside formula columns, volatile functions (INDIRECT, OFFSET, NOW, TODAY, RAND), external references, and inconsistent formula patterns in one call.",
   parameters: {
@@ -8356,6 +8542,7 @@ def("excel", "inspect_formulas", {
 
 def("excel", "summarize_column", {
   risk: RISK.READ,
+  requires: { set: "ExcelApi", version: "1.4" },
   description:
     "One-shot statistical profile of one or more columns in a range: count, non-empty, missing, unique count, plus numeric min/max/mean/median/stdev/p25/p75 and top categorical frequencies — computed locally without dumping hundreds of raw rows into chat.",
   parameters: {
@@ -8401,7 +8588,7 @@ def("excel", "toggle_table_totals", {
 def("excel", "set_table_style", {
   risk: RISK.OVERWRITE,
   reversible: false,
-  requires: { set: "ExcelApi", version: "1.2" },
+  requires: { set: "ExcelApi", version: "1.3" },
   description: "Style an existing Excel Table: built-in style name (e.g. 'TableStyleMedium2', 'TableStyleLight9'), banded rows/columns, and filter dropdown visibility.",
   parameters: {
     sheet: S.sheet,
@@ -8597,8 +8784,8 @@ function extraVerbs(h) {
     async "excel.create_pivot"(args = {}) {
       return run(async (ctx) => {
         const src = args.source.includes("!") ? args.source : `${args.dest_sheet}!${args.source}`;
-        const [srcSheet, srcAddr] = src.split("!");
-        const sourceRange = ctx.workbook.worksheets.getItem(srcSheet).getRange(srcAddr);
+        const { sheet: srcSheet, address: srcAddr } = splitAddress(src);
+        const sourceRange = ctx.workbook.worksheets.getItem(srcSheet || args.dest_sheet).getRange(srcAddr);
         const dest = ctx.workbook.worksheets.getItem(args.dest_sheet).getRange(args.dest);
         const pivot = ctx.workbook.worksheets.getItem(args.dest_sheet).pivotTables.add(args.name, sourceRange, dest);
         for (const field of args.rows ?? []) pivot.rowHierarchies.add(pivot.hierarchies.getItem(field));
@@ -9203,15 +9390,28 @@ function extraVerbs(h) {
 
     async "excel.read_table"(args = {}) {
       return run(async (ctx) => {
-        const ws = sheetOf(ctx, args.sheet);
-        const table = ws.tables.getItem(args.table);
+        const { table } = await tableOf(ctx, args);
+        table.load(["name", "showHeaders", "worksheet/name"]);
         const body = table.getDataBodyRange();
         body.load(["address", "values", "rowCount"]);
         await ctx.sync();
+        let headers = null;
+        if (table.showHeaders !== false) {
+          try {
+            const hr = table.getHeaderRowRange();
+            hr.load("values");
+            await ctx.sync();
+            headers = hr.values?.[0] ?? null;
+          } catch {
+            headers = null;
+          }
+        }
         const max = Math.min(args.max_rows ?? 100, LIMITS.tableRows);
         return {
-          table: args.table,
+          table: table.name,
+          sheet: table.worksheet?.name ?? args.sheet ?? null,
           address: bareAddress(body.address),
+          ...(headers ? { headers } : {}),
           rows: body.rowCount,
           values: body.values.slice(0, max),
           truncated: body.rowCount > max,
@@ -9511,48 +9711,73 @@ function extraVerbs(h) {
 
     async "excel.set_borders"(args = {}) {
       guardAddress(args.address);
+      const preset = String(args.preset ?? "").toLowerCase();
+      if (!["grid", "box", "underline", "total", "none"].includes(preset)) {
+        throw new HostError(CODES.INVALID, `unknown border preset “${args.preset}”; use grid, box, underline, total, or none`);
+      }
+      const WEIGHTS = { hairline: "Hairline", thin: "Thin", medium: "Medium", thick: "Thick" };
+      const weight = WEIGHTS[String(args.weight ?? "Thin").toLowerCase()];
+      if (!weight) throw new HostError(CODES.INVALID, `unknown border weight “${args.weight}”; use Hairline, Thin, Medium, or Thick`);
       const color = args.color ? normaliseColour(args.color, "color") : null;
-      const weight = args.weight ?? "Thin";
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const range = ws.getRange(args.address);
+        range.load(["rowCount", "columnCount"]);
+        await ctx.sync();
         const setEdge = (edge, style, w = weight) => {
           const b = range.format.borders.getItem(edge);
           b.style = style;
           if (style !== "None") {
-            b.weight = w;
+            if (style !== "Double") b.weight = w;
             if (color) b.color = color;
           }
         };
-        const allEdges = ["EdgeTop", "EdgeBottom", "EdgeLeft", "EdgeRight", "InsideHorizontal", "InsideVertical"];
-        if (args.preset === "none") {
-          for (const e of allEdges) setEdge(e, "None");
-        } else if (args.preset === "grid") {
-          for (const e of allEdges) setEdge(e, "Continuous");
-        } else if (args.preset === "box") {
-          for (const e of ["EdgeTop", "EdgeBottom", "EdgeLeft", "EdgeRight"]) setEdge(e, "Continuous");
-        } else if (args.preset === "underline") {
+        const outerEdges = ["EdgeTop", "EdgeBottom", "EdgeLeft", "EdgeRight"];
+        const applicable = [...outerEdges];
+        if (range.rowCount > 1) applicable.push("InsideHorizontal");
+        if (range.columnCount > 1) applicable.push("InsideVertical");
+        if (preset === "none") {
+          for (const e of applicable) setEdge(e, "None");
+        } else if (preset === "grid") {
+          for (const e of applicable) setEdge(e, "Continuous");
+        } else if (preset === "box") {
+          for (const e of outerEdges) setEdge(e, "Continuous");
+        } else if (preset === "underline") {
           setEdge("EdgeBottom", "Continuous");
-        } else if (args.preset === "total") {
+        } else if (preset === "total") {
           setEdge("EdgeTop", "Continuous", "Thin");
-          setEdge("EdgeBottom", "Double", "Thick");
+          setEdge("EdgeBottom", "Double");
         }
         await ctx.sync();
-        return { sheet: ws.name, address: args.address, preset: args.preset };
+        return { sheet: ws.name, address: args.address, preset };
       });
     },
 
     async "excel.set_page_setup"(args = {}) {
+      const PAPERS = { letter: "Letter", a4: "A4", legal: "Legal", tabloid: "Tabloid", a3: "A3" };
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const ps = ws.pageLayout;
-        if (args.orientation) ps.orientation = args.orientation === "landscape" ? "Landscape" : "Portrait";
-        if (args.paper_size) ps.paperSize = args.paper_size;
+        if (args.orientation) {
+          const o = String(args.orientation).toLowerCase();
+          if (o !== "landscape" && o !== "portrait") throw new HostError(CODES.INVALID, `orientation must be landscape or portrait, got “${args.orientation}”`);
+          ps.orientation = o === "landscape" ? "Landscape" : "Portrait";
+        }
+        if (args.paper_size) {
+          const p = PAPERS[String(args.paper_size).toLowerCase()];
+          if (!p) throw new HostError(CODES.INVALID, `unsupported paper_size “${args.paper_size}”; use Letter, A4, Legal, Tabloid, or A3`);
+          ps.paperSize = p;
+        }
         if (typeof args.print_gridlines === "boolean") ps.printGridlines = args.print_gridlines;
-        if (args.print_title_rows) ps.setPrintTitleRows(String(args.print_title_rows));
+        if (args.print_title_rows) {
+          const rawRows = String(args.print_title_rows).trim();
+          const normRows = /^\d+$/.test(rawRows) ? `${rawRows}:${rawRows}` : rawRows;
+          ps.setPrintTitleRows(normRows);
+        }
         if (args.fit_to_pages_wide !== undefined || args.fit_to_pages_tall !== undefined) {
           ps.zoom = {
-            horizontalFitToPages: args.fit_to_pages_wide ?? 1,
+            scale: null,
+            horizontalFitToPages: args.fit_to_pages_wide ?? 0,
             verticalFitToPages: args.fit_to_pages_tall ?? 0,
           };
         }
@@ -9562,6 +9787,9 @@ function extraVerbs(h) {
     },
 
     async "excel.find_and_replace"(args = {}) {
+      if (args.query === undefined || args.query === null || String(args.query) === "") {
+        throw new HostError(CODES.INVALID, "find_and_replace requires a non-empty query string");
+      }
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const target = args.address ? ws.getRange(args.address) : ws.getUsedRangeOrNullObject(true);
@@ -9584,18 +9812,27 @@ function extraVerbs(h) {
         const range = ws.getRange(args.address);
         range.load("columnCount,address");
         await ctx.sync();
-        const cols = Array.isArray(args.columns) && args.columns.length
-          ? args.columns.map((c) => Math.max(0, Number(c) - 1))
-          : Array.from({ length: range.columnCount }, (_, i) => i);
+        let cols;
+        if (Array.isArray(args.columns) && args.columns.length) {
+          cols = args.columns.map((c) => {
+            const n = Number(c);
+            if (!Number.isInteger(n) || n < 1 || n > range.columnCount) {
+              throw new HostError(CODES.BOUNDS, `column ${c} is out of range (1..${range.columnCount}) for ${bareAddress(range.address)}`);
+            }
+            return n - 1;
+          });
+        } else {
+          cols = Array.from({ length: range.columnCount }, (_, i) => i);
+        }
         const res = range.removeDuplicates(cols, args.has_header !== false);
-        res.load("removedCount,uniqueRemainingCount");
+        res.load(["removed", "uniqueRemaining"]);
         await ctx.sync();
-        return { sheet: ws.name, address: bareAddress(range.address), removed: res.removedCount, remaining: res.uniqueRemainingCount };
+        return { sheet: ws.name, address: bareAddress(range.address), removed: res.removed, remaining: res.uniqueRemaining };
       });
     },
 
     async "excel.set_tab_color"(args = {}) {
-      const color = args.color ? normaliseColour(args.color, "color") : "";
+      const color = normaliseColour(args.color, "color") ?? "";
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         ws.load("tabColor");
@@ -9624,7 +9861,8 @@ function extraVerbs(h) {
     },
 
     async "excel.group_rows"(args = {}) {
-      guardAddress(args.address);
+      const parsed = parseRange(args.address);
+      if (parsed.entireColumn) throw new HostError(CODES.INVALID, `${args.address} is a column range; pass rows like "2:4" to group_rows`);
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const range = ws.getRange(args.address).getEntireRow();
@@ -9636,7 +9874,8 @@ function extraVerbs(h) {
     },
 
     async "excel.group_columns"(args = {}) {
-      guardAddress(args.address);
+      const parsed = parseRange(args.address);
+      if (parsed.entireRow) throw new HostError(CODES.INVALID, `${args.address} is a row range; pass columns like "B:C" to group_columns`);
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const range = ws.getRange(args.address).getEntireColumn();
@@ -9649,7 +9888,9 @@ function extraVerbs(h) {
 
     async "excel.inspect_formulas"(args = {}) {
       const VOLATILE = /\b(INDIRECT|OFFSET|NOW|TODAY|RAND|RANDBETWEEN|CELL|INFO)\s*\(/i;
-      const ERRORS = new Set(["#DIV/0!", "#REF!", "#N/A", "#NAME?", "#VALUE!", "#NUM!", "#NULL!", "#SPILL!", "#CALC!"]);
+      // Match external workbook refs like '[Other.xlsx]Sheet1'!A1 or [Book2.xlsx]Sheet1!A1,
+      // NOT Excel Table structured references like [@Qty] or Table1[Price].
+      const EXTERNAL_BOOK = /\[[^\]\n]+\.(?:xlsx?|xlsm|xlsb|csv)\]|'\[[^\]\n]+\][^'\n]*'!/i;
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const target = args.address ? ws.getRange(args.address) : ws.getUsedRangeOrNullObject(true);
@@ -9682,11 +9923,11 @@ function extraVerbs(h) {
               formulaCount += 1;
               colFormulaCounts[c] += 1;
               if (VOLATILE.test(f)) volatile.push({ cell: cellAddr(r, c), formula: f });
-              if (/\[[^\]]+\]/.test(f)) externalRefs.push({ cell: cellAddr(r, c), formula: f });
+              if (EXTERNAL_BOOK.test(f)) externalRefs.push({ cell: cellAddr(r, c), formula: f });
             } else if (typeof v === "number" && r > 0) {
               colNumberCells[c].push({ cell: cellAddr(r, c), value: v });
             }
-            if (typeof v === "string" && ERRORS.has(v)) {
+            if (typeof v === "string" && ERROR_VALUE.test(v)) {
               errors.push({ cell: cellAddr(r, c), error: v, formula: isF ? f : null });
             }
           }
@@ -9742,7 +9983,7 @@ function extraVerbs(h) {
             freq.set(k, (freq.get(k) ?? 0) + 1);
           }
           const col = {
-            name: String(headers[c] ?? `Column ${c + 1}`),
+            name: String(headers[c] || `Column ${c + 1}`),
             count: vals.length,
             non_empty: nonEmpty.length,
             missing: vals.length - nonEmpty.length,
@@ -9753,7 +9994,13 @@ function extraVerbs(h) {
             const sum = nums.reduce((a, b) => a + b, 0);
             const mean = sum / n;
             const variance = nums.reduce((a, x) => a + (x - mean) ** 2, 0) / n;
-            const quantile = (q) => nums[Math.min(n - 1, Math.max(0, Math.floor(q * (n - 1))))];
+            const quantile = (q) => {
+              const pos = q * (n - 1);
+              const lo = Math.floor(pos);
+              const hi = Math.ceil(pos);
+              const val = nums[lo] + (nums[hi] - nums[lo]) * (pos - lo);
+              return Math.round(val * 10000) / 10000;
+            };
             col.numeric = {
               count: n,
               min: nums[0],
@@ -9786,56 +10033,65 @@ function extraVerbs(h) {
 
     async "excel.insert_table_column"(args = {}) {
       return run(async (ctx) => {
-        const ws = sheetOf(ctx, args.sheet);
-        const table = ws.tables.getItem(args.table);
-        const body = table.getDataBodyRange();
+        const { table } = await tableOf(ctx, args);
+        table.load(["name", "worksheet/name"]);
+        const col = table.columns.add(args.index ?? -1, null, String(args.name));
+        col.load("name");
+        await ctx.sync();
+        const body = col.getDataBodyRange();
         body.load("rowCount");
         await ctx.sync();
         const rows = body.rowCount || 0;
-        const colValues = [[String(args.name)]];
-        for (let i = 0; i < rows; i += 1) {
-          if (args.formula) colValues.push([String(args.formula)]);
-          else if (Array.isArray(args.values)) colValues.push([args.values[i] ?? ""]);
-          else colValues.push([""]);
+        if (rows > 0 && (args.formula || Array.isArray(args.values))) {
+          if (args.formula) {
+            body.formulas = Array.from({ length: rows }, () => [String(args.formula)]);
+          } else {
+            body.values = Array.from({ length: rows }, (_, i) => [args.values[i] ?? ""]);
+          }
+          await ctx.sync();
         }
-        const col = table.columns.add(args.index ?? -1, colValues, String(args.name));
-        col.load("name");
-        await ctx.sync();
-        return { sheet: ws.name, table: args.table, column: col.name, rows };
+        return { sheet: table.worksheet?.name ?? args.sheet ?? null, table: table.name, column: col.name, rows };
       });
     },
 
     async "excel.toggle_table_totals"(args = {}) {
       const SUBTOTAL_FN = { sum: 109, average: 101, count: 103, min: 105, max: 104 };
+      const escapeStructuredRef = (name) => String(name).replace(/(['[\]#@])/g, "'$1");
       return run(async (ctx) => {
-        const ws = sheetOf(ctx, args.sheet);
-        const table = ws.tables.getItem(args.table);
+        const { table } = await tableOf(ctx, args);
+        table.load(["name", "worksheet/name"]);
         const show = args.show !== false;
         table.showTotals = show;
+        await ctx.sync();
         if (show && args.totals && typeof args.totals === "object") {
           for (const [colName, spec] of Object.entries(args.totals)) {
-            const col = table.columns.getItem(colName);
+            const col = table.columns.getItemOrNullObject ? table.columns.getItemOrNullObject(colName) : table.columns.getItem(colName);
+            if (table.columns.getItemOrNullObject) {
+              col.load("isNullObject");
+              await ctx.sync();
+              if (col.isNullObject) throw new HostError(CODES.INVALID, `table ${table.name} has no column “${colName}”`);
+            }
             const totalCell = col.getTotalRowRange();
             const fnCode = SUBTOTAL_FN[String(spec).toLowerCase()];
-            if (fnCode) totalCell.formulas = [[`=SUBTOTAL(${fnCode},[${colName}])`]];
+            if (fnCode) totalCell.formulas = [[`=SUBTOTAL(${fnCode},[${escapeStructuredRef(colName)}])`]];
             else totalCell.values = [[String(spec)]];
           }
+          await ctx.sync();
         }
-        await ctx.sync();
-        return { sheet: ws.name, table: args.table, show_totals: show };
+        return { sheet: table.worksheet?.name ?? args.sheet ?? null, table: table.name, show_totals: show };
       });
     },
 
     async "excel.set_table_style"(args = {}) {
       return run(async (ctx) => {
-        const ws = sheetOf(ctx, args.sheet);
-        const table = ws.tables.getItem(args.table);
+        const { table } = await tableOf(ctx, args);
+        table.load(["name", "worksheet/name"]);
         if (args.style) table.style = String(args.style);
         if (typeof args.banded_rows === "boolean") table.showBandedRows = args.banded_rows;
         if (typeof args.banded_columns === "boolean") table.showBandedColumns = args.banded_columns;
         if (typeof args.filter_button === "boolean") table.showFilterButton = args.filter_button;
         await ctx.sync();
-        return { sheet: ws.name, table: args.table, style: args.style ?? null };
+        return { sheet: table.worksheet?.name ?? args.sheet ?? null, table: table.name, style: args.style ?? null };
       });
     },
   };
@@ -9859,6 +10115,7 @@ function inverseFor(h) {
   /** Before-state for the inverse operation; null when there is none to capture. */
   return async function captureInverse(change) {
     const { verb, args } = change;
+    if (verb === "excel.append_rows" && args.table) return null;
     if (verb === "excel.write_range" || verb === "excel.write_formulas" || verb === "excel.append_rows") {
       const matrix = args.values ?? args.formulas;
       const rows = Array.isArray(matrix) ? matrix.length : 1;
@@ -9878,14 +10135,13 @@ function inverseFor(h) {
       });
       return { verb: "excel.write_formulas", args: { sheet: where.sheet, address: before.address, formulas: before.formulas } };
     }
-    if (verb === "excel.append_rows" && args.table) return null;
     if (verb === "excel.format_range") {
       const before = await impl["excel.read_format"]({ sheet: args.sheet, address: args.address });
       const f = before.format;
       return {
         verb: "excel.format_range",
         args: {
-          sheet: args.sheet, address: args.address,
+          sheet: before.sheet, address: args.address,
           bold: f.bold, italic: f.italic, number_format: f.numberFormat,
           fill: f.fill, font_color: f.fontColor, wrap_text: f.wrapText,
           horizontal_alignment: f.horizontalAlignment,
@@ -9952,24 +10208,33 @@ function inverseFor(h) {
       return ref ? { verb: "excel.set_named_range", args: { name: was.name, sheet: (ref[1] ?? ref[2]).replace(/''/g, "'"), address: ref[3].replace(/\$/g, "") } } : null;
     }
     if (verb === "excel.fill_down") {
-      const before = await impl["excel.read_range"]({ sheet: args.sheet, address: args.address });
-      const formulas = await run(async (ctx) => {
-        const ws = ctx.workbook.worksheets.getItem(before.sheet);
-        const range = ws.getRange(before.address);
-        range.load("formulas");
+      const before = await run(async (ctx) => {
+        const ws = sheetOf(ctx, args.sheet);
+        const range = ws.getRange(args.address);
+        range.load(["address", "formulas"]);
         await ctx.sync();
-        return range.formulas;
+        return { sheet: ws.name, address: bareAddress(range.address), formulas: range.formulas };
       });
-      return { verb: "excel.write_formulas", args: { sheet: before.sheet, address: before.address, formulas } };
+      return { verb: "excel.write_formulas", args: { sheet: before.sheet, address: before.address, formulas: before.formulas } };
     }
     if (verb === "excel.append_columns") {
       const rows = Array.isArray(args.values) ? args.values.length : 1;
-      const width = widthOf(toMatrix(args.values, rows, 1));
+      const width = Math.max(
+        1,
+        widthOf(Array.isArray(args.values) ? args.values : [args.values]),
+        Array.isArray(args.headers) ? args.headers.length : 0,
+      );
       const height = Array.isArray(args.headers) && args.headers.length ? rows + 1 : rows;
       const used = await usedRangeOf(args.sheet);
+      const sheetName = await run(async (ctx) => {
+        const ws = sheetOf(ctx, args.sheet);
+        ws.load("name");
+        await ctx.sync();
+        return ws.name;
+      });
       const startCol = used ? parseRange(used).end.col + 1 : 1;
       const address = `${numberToColumn(startCol)}1:${numberToColumn(startCol + width - 1)}${height}`;
-      return { verb: "excel.clear_range", args: { sheet: args.sheet, address, clear_type: "contents" } };
+      return { verb: "excel.clear_range", args: { sheet: sheetName, address, clear_type: "contents" } };
     }
     if (verb === "excel.copy_range") {
       // The destination is given as a corner, but the copy lands on a block the size of
@@ -9995,30 +10260,58 @@ function inverseFor(h) {
         const fmt = range.format;
         fmt.load(["columnWidth", "rowHeight"]);
         await ctx.sync();
-        return { column_width: fmt.columnWidth, row_height: fmt.rowHeight };
+        return { sheet: ws.name, column_width: fmt.columnWidth, row_height: fmt.rowHeight };
       });
-      return {
-        verb: "excel.resize",
-        args: { sheet: args.sheet, address: args.address, ...(args.column_width ? { column_width: before.column_width } : {}), ...(args.row_height ? { row_height: before.row_height } : {}) },
-      };
+      const back = { sheet: before.sheet, address: args.address };
+      if (args.column_width && before.column_width) back.column_width = before.column_width;
+      if (args.row_height && before.row_height) back.row_height = before.row_height;
+      return back.column_width || back.row_height ? { verb: "excel.resize", args: back } : null;
     }
     if (verb === "excel.insert_columns") {
       return { verb: "excel.delete_columns", args: { sheet: args.sheet, address: args.address, count: args.count } };
     }
     if (verb === "excel.filter") return args.clear ? null : { verb: "excel.filter", args: { sheet: args.sheet, clear: true } };
     if (verb === "excel.insert_rows") {
-      // The same address and count as the insert, so both mean the same rows: with no
-      // count the insert takes the address's own height, and the undo used to take one.
       return { verb: "excel.delete_rows", args: { sheet: args.sheet, address: args.address, ...(args.count !== undefined ? { count: args.count } : {}) } };
     }
     if (verb === "excel.set_number_format") {
       const before = await impl["excel.read_format"]({ sheet: args.sheet, address: args.address });
-      return { verb: "excel.set_number_format", args: { sheet: args.sheet, address: args.address, format: before.format.numberFormat } };
+      return { verb: "excel.set_number_format", args: { sheet: before.sheet, address: args.address, format: before.format.numberFormat } };
+    }
+    if (verb === "excel.set_tab_color") {
+      const before = await run(async (ctx) => {
+        const ws = sheetOf(ctx, args.sheet);
+        ws.load(["name", "tabColor"]);
+        await ctx.sync();
+        return { sheet: ws.name, color: ws.tabColor ?? "" };
+      });
+      return { verb: "excel.set_tab_color", args: before };
+    }
+    if (verb === "excel.toggle_table_totals") {
+      const before = await run(async (ctx) => {
+        const { table } = await tableOf(ctx, args);
+        table.load(["name", "showTotals", "worksheet/name"]);
+        await ctx.sync();
+        return { sheet: table.worksheet?.name ?? args.sheet, table: table.name, show: Boolean(table.showTotals) };
+      });
+      return { verb: "excel.toggle_table_totals", args: before };
     }
     if (verb === "excel.hide_rows") return { verb: "excel.hide_rows", args: { ...args, hidden: args.hidden === false } };
     if (verb === "excel.hide_columns") return { verb: "excel.hide_columns", args: { ...args, hidden: args.hidden === false } };
     if (verb === "excel.merge_cells") return { verb: "excel.unmerge_cells", args: { sheet: args.sheet, address: args.address } };
-    if (verb === "excel.freeze_panes") return { verb: "excel.freeze_panes", args: { sheet: args.sheet, freeze: false } };
+    if (verb === "excel.freeze_panes") {
+      const before = await run(async (ctx) => {
+        const ws = sheetOf(ctx, args.sheet);
+        ws.load("name");
+        const loc = ws.freezePanes?.getLocationOrNullObject?.();
+        if (loc) loc.load(["isNullObject", "address"]);
+        await ctx.sync();
+        return { sheet: ws.name, address: loc && !loc.isNullObject ? bareAddress(loc.address) : null };
+      }).catch(() => ({ sheet: args.sheet, address: null }));
+      return before.address
+        ? { verb: "excel.freeze_panes", args: { sheet: before.sheet, address: before.address, freeze: true } }
+        : { verb: "excel.freeze_panes", args: { sheet: before.sheet, freeze: false } };
+    }
     if (verb === "excel.protect_sheet") return { verb: "excel.protect_sheet", args: { sheet: args.sheet, protect: args.protect === false } };
     if (verb === "excel.goal_seek") {
       const current = await impl["excel.read_range"]({ sheet: args.sheet, address: args.by_changing });
@@ -10630,18 +10923,47 @@ function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, recalcT
         range.load(["address", "rowCount", "columnCount"]);
         ws.load("name");
         await ctx.sync();
-        return { sheet: ws.name, address: bareAddress(range.address) };
+        let addr = bareAddress(range.address);
+        const parsed = parseRange(addr);
+        if (parsed.entireRow || parsed.entireColumn) {
+          const used = ws.getUsedRangeOrNullObject(true);
+          used.load(["isNullObject", "address"]);
+          await ctx.sync();
+          if (used.isNullObject) return { sheet: ws.name, address: null };
+          const hit = range.getIntersectionOrNullObject?.(used);
+          if (hit) {
+            hit.load(["isNullObject", "address"]);
+            await ctx.sync();
+            addr = hit.isNullObject ? null : bareAddress(hit.address);
+          } else {
+            const u = parseRange(bareAddress(used.address));
+            addr = formatRange({
+              start: { row: parsed.entireColumn ? u.start.row : parsed.start.row, col: parsed.entireRow ? u.start.col : parsed.start.col },
+              end: { row: parsed.entireColumn ? u.end.row : parsed.end.row, col: parsed.entireRow ? u.end.col : parsed.end.col },
+            });
+          }
+        }
+        return { sheet: ws.name, address: addr };
       });
+      if (!where.address) return { sheet: where.sheet, address: "", values: [], empty: true };
       return impl["excel.read_range"]({ sheet: where.sheet, address: where.address });
     },
 
     async "excel.list_tables"(args = {}) {
       return run(async (ctx) => {
-        const ws = sheetOf(ctx, args.sheet);
-        const tables = ws.tables;
-        tables.load("items/name,items/showHeaders");
+        if (args.sheet) {
+          const ws = sheetOf(ctx, args.sheet);
+          const tables = ws.tables;
+          tables.load("items/name,items/showHeaders");
+          await ctx.sync();
+          return { sheet: ws.name, tables: tables.items.map((t) => ({ name: t.name, sheet: ws.name, has_headers: t.showHeaders })) };
+        }
+        const tables = ctx.workbook.tables;
+        tables.load("items/name,items/showHeaders,items/worksheet/name");
         await ctx.sync();
-        return { sheet: ws.name, tables: tables.items.map((t) => ({ name: t.name, has_headers: t.showHeaders })) };
+        return {
+          tables: tables.items.map((t) => ({ name: t.name, sheet: t.worksheet?.name ?? null, has_headers: t.showHeaders })),
+        };
       });
     },
 
@@ -10668,8 +10990,15 @@ function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, recalcT
       for (let r = 0; r < data.values.length && hits.length < max; r++) {
         for (let c = 0; c < data.values[r].length && hits.length < max; c++) {
           const v = data.values[r][c];
-          if (v != null && String(v).toLowerCase().includes(query)) {
-            hits.push({ cell: formatCell({ row: start.row + r, col: start.col + c }), value: v });
+          const f = data.formulas?.[r]?.[c];
+          const matchVal = v != null && String(v).toLowerCase().includes(query);
+          const matchFormula = typeof f === "string" && f.startsWith("=") && f.toLowerCase().includes(query);
+          if (matchVal || matchFormula) {
+            hits.push({
+              cell: formatCell({ row: start.row + r, col: start.col + c }),
+              value: v,
+              ...(typeof f === "string" && f.startsWith("=") ? { formula: f } : {}),
+            });
           }
         }
       }
@@ -10806,6 +11135,7 @@ function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, recalcT
       const fill = normaliseColour(args.fill, "fill");
       const fontColour = normaliseColour(args.font_color, "font_color");
       const changed = [];
+      let resolvedSheet = args.sheet;
       await run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const range = ws.getRange(args.address);
@@ -10814,11 +11144,12 @@ function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, recalcT
         if (args.number_format) { range.numberFormat = args.number_format; changed.push("number format"); }
         if (fill) { range.format.fill.color = fill; changed.push("fill"); }
         if (fontColour) { range.format.font.color = fontColour; changed.push("font colour"); }
-        if (args.wrap_text !== undefined) { range.format.wrapText = Boolean(args.wrap_text); changed.push("wrap"); }
+        if (args.wrap_text !== undefined && args.wrap_text !== null) { range.format.wrapText = Boolean(args.wrap_text); changed.push("wrap"); }
         if (args.horizontal_alignment) { range.format.horizontalAlignment = args.horizontal_alignment; changed.push("alignment"); }
         await ctx.sync();
+        resolvedSheet = ws.name;
       });
-      return { sheet: args.sheet, address: bareAddress(args.address), changed };
+      return { sheet: resolvedSheet, address: bareAddress(args.address), changed };
     },
 
     async "excel.set_number_format"(args = {}) {
@@ -10887,9 +11218,9 @@ function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, recalcT
     if (!fn) throw new HostError(CODES.UNSUPPORTED, `${verb} is not implemented for Excel in this build`);
     const reads = VERBS[verb]?.risk === "read";
     // Nothing written into a workbook may make Excel fetch something from outside it
-    // (core/external.js): a formula that is written as a value counts, and so does a
-    // defined name, a validation list, a conditional format or an OOXML fragment.
-    if (!reads) refuseExternalWrite({ host: "excel", verb, args });
+    // (core/external.js): excel.evaluate writes its formula to a scratch sheet and
+    // recalculates, so it MUST pass the same fence even in read-only mode.
+    if (!reads || verb === "excel.evaluate") refuseExternalWrite({ host: "excel", verb, args });
     // A read that follows a change must see what the change did to the formulas that
     // depend on it, or the model reasons from yesterday's numbers.
     const calculation = reads && unsettled && verb !== "excel.calculate" ? await settle() : null;
@@ -11216,6 +11547,7 @@ def("word", "read_tables", {
 def("word", "insert_hyperlink", {
   risk: RISK.ADDITIVE,
   reversible: false,
+  requires: { set: "WordApi", version: "1.3" },
   description: "Insert a hyperlink at the end of the document.",
   parameters: { text: { type: "string" }, url: { type: "string" } },
   required: ["text", "url"],
@@ -11233,7 +11565,7 @@ def("word", "insert_toc", {
   risk: RISK.ADDITIVE,
   reversible: false,
   requires: { set: "WordApi", version: "1.5" },
-  description: "Insert a table of contents at the end of the document, using the document's heading styles.",
+  description: "Insert a table of contents at the start of the document, using the document's heading styles.",
   parameters: { include_page_numbers: { type: "boolean", description: "Default true." } },
   preview: (a) => `Insert a table of contents${a.include_page_numbers === false ? " (no page numbers)" : ""}`,
 });
@@ -11309,7 +11641,7 @@ def("word", "search_replace", {
 def("word", "apply_style", {
   risk: RISK.OVERWRITE,
   reversible: true,
-  requires: { set: "WordApi", version: "1.5" },
+  requires: { set: "WordApi", version: "1.1" },
   description:
     "Apply a named style. Set target to 'paragraph' and give its zero-based index when the user named a paragraph; use 'selection' only when they selected text.",
   parameters: {
@@ -11676,7 +12008,7 @@ def("word", "style_table", {
   risk: RISK.OVERWRITE,
   reversible: false,
   requires: { set: "WordApi", version: "1.3" },
-  description: "Bulk-style an entire Word table in one call: header row fill/text/bold, alternating row shading (zebra banding), body text colour, and alignment.",
+  description: "Bulk-style an entire Word table in one call: header row fill/text/bold, alternating row shading (zebra banding), and body text colour.",
   parameters: {
     table: S.index,
     header_fill: { type: "string", description: "Header background colour (#RRGGBB)." },
@@ -11725,6 +12057,7 @@ const TRACKED_EDITS = new Set([
   "word.insert_list", "word.insert_table", "word.set_table_cell", "word.add_table_row", "word.delete_table_row",
   "word.insert_ooxml", "word.insert_hyperlink", "word.insert_page_break", "word.insert_toc", "word.insert_field",
   "word.insert_image", "word.apply_style", "word.delete_range",
+  "word.format_paragraph", "word.insert_heading", "word.insert_section_break", "word.add_footnote", "word.style_table",
 ]);
 
 // The catalogue's names → Word.FieldType, Word.PaperSize and the PageSetup margin properties.
@@ -11995,20 +12328,19 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
       return run(async (ctx) => {
         const sel = ctx.document.getSelection();
         sel.load(["text", "style"]);
-        // Which paragraph the selection starts in: Office.js has no index, so the first
-        // selected paragraph is found among the body's by its text.
-        const first = sel.paragraphs.getFirst();
-        first.load("text");
+        const first = sel.paragraphs.getFirstOrNullObject ? sel.paragraphs.getFirstOrNullObject() : sel.paragraphs.getFirst();
+        first.load(sel.paragraphs.getFirstOrNullObject ? ["isNullObject", "text"] : "text");
         const all = ctx.document.body.paragraphs;
         all.load("items/text");
         await ctx.sync();
         const text = clip(sel.text ?? "", LIMITS.selectionChars);
-        const index = Math.max(0, all.items.findIndex((p) => p.text === first.text));
+        const firstText = first && !first.isNullObject ? first.text : null;
+        const index = firstText != null ? Math.max(0, all.items.findIndex((p) => p.text === firstText)) : 0;
         return {
           text,
           style: sel.style ?? "Normal",
           paragraph: index,
-          anchor: wordAnchor(index, first.text ?? text),
+          anchor: wordAnchor(index, firstText ?? text),
           truncated: (sel.text ?? "").length > LIMITS.selectionChars,
         };
       });
@@ -12042,14 +12374,14 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
         const all = ctx.document.body.paragraphs;
         all.load("items/text");
         await ctx.sync();
-        // Where each comment sits: the paragraph its range starts in, found by text.
         const places = comments.items.map((c) => {
           try {
-            const para = c.getRange().paragraphs.getFirst();
-            para.load("text");
+            const pCol = c.getRange().paragraphs;
+            const para = pCol.getFirstOrNullObject ? pCol.getFirstOrNullObject() : pCol.getFirst();
+            para.load(pCol.getFirstOrNullObject ? ["isNullObject", "text"] : "text");
             return para;
           } catch {
-            return null; // a build (or the fake) without Comment.getRange
+            return null;
           }
         });
         await ctx.sync().catch(() => {});
@@ -12058,7 +12390,8 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
           if (!args.include_resolved && c.resolved) return;
           let on = null;
           try {
-            on = places[i]?.text ?? null;
+            const p = places[i];
+            on = p && !p.isNullObject ? p.text ?? null : null;
           } catch { /* not loaded */ }
           const index = on === null ? -1 : all.items.findIndex((p) => p.text === on);
           out.push({
@@ -12111,7 +12444,11 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
           // its heading style). Create a fresh Normal paragraph first, then replace it so
           // the inserted OOXML lands cleanly on its own paragraph(s).
           const anchor = ctx.document.body.insertParagraph("", "End");
-          anchor.style = "Normal";
+          try {
+            anchor.styleBuiltIn = "Normal";
+          } catch {
+            anchor.style = "Normal";
+          }
           await ctx.sync();
           anchor.insertOoxml(xml, "Replace");
           await ctx.sync();
@@ -12496,7 +12833,8 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
     async "word.set_table_cell"(args = {}) {
       // Checked before Office sees anything: a colour Word would refuse is the model's typo,
       // and the message says the shape to use (fill is cell shading, not a font colour).
-      const fill = hexColour(args.fill, "fill");
+      const clearFill = args.fill === "";
+      const fill = clearFill ? "" : hexColour(args.fill, "fill");
       const textColor = hexColour(args.text_color, "text_color");
       const formatting = fill !== undefined || textColor !== undefined || args.bold !== undefined;
       return run(async (ctx) => {
@@ -12761,7 +13099,15 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
     // ── power-user & audit verbs beyond standard Office add-ins
 
     async "word.format_paragraph"(args = {}) {
+      const ALIGNS = { left: "Left", center: "Centered", centered: "Centered", right: "Right", justify: "Justified", justified: "Justified" };
       const color = args.color ? normaliseColour(args.color, "color") : null;
+      let align = null;
+      if (args.align !== undefined && args.align !== null && String(args.align).trim() !== "") {
+        align = ALIGNS[String(args.align).trim().toLowerCase()];
+        if (!align) throw new HostError(CODES.INVALID, `unknown alignment “${args.align}”; use Left, Centered, Right, or Justified`);
+      }
+      const hasHighlight = args.highlight !== undefined && args.highlight !== null && String(args.highlight).trim() !== "";
+      const highlightValue = hasHighlight ? (/^none$/i.test(String(args.highlight).trim()) ? null : String(args.highlight).trim()) : undefined;
       return run(async (ctx) => {
         let target;
         if (args.target === "selection") {
@@ -12778,14 +13124,24 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
         if (typeof args.italic === "boolean") font.italic = args.italic;
         if (typeof args.underline === "boolean") font.underline = args.underline ? "Single" : "None";
         if (args.font) font.name = String(args.font);
-        if (typeof args.size === "number") font.size = args.size;
+        if (typeof args.size === "number" && Number.isFinite(args.size)) font.size = args.size;
         if (color) font.color = color;
-        if (args.highlight) font.highlightColor = String(args.highlight);
-        if (args.target !== "selection") {
-          if (args.align) target.alignment = args.align;
-          if (typeof args.space_before === "number") target.spaceBefore = args.space_before;
-          if (typeof args.space_after === "number") target.spaceAfter = args.space_after;
-          if (typeof args.line_spacing === "number") target.lineSpacing = args.line_spacing;
+        if (highlightValue !== undefined) font.highlightColor = highlightValue;
+        const hasParaProps = align || typeof args.space_before === "number" || typeof args.space_after === "number" || typeof args.line_spacing === "number";
+        if (hasParaProps) {
+          let paras = [target];
+          if (args.target === "selection") {
+            const pCol = target.paragraphs;
+            pCol.load("items");
+            await ctx.sync();
+            paras = pCol.items ?? [];
+          }
+          for (const p of paras) {
+            if (align) p.alignment = align;
+            if (typeof args.space_before === "number" && Number.isFinite(args.space_before)) p.spaceBefore = args.space_before;
+            if (typeof args.space_after === "number" && Number.isFinite(args.space_after)) p.spaceAfter = args.space_after;
+            if (typeof args.line_spacing === "number" && Number.isFinite(args.line_spacing)) p.lineSpacing = args.line_spacing;
+          }
         }
         await ctx.sync();
         return { ok: true, target: args.target === "selection" ? "selection" : `¶${args.index ?? 0}` };
@@ -12793,44 +13149,58 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
     },
 
     async "word.insert_heading"(args = {}) {
-      const level = Math.max(1, Math.min(6, Number(args.level ?? 1)));
+      const rawLevel = args.level ?? 1;
+      const level = Number(rawLevel);
+      if (!Number.isInteger(level) || level < 1 || level > 6) {
+        throw new HostError(CODES.INVALID, `heading level must be an integer 1..6, got ${JSON.stringify(rawLevel)}`);
+      }
+      const text = String(args.text ?? "");
       const styleName = `Heading ${level}`;
       return run(async (ctx) => {
         const loc = args.location ?? "end";
         let para;
         if (loc === "start") {
-          para = ctx.document.body.insertParagraph(String(args.text), "Start");
+          para = ctx.document.body.insertParagraph(text, "Start");
         } else if (loc === "after_selection") {
-          para = ctx.document.getSelection().insertParagraph(String(args.text), "After");
+          para = ctx.document.getSelection().insertParagraph(text, "After");
         } else if (loc === "before_paragraph" || loc === "after_paragraph") {
           const paragraphs = ctx.document.body.paragraphs;
           paragraphs.load("items");
           await ctx.sync();
           const anchor = paragraphs.items[args.index ?? 0];
           if (!anchor) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index ?? 0}`);
-          para = anchor.insertParagraph(String(args.text), loc === "before_paragraph" ? "Before" : "After");
+          para = anchor.insertParagraph(text, loc === "before_paragraph" ? "Before" : "After");
         } else {
-          para = ctx.document.body.insertParagraph(String(args.text), "End");
+          para = ctx.document.body.insertParagraph(text, "End");
         }
-        para.style = styleName;
+        try {
+          para.styleBuiltIn = `Heading${level}`;
+        } catch {
+          para.style = styleName;
+        }
         await ctx.sync();
-        return { ok: true, heading: styleName, text: clip(args.text, 80) };
+        return { ok: true, heading: styleName, text: clip(text, 80) };
       });
     },
 
     async "word.insert_section_break"(args = {}) {
+      const kind = String(args.kind ?? "next_page").toLowerCase();
+      if (kind !== "next_page" && kind !== "continuous") {
+        throw new HostError(CODES.INVALID, `section break kind must be next_page or continuous, got “${args.kind}”`);
+      }
       return run(async (ctx) => {
-        const type = args.kind === "continuous" ? "Continuous" : "Next";
-        ctx.document.body.insertBreak(type === "Continuous" ? "SectionContinuous" : "SectionNext", "End");
+        ctx.document.body.insertBreak(kind === "continuous" ? "SectionContinuous" : "SectionNext", "End");
         await ctx.sync();
-        return { ok: true, kind: args.kind ?? "next_page" };
+        return { ok: true, kind };
       });
     },
 
     async "word.add_footnote"(args = {}) {
+      const text = String(args.text ?? "");
       return run(async (ctx) => {
         let range;
-        if (Number.isInteger(args.index)) {
+        if (args.index !== undefined && args.index !== null) {
+          if (!Number.isInteger(args.index) || args.index < 0) throw new HostError(CODES.INVALID, `paragraph index must be a non-negative integer, got ${JSON.stringify(args.index)}`);
           const paragraphs = ctx.document.body.paragraphs;
           paragraphs.load("items");
           await ctx.sync();
@@ -12843,9 +13213,9 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
         if (typeof range.insertFootnote !== "function") {
           throw new HostError(CODES.UNSUPPORTED, "footnotes require WordApi 1.5");
         }
-        range.insertFootnote(String(args.text));
+        range.insertFootnote(text);
         await ctx.sync();
-        return { ok: true, text: clip(args.text, 80) };
+        return { ok: true, text: clip(text, 80) };
       });
     },
 
@@ -12864,9 +13234,11 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
     async "word.add_bookmark"(args = {}) {
       const name = String(args.name ?? "").replace(/[^A-Za-z0-9_]/g, "_");
       if (!name || !/^[A-Za-z]/.test(name)) throw new HostError(CODES.INVALID, "bookmark name must start with a letter and contain letters, numbers or underscores");
+      if (name.length > 40) throw new HostError(CODES.INVALID, `bookmark name “${name}” is longer than Word's 40-character limit`);
       return run(async (ctx) => {
         let range;
-        if (Number.isInteger(args.index)) {
+        if (args.index !== undefined && args.index !== null) {
+          if (!Number.isInteger(args.index) || args.index < 0) throw new HostError(CODES.INVALID, `paragraph index must be a non-negative integer, got ${JSON.stringify(args.index)}`);
           const paragraphs = ctx.document.body.paragraphs;
           paragraphs.load("items");
           await ctx.sync();
@@ -12875,6 +13247,9 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
           range = p.getRange("Whole");
         } else {
           range = ctx.document.getSelection();
+        }
+        if (typeof range.insertBookmark !== "function") {
+          throw new HostError(CODES.UNSUPPORTED, "bookmarks require WordApi 1.4");
         }
         range.insertBookmark(name);
         await ctx.sync();
@@ -12905,17 +13280,21 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
         const tableRows = table.rows;
         tableRows.load("items");
         await ctx.sync();
-        for (let r = 0; r < tableRows.items.length; r += 1) {
-          const cells = tableRows.items[r].cells;
+        const cellCollections = tableRows.items.map((row) => {
+          const cells = row.cells;
           cells.load("items");
-          await ctx.sync();
+          return cells;
+        });
+        await ctx.sync();
+        for (let r = 0; r < cellCollections.length; r += 1) {
           const isHeader = r === 0;
           const isBanded = !isHeader && r % 2 === 0;
-          for (const cell of cells.items) {
+          for (const cell of cellCollections[r].items) {
             if (isHeader) {
               if (headerFill) cell.shadingColor = headerFill;
               if (headerTextColor) cell.body.font.color = headerTextColor;
-              if (args.header_bold !== false && (headerFill || headerTextColor || args.header_bold === true)) cell.body.font.bold = true;
+              if (args.header_bold === false) cell.body.font.bold = false;
+              else if (headerFill || headerTextColor || args.header_bold === true) cell.body.font.bold = true;
             } else {
               if (bandFill && isBanded) cell.shadingColor = bandFill;
               if (textColor) cell.body.font.color = textColor;
@@ -12967,6 +13346,30 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
           }
         });
 
+        let openComments = null;
+        try {
+          const commentCol = ctx.document.body.getComments ? ctx.document.body.getComments() : ctx.document.getComments?.();
+          if (commentCol) {
+            commentCol.load("items/resolved");
+            await ctx.sync();
+            openComments = (commentCol.items ?? []).filter((c) => !c.resolved).length;
+          }
+        } catch {
+          openComments = null;
+        }
+
+        let trackedChanges = null;
+        try {
+          const tcCol = ctx.document.body.getTrackedChanges?.();
+          if (tcCol) {
+            tcCol.load("items");
+            await ctx.sync();
+            trackedChanges = (tcCol.items ?? []).length;
+          }
+        } catch {
+          trackedChanges = null;
+        }
+
         return {
           paragraphs: paragraphs.items.length,
           words,
@@ -12974,6 +13377,8 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
           heading_skips: headingSkips.slice(0, 20),
           placeholders: placeholders.slice(0, 20),
           long_sentences: longSentences,
+          ...(openComments !== null ? { open_comments: openComments } : {}),
+          ...(trackedChanges !== null ? { pending_tracked_changes: trackedChanges } : {}),
         };
       });
     },
@@ -12999,12 +13404,13 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
   async function selectionParagraph(ctx) {
     const sel = ctx.document.getSelection();
     sel.load("text");
-    const first = sel.paragraphs.getFirst();
-    first.load("text");
+    const first = sel.paragraphs.getFirstOrNullObject ? sel.paragraphs.getFirstOrNullObject() : sel.paragraphs.getFirst();
+    first.load(sel.paragraphs.getFirstOrNullObject ? ["isNullObject", "text"] : "text");
     const all = ctx.document.body.paragraphs;
     all.load("items/text");
     await ctx.sync();
-    const index = all.items.findIndex((p) => p.text === first.text);
+    const firstText = first && !first.isNullObject ? first.text : null;
+    const index = firstText != null ? all.items.findIndex((p) => p.text === firstText) : 0;
     return { index: Math.max(0, index), selected: String(sel.text ?? "").length > 0 };
   }
 
@@ -13164,14 +13570,13 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
       return out ? { verb: "word.replace_selection", args: { text: out } } : null;
     }
     if (verb === "word.search_replace") {
-      // Replacing A→B is undone by replacing B→A, which is only safe for the *one*
-      // occurrence we replaced: the all=true form is refused by the catalogue instead.
-      return { verb: "word.search_replace", args: { query: args.replace, replace: args.query, all: args.all ?? false } };
+      // Replacing A→B is undone by replacing B→A only when B is non-empty and only a
+      // single occurrence was replaced (all=true or empty replace cannot be safely inverted).
+      if (!args.replace || args.all) return null;
+      return { verb: "word.search_replace", args: { query: args.replace, replace: args.query, all: false } };
     }
     if (verb === "word.set_style_format") {
-      // The style's font as it is now, for whichever of the five settings the change
-      // touches: undo is the same verb with those values. A setting the style inherits
-      // (Word reports null) is left alone — there is nothing of its own to put back.
+      const HEX = /^#[0-9A-Fa-f]{6}$/;
       const was = await run(async (ctx) => {
         const style = await styleNamed(ctx, args.style);
         const font = style.font;
@@ -13181,12 +13586,12 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
       }).catch(() => null);
       if (!was) return null;
       const back = { style: args.style };
-      if (args.color !== undefined && was.color) back.color = was.color;
+      if (args.color !== undefined && typeof was.color === "string" && HEX.test(was.color)) back.color = was.color;
       if (args.size !== undefined && was.size) back.size = was.size;
       if (args.bold !== undefined && was.bold !== null) back.bold = was.bold;
       if (args.italic !== undefined && was.italic !== null) back.italic = was.italic;
       if (args.font !== undefined && was.font) back.font = was.font;
-      return { verb: "word.set_style_format", args: back };
+      return Object.keys(back).length > 1 ? { verb: "word.set_style_format", args: back } : null;
     }
     if (verb === "word.apply_style") {
       const previous = await run(async (ctx) => {
@@ -13247,9 +13652,13 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
         };
       });
       if (!was || was.text === undefined) return null;
+      const HEX = /^#[0-9A-Fa-f]{6}$/;
       const back = { table: args.table, row: args.row, col: args.col, text: was.text };
-      if (args.fill !== undefined && was.shading !== undefined) back.fill = was.shading;
-      if (args.text_color !== undefined && was.colour !== null) back.text_color = was.colour;
+      if (args.fill !== undefined) {
+        if (typeof was.shading === "string" && HEX.test(was.shading)) back.fill = was.shading;
+        else back.fill = "";
+      }
+      if (args.text_color !== undefined && typeof was.colour === "string" && HEX.test(was.colour)) back.text_color = was.colour;
       if (args.bold !== undefined && was.bold !== undefined) back.bold = was.bold;
       return { verb: "word.set_table_cell", args: back };
     }
@@ -13471,7 +13880,7 @@ def("ppt", "find_text", {
 
 def("ppt", "capture_slide", {
   risk: RISK.READ,
-  requires: { set: "PowerPointApi", version: "1.2" },
+  requires: { set: "PowerPointApi", version: "1.8" },
   description: "Render a slide as an image so you can see what it looks like. Use it to check layout and formatting.",
   parameters: {
     index: { type: "integer", description: "Zero-based slide index." },
@@ -13525,6 +13934,7 @@ def("ppt", "delete_slide", {
 def("ppt", "move_slide", {
   risk: RISK.STRUCTURAL,
   reversible: true,
+  requires: { set: "PowerPointApi", version: "1.8" },
   description: "Move a slide to a new position.",
   parameters: { from: { type: "integer" }, to: { type: "integer" } },
   required: ["from", "to"],
@@ -13563,6 +13973,7 @@ def("ppt", "set_shape_bullets", {
 def("ppt", "add_text_box", {
   risk: RISK.ADDITIVE,
   reversible: true,
+  requires: { set: "PowerPointApi", version: "1.4" },
   description: "Insert a text box on a slide.",
   parameters: {
     slide: S.index,
@@ -13663,6 +14074,7 @@ def("ppt", "add_shape", {
 def("ppt", "add_image", {
   risk: RISK.ADDITIVE,
   reversible: false,
+  requires: { set: "PowerPointApi", version: "1.5" },
   description: "Put a picture on a slide. Use `attachment` for a picture the user attached to the conversation (1 is the first); otherwise give base64 PNG or JPEG data. Never a URL: the pane does not fetch.",
   parameters: {
     slide: S.index,
@@ -13680,6 +14092,7 @@ def("ppt", "add_image", {
 def("ppt", "add_table", {
   risk: RISK.ADDITIVE,
   reversible: true,
+  requires: { set: "PowerPointApi", version: "1.8" },
   description: "Insert a table shape on a slide, optionally with a coloured header row and banded rows.",
   parameters: {
     slide: S.index,
@@ -13717,6 +14130,7 @@ def("ppt", "replace_text_everywhere", {
 def("ppt", "format_shape", {
   risk: RISK.OVERWRITE,
   reversible: true,
+  requires: { set: "PowerPointApi", version: "1.4" },
   description: "Format one shape's text: bold, italic, size, colour, alignment.",
   parameters: {
     slide: S.index,
@@ -13743,7 +14157,7 @@ def("ppt", "delete_shape", {
 def("ppt", "arrange_shape", {
   risk: RISK.STRUCTURAL,
   reversible: true,
-  requires: { set: "PowerPointApi", version: "1.1" },
+  requires: { set: "PowerPointApi", version: "1.8" },
   description:
     "Move one shape through the slide's stacking order, so a banner already drawn can go behind a title: back (behind everything), front (over everything), backward or forward (one place). Use it when an add reports that the new shape covers text.",
   parameters: {
@@ -13758,7 +14172,7 @@ def("ppt", "arrange_shape", {
 def("ppt", "move_shape", {
   risk: RISK.STRUCTURAL,
   reversible: true,
-  requires: { set: "PowerPointApi", version: "1.1" },
+  requires: { set: "PowerPointApi", version: "1.4" },
   description:
     "Move or resize a shape that is already on a slide, in points: give any of left, top, width, height and the rest stay where they are. Use it when an add reports that the new shape covers text — a top just below the text it covers puts the shape clear without deleting and redrawing it. Undo puts the old geometry back.",
   parameters: {
@@ -13797,8 +14211,8 @@ def("ppt", "get_selection", {
 
 def("ppt", "set_slide_background", {
   risk: RISK.OVERWRITE,
-  reversible: false,
-  requires: { set: "PowerPointApi", version: "1.4" },
+  reversible: true,
+  requires: { set: "PowerPointApi", version: "1.8" },
   description: "Set a solid background colour across a slide (960×540 full-bleed backdrop placed behind every shape, with readable foreground contrast recommendation).",
   parameters: {
     slide: S.index,
@@ -13828,7 +14242,7 @@ def("ppt", "set_shape_style", {
 def("ppt", "format_table_cell", {
   risk: RISK.OVERWRITE,
   reversible: false,
-  requires: { set: "PowerPointApi", version: "1.8" },
+  requires: { set: "PowerPointApi", version: "1.9" },
   description: "Update one cell inside an existing PowerPoint table shape: text, background fill, text colour, bold, and font size.",
   parameters: {
     slide: S.index,
@@ -13891,7 +14305,7 @@ def("ppt", "deck_audit", {
 
 def("ppt", "hide_slide", {
   risk: RISK.OVERWRITE,
-  reversible: true,
+  reversible: false,
   requires: { set: "PowerPointApi", version: "1.8" },
   description: "Hide or unhide a slide (for appendix or backup slides).",
   parameters: {
@@ -13924,9 +14338,10 @@ const short = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}…
 /** 1234567 → "1.2M": axis and data labels have little room. */
 function compact(n) {
   const a = Math.abs(n);
-  if (a >= 1e9) return `${round(n / 1e9)}B`.replace(/(\.\d)\d+/, "$1");
+  if (a >= 1e9) return `${(n / 1e9).toFixed(1).replace(/\.0$/, "")}B`;
   if (a >= 1e6) return `${(n / 1e6).toFixed(1).replace(/\.0$/, "")}M`;
   if (a >= 1e4) return `${(n / 1e3).toFixed(1).replace(/\.0$/, "")}k`;
+  if (a > 0 && a < 0.01) return String(Number(n.toPrecision(3)));
   return String(round(n));
 }
 
@@ -13938,7 +14353,10 @@ function niceTicks(lo, hi, count = 5) {
   const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= raw);
   const first = Math.floor(lo / step) * step;
   const ticks = [];
-  for (let v = first; v < hi + step - 1e-9; v += step) ticks.push(round(v));
+  for (let v = first; v <= hi + step * (1 - 1e-9); v += step) {
+    const clean = Math.abs(v) < step * 1e-9 ? 0 : Number(v.toPrecision(10));
+    ticks.push(clean);
+  }
   return ticks;
 }
 
@@ -13971,7 +14389,8 @@ function chartSpec(args = {}) {
  */
 function chartSvg(spec, { width = 640, height = 360, palette = DEFAULT_PALETTE, ink = "#1F2933", paper = "#FFFFFF" } = {}) {
   const { type, categories, series, title } = spec;
-  const colour = (i) => palette[i % palette.length];
+  const colours = Array.isArray(palette) && palette.length ? palette : DEFAULT_PALETTE;
+  const colour = (i) => colours[i % colours.length];
   const font = `font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"`;
   const out = [`<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`, `<rect width="${width}" height="${height}" fill="${paper}"/>`];
   let top = 16;
@@ -13997,7 +14416,7 @@ function chartSvg(spec, { width = 640, height = 360, palette = DEFAULT_PALETTE, 
     const total = values.reduce((a, b) => a + b, 0);
     const cx = width / 2;
     const cy = top + (height - top - legendH - 12) / 2;
-    const r = Math.min(width / 2 - 24, (height - top - legendH - 12) / 2 - 4);
+    const r = Math.max(1, Math.min(width / 2 - 24, (height - top - legendH - 12) / 2 - 4));
     let angle = -Math.PI / 2;
     values.forEach((v, i) => {
       if (v <= 0) return;
@@ -14024,8 +14443,14 @@ function chartSvg(spec, { width = 640, height = 360, palette = DEFAULT_PALETTE, 
   const hi = type === "line" ? Math.max(...all) : Math.max(0, ...all);
   const ticks = niceTicks(lo, hi);
   const [min, max] = [ticks[0], ticks[ticks.length - 1]];
-  const labelW = horizontal ? Math.min(140, Math.max(...categories.map((c) => c.length)) * 6.5 + 12) : Math.max(...ticks.map((t) => compact(t).length)) * 7 + 14;
-  const plot = { x: 16 + labelW, y: top + 8, w: width - 32 - labelW, h: height - top - legendH - (horizontal ? 34 : 44) };
+  const rawLabelW = horizontal ? Math.min(140, Math.max(...categories.map((c) => c.length)) * 6.5 + 12) : Math.max(...ticks.map((t) => compact(t).length)) * 7 + 14;
+  const labelW = Math.min(rawLabelW, Math.max(24, width * 0.45));
+  const plot = {
+    x: 16 + labelW,
+    y: top + 8,
+    w: Math.max(40, width - 32 - labelW),
+    h: Math.max(40, height - top - legendH - (horizontal ? 34 : 44)),
+  };
   const scale = (v) => (v - min) / (max - min || 1);
   const muted = "#8894A3";
 
@@ -14074,8 +14499,16 @@ function chartSvg(spec, { width = 640, height = 360, palette = DEFAULT_PALETTE, 
     // With one series and room for it, say the numbers: a slide is read from a distance.
     if (series.length === 1 && categories.length <= 12) {
       series[0].values.forEach((v, i) => {
-        if (horizontal) out.push(`<text x="${round(plot.x + Math.max(zero, scale(v)) * plot.w + 5)}" y="${round(plot.y + band * (i + 0.5) + 4)}" ${font} font-size="11" fill="${ink}">${esc(compact(v))}</text>`);
-        else out.push(`<text x="${round(plot.x + band * (i + 0.5))}" y="${round(plot.y + plot.h - Math.max(zero, scale(v)) * plot.h - 5)}" text-anchor="middle" ${font} font-size="11" fill="${ink}">${esc(compact(v))}</text>`);
+        if (horizontal) {
+          const endX = plot.x + scale(v) * plot.w;
+          const x = v < 0 ? round(endX - 5) : round(endX + 5);
+          const anchor = v < 0 ? ` text-anchor="end"` : "";
+          out.push(`<text x="${x}" y="${round(plot.y + band * (i + 0.5) + 4)}"${anchor} ${font} font-size="11" fill="${ink}">${esc(compact(v))}</text>`);
+        } else {
+          const endY = plot.y + plot.h - scale(v) * plot.h;
+          const y = v < 0 ? round(endY + 13) : round(endY - 5);
+          out.push(`<text x="${round(plot.x + band * (i + 0.5))}" y="${y}" text-anchor="middle" ${font} font-size="11" fill="${ink}">${esc(compact(v))}</text>`);
+        }
       });
     }
   }
@@ -14089,14 +14522,14 @@ function chartSvg(spec, { width = 640, height = 360, palette = DEFAULT_PALETTE, 
  */
 async function rasterize(specOrSvg, widthOrLook = 640, height = 360, scale = 2) {
   if (typeof document === "undefined") throw new Error("drawing a chart needs a browser");
-  if (typeof specOrSvg !== "object" || !specOrSvg?.categories) {
-    throw new Error("rasterize expects a chartSpec object");
+  if (typeof specOrSvg !== "object" || !Array.isArray(specOrSvg?.categories) || !specOrSvg.categories.length || !Array.isArray(specOrSvg?.series) || !specOrSvg.series.length) {
+    throw new Error("rasterize expects a valid chartSpec object with non-empty categories and series");
   }
   const spec = specOrSvg;
-  const look = typeof widthOrLook === "object" ? widthOrLook : { width: widthOrLook, height };
-  const width = look.width ?? 640;
-  const h = look.height ?? 360;
-  const palette = look.palette ?? DEFAULT_PALETTE;
+  const look = typeof widthOrLook === "object" && widthOrLook !== null ? widthOrLook : { width: widthOrLook, height };
+  const width = Math.max(120, Number(look.width ?? 640));
+  const h = Math.max(100, Number(look.height ?? 360));
+  const palette = Array.isArray(look.palette) && look.palette.length ? look.palette : DEFAULT_PALETTE;
   const ink = look.ink ?? "#1F2933";
   const paper = look.paper ?? "#FFFFFF";
   const colour = (i) => palette[i % palette.length];
@@ -14106,6 +14539,7 @@ async function rasterize(specOrSvg, widthOrLook = 640, height = 360, scale = 2) 
   canvas.width = width * scale;
   canvas.height = h * scale;
   const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("canvas 2D context is unavailable");
   ctx.scale(scale, scale);
 
   ctx.fillStyle = paper;
@@ -14139,24 +14573,31 @@ async function rasterize(specOrSvg, widthOrLook = 640, height = 360, scale = 2) 
   }
 
   if (type === "pie") {
-    const values = series[0].values;
+    const values = series[0]?.values ?? [];
     const total = values.reduce((a, b) => a + b, 0);
+    if (!(total > 0)) throw new Error("a pie chart needs at least one value above zero");
     const cx = width / 2;
     const cy = top + (h - top - legendH - 12) / 2;
-    const r = Math.min(width / 2 - 24, (h - top - legendH - 12) / 2 - 4);
+    const r = Math.max(1, Math.min(width / 2 - 24, (h - top - legendH - 12) / 2 - 4));
     let angle = -Math.PI / 2;
     values.forEach((v, i) => {
       if (v <= 0) return;
       const sweep = (v / total) * Math.PI * 2;
       ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.arc(cx, cy, r, angle, angle + sweep);
-      ctx.closePath();
-      ctx.fillStyle = colour(i);
-      ctx.fill();
-      ctx.strokeStyle = paper;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
+      if (sweep >= Math.PI * 2 - 1e-9) {
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.fillStyle = colour(i);
+        ctx.fill();
+      } else {
+        ctx.moveTo(cx, cy);
+        ctx.arc(cx, cy, r, angle, angle + sweep);
+        ctx.closePath();
+        ctx.fillStyle = colour(i);
+        ctx.fill();
+        ctx.strokeStyle = paper;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
       if (v / total >= 0.06) {
         const mid = angle + sweep / 2;
         ctx.fillStyle = "#FFFFFF";
@@ -14169,14 +14610,21 @@ async function rasterize(specOrSvg, widthOrLook = 640, height = 360, scale = 2) 
     return canvas.toDataURL("image/png").replace(/^data:image\/png;base64,/, "");
   }
 
-  const all = series.flatMap((s) => s.values);
+  const all = series.flatMap((s) => s.values ?? []);
+  if (!all.length) throw new Error("chart series contains no values");
   const horizontal = type === "bar";
   const lo = type === "line" ? Math.min(...all) : Math.min(0, ...all);
   const hi = type === "line" ? Math.max(...all) : Math.max(0, ...all);
   const ticks = niceTicks(lo, hi);
   const [min, max] = [ticks[0], ticks[ticks.length - 1]];
-  const labelW = horizontal ? Math.min(140, Math.max(...categories.map((c) => c.length)) * 6.5 + 12) : Math.max(...ticks.map((t) => compact(t).length)) * 7 + 14;
-  const plot = { x: 16 + labelW, y: top + 8, w: width - 32 - labelW, h: h - top - legendH - (horizontal ? 34 : 44) };
+  const rawLabelW = horizontal ? Math.min(140, Math.max(...categories.map((c) => c.length)) * 6.5 + 12) : Math.max(...ticks.map((t) => compact(t).length)) * 7 + 14;
+  const labelW = Math.min(rawLabelW, Math.max(24, width * 0.45));
+  const plot = {
+    x: 16 + labelW,
+    y: top + 8,
+    w: Math.max(40, width - 32 - labelW),
+    h: Math.max(40, h - top - legendH - (horizontal ? 34 : 44)),
+  };
   const scaleV = (v) => (v - min) / (max - min || 1);
   const muted = "#8894A3";
 
@@ -14258,11 +14706,13 @@ async function rasterize(specOrSvg, widthOrLook = 640, height = 360, scale = 2) 
       ctx.fillStyle = ink;
       series[0].values.forEach((v, i) => {
         if (horizontal) {
-          ctx.textAlign = "left";
-          ctx.fillText(compact(v), plot.x + Math.max(zero, scaleV(v)) * plot.w + 5, plot.y + band * (i + 0.5) + 4);
+          const endX = plot.x + scaleV(v) * plot.w;
+          ctx.textAlign = v < 0 ? "right" : "left";
+          ctx.fillText(compact(v), v < 0 ? endX - 5 : endX + 5, plot.y + band * (i + 0.5) + 4);
         } else {
+          const endY = plot.y + plot.h - scaleV(v) * plot.h;
           ctx.textAlign = "center";
-          ctx.fillText(compact(v), plot.x + band * (i + 0.5), plot.y + plot.h - Math.max(zero, scaleV(v)) * plot.h - 5);
+          ctx.fillText(compact(v), plot.x + band * (i + 0.5), v < 0 ? endY + 13 : endY - 5);
         }
       });
     }
@@ -14320,7 +14770,7 @@ function deckSpan(total, args = {}, what = "this") {
 const THEME_COLOURS = ["Dark1", "Light1", "Dark2", "Light2", "Accent1", "Accent2", "Accent3", "Accent4", "Accent5", "Accent6", "Hyperlink", "FollowedHyperlink"];
 
 // Verbs that add one named shape to a slide: undone by deleting that shape.
-const ADDS_SHAPE = new Set(["ppt.add_text_box", "ppt.add_table", "ppt.add_shape"]);
+const ADDS_SHAPE = new Set(["ppt.add_text_box", "ppt.add_table", "ppt.add_shape", "ppt.set_slide_background"]);
 
 // The catalogue's shape names → PowerPoint.GeometricShapeType.
 const GEOMETRY = {
@@ -14430,7 +14880,7 @@ function fitTextInside(shape) {
     shape.textFrame.wordWrap = true;
   } catch { /* an older build: nothing to wrap with */ }
   try {
-    shape.textFrame.autoSize = "AutoSizeTextToFitShape";
+    shape.textFrame.autoSizeSetting = "AutoSizeTextToFitShape";
   } catch { /* no ShapeAutoSize here: the words can still wrap */ }
 }
 /** One TableCellProperties per cell: a header row, banded body rows, readable text on both. */
@@ -14609,9 +15059,13 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
         }
         let notes = null;
         if (args.include_notes && slide.notesSlide) {
-          slide.notesSlide.load("body/text");
-          await ctx.sync();
-          notes = slide.notesSlide.body?.text ?? "";
+          try {
+            slide.notesSlide.load("body/text");
+            await ctx.sync();
+            notes = slide.notesSlide.body?.text ?? "";
+          } catch {
+            notes = null;
+          }
         }
         return { index, shapes, notes, anchor: pptAnchor(index) };
       });
@@ -14923,7 +15377,7 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
         if (!slide) throw new HostError(CODES.BOUNDS, `there is no slide ${(index ?? 0) + 1}`);
         slide.delete();
         await ctx.sync();
-        return { deleted: (args.index ?? 0) + 1 };
+        return { deleted: index + 1 };
       });
     },
 
@@ -14932,11 +15386,18 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
         const slides = ctx.presentation.slides;
         slides.load("items/id");
         await ctx.sync();
-        const slide = slides.items[args.from];
-        if (!slide) throw new HostError(CODES.BOUNDS, `there is no slide ${(args.from ?? 0) + 1}`);
-        slide.moveTo(args.to ?? 0);
+        const from = Number.isInteger(args.from) ? args.from : Math.trunc(Number(args.from));
+        const slide = slides.items[from];
+        if (!slide) throw new HostError(CODES.BOUNDS, `there is no slide ${(from ?? 0) + 1}`);
+        if (typeof slide.moveTo !== "function") {
+          throw new HostError(CODES.UNSUPPORTED, "moving slides requires PowerPointApi 1.8");
+        }
+        const rawTo = args.to === undefined ? 0 : Number(args.to);
+        if (!Number.isFinite(rawTo)) throw new HostError(CODES.INVALID, `to must be a slide index from 0; got ${JSON.stringify(args.to)}`);
+        const to = Math.max(0, Math.min(slides.items.length - 1, Math.trunc(rawTo)));
+        slide.moveTo(to);
         await ctx.sync();
-        return { from: args.from, to: args.to };
+        return { from, to };
       });
     },
 
@@ -15260,6 +15721,10 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
     },
 
     async "ppt.replace_text_everywhere"(args = {}) {
+      if (typeof args.query !== "string" || !args.query) {
+        throw new HostError(CODES.INVALID, "query must be a non-empty string");
+      }
+      const replacement = args.replace ?? "";
       return run(async (ctx) => {
         const slides = ctx.presentation.slides;
         slides.load("items/id");
@@ -15272,11 +15737,32 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
           const items = await namedShapes(ctx, slide);
           const texts = await textsOf(ctx, items);
           for (const [n, shape] of items.entries()) {
-            const text = texts[n] ?? "";
-            if (!args.query || !text.includes(args.query)) continue;
-            before.push({ slide: i, shape: shape.name, text });
-            shape.textFrame.textRange.text = text.split(args.query).join(args.replace ?? "");
-            changed += 1;
+            const text = texts[n];
+            if (text !== null) {
+              if (!text.includes(args.query)) continue;
+              before.push({ slide: i, shape: shape.name, text });
+              shape.textFrame.textRange.text = text.split(args.query).join(replacement);
+              changed += 1;
+              continue;
+            }
+            if (kindOf(shape) === "table" && typeof shape.getTable === "function") {
+              const rows = await tableValuesOf(ctx, shape);
+              if (!rows) continue;
+              const table = shape.getTable();
+              for (let r = 0; r < rows.length; r += 1) {
+                for (let c = 0; c < rows[r].length; c += 1) {
+                  const cellText = String(rows[r][c] ?? "");
+                  if (!cellText.includes(args.query)) continue;
+                  const cell = table.getCellOrNullObject(r, c);
+                  cell.load("isNullObject");
+                  await ctx.sync();
+                  if (cell.isNullObject) continue;
+                  before.push({ slide: i, shape: shape.name, row: r, col: c, text: cellText });
+                  cell.text = cellText.split(args.query).join(replacement);
+                  changed += 1;
+                }
+              }
+            }
           }
         }
         await ctx.sync();
@@ -15302,25 +15788,39 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
 
     async "ppt.get_selection"() {
       return run(async (ctx) => {
+        if (typeof ctx.presentation.getSelectedSlides !== "function") {
+          throw new HostError(CODES.UNSUPPORTED, "reading selection requires PowerPointApi 1.5");
+        }
         const allSlides = ctx.presentation.slides;
         allSlides.load("items/id");
         const selSlides = ctx.presentation.getSelectedSlides();
         selSlides.load("items/id");
-        const selShapes = ctx.presentation.getSelectedShapes();
-        selShapes.load("items/name,items/type");
         await ctx.sync();
         const idToIndex = new Map(allSlides.items.map((s, i) => [s.id, i]));
+        let shapes = [];
+        if (typeof ctx.presentation.getSelectedShapes === "function") {
+          try {
+            const selShapes = ctx.presentation.getSelectedShapes();
+            selShapes.load("items/name,items/type");
+            await ctx.sync();
+            shapes = selShapes.items.map((s) => ({ name: s.name, type: s.type }));
+          } catch {
+            shapes = [];
+          }
+        }
         return {
           slides: selSlides.items.map((s) => idToIndex.get(s.id)).filter((i) => i !== undefined),
-          shapes: selShapes.items.map((s) => ({ name: s.name, type: s.type })),
+          shapes,
         };
       });
     },
 
     async "ppt.set_slide_background"(args = {}) {
       const color = normaliseColour(args.color, "color");
+      if (!color) throw new HostError(CODES.INVALID, "color is required (#RRGGBB)");
+      const slideIdx = targetIndex(args);
       return impl["ppt.add_shape"]({
-        slide: args.slide,
+        slide: slideIdx,
         shape: "rectangle",
         left: 0,
         top: 0,
@@ -15337,61 +15837,100 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
     },
 
     async "ppt.set_shape_style"(args = {}) {
-      const fill = args.fill && args.fill !== "none" ? normaliseColour(args.fill, "fill") : args.fill;
-      const outline = args.outline && args.outline !== "none" ? normaliseColour(args.outline, "outline") : args.outline;
+      const fill = normaliseColour(args.fill, "fill", { none: true });
+      const outline = normaliseColour(args.outline, "outline", { none: true });
+      if (args.outline_weight !== undefined && (!Number.isFinite(Number(args.outline_weight)) || Number(args.outline_weight) <= 0)) {
+        throw new HostError(CODES.INVALID, `outline_weight must be a positive number; got ${JSON.stringify(args.outline_weight)}`);
+      }
+      if (args.transparency !== undefined && !Number.isFinite(Number(args.transparency))) {
+        throw new HostError(CODES.INVALID, `transparency must be a number between 0 and 1; got ${JSON.stringify(args.transparency)}`);
+      }
       return run(async (ctx) => {
-        const slide = await shapesOf(ctx, targetIndex(args));
+        const slideIdx = targetIndex(args);
+        const slide = await shapesOf(ctx, slideIdx);
         const items = await shapesOn(ctx, slide);
         const shape = items.find((s) => s.name === args.shape);
-        if (!shape) throw new HostError(CODES.INVALID, `slide ${(targetIndex(args) ?? 0) + 1} has no shape “${args.shape}”`);
+        if (!shape) throw new HostError(CODES.INVALID, `slide ${(slideIdx ?? 0) + 1} has no shape “${args.shape}”`);
         if (fill === "none") shape.fill.clear();
         else if (fill) shape.fill.setSolidColor(fill);
-        if (typeof args.transparency === "number" && shape.fill) shape.fill.transparency = Math.min(1, Math.max(0, args.transparency));
+        if (args.transparency !== undefined && fill !== "none" && shape.fill) {
+          shape.fill.transparency = Math.min(1, Math.max(0, Number(args.transparency)));
+        }
         if (outline === "none") shape.lineFormat.visible = false;
         else if (outline) {
           shape.lineFormat.visible = true;
           shape.lineFormat.color = outline;
         }
-        if (typeof args.outline_weight === "number") shape.lineFormat.weight = args.outline_weight;
+        if (args.outline_weight !== undefined) shape.lineFormat.weight = Number(args.outline_weight);
         await ctx.sync();
-        return { ok: true, slide: targetIndex(args), shape: args.shape };
+        return { ok: true, slide: slideIdx, shape: args.shape };
       });
     },
 
     async "ppt.format_table_cell"(args = {}) {
+      const row = Number(args.row);
+      const col = Number(args.col);
+      if (!Number.isInteger(row) || row < 0 || !Number.isInteger(col) || col < 0) {
+        throw new HostError(CODES.INVALID, `row and col must be non-negative integers; got (${args.row}, ${args.col})`);
+      }
+      if (args.font_size !== undefined && (!Number.isFinite(Number(args.font_size)) || Number(args.font_size) <= 0)) {
+        throw new HostError(CODES.INVALID, `font_size must be a positive number; got ${JSON.stringify(args.font_size)}`);
+      }
       const fill = args.fill ? normaliseColour(args.fill, "fill") : null;
       const textColor = args.text_color ? normaliseColour(args.text_color, "text_color") : null;
       return run(async (ctx) => {
-        const slide = await shapesOf(ctx, targetIndex(args));
+        const slideIdx = targetIndex(args);
+        const slide = await shapesOf(ctx, slideIdx);
         const items = await shapesOn(ctx, slide);
         const shape = items.find((s) => s.name === args.shape);
-        if (!shape) throw new HostError(CODES.INVALID, `slide ${(targetIndex(args) ?? 0) + 1} has no shape “${args.shape}”`);
+        if (!shape) throw new HostError(CODES.INVALID, `slide ${(slideIdx ?? 0) + 1} has no shape “${args.shape}”`);
+        if (kindOf(shape) !== "table" || typeof shape.getTable !== "function") {
+          throw new HostError(CODES.INVALID, `shape “${args.shape}” on slide ${(slideIdx ?? 0) + 1} is not a table`);
+        }
         const table = shape.getTable();
-        const cell = table.getCellOrNullObject(Number(args.row), Number(args.col));
+        const cell = table.getCellOrNullObject(row, col);
         cell.load("isNullObject");
         await ctx.sync();
-        if (cell.isNullObject) throw new HostError(CODES.BOUNDS, `no table cell at (${args.row}, ${args.col})`);
+        if (cell.isNullObject) throw new HostError(CODES.BOUNDS, `no table cell at (${row}, ${col})`);
         if (args.text !== undefined) cell.text = String(args.text);
-        if (fill) cell.fill.setSolidColor(fill);
-        if (textColor) cell.font.color = textColor;
-        if (typeof args.bold === "boolean") cell.font.bold = args.bold;
-        if (typeof args.font_size === "number") cell.font.size = args.font_size;
+        if (fill) {
+          if (!cell.fill || typeof cell.fill.setSolidColor !== "function") {
+            throw new HostError(CODES.UNSUPPORTED, "setting table cell fill requires PowerPointApi 1.9");
+          }
+          cell.fill.setSolidColor(fill);
+        }
+        if (textColor || typeof args.bold === "boolean" || args.font_size !== undefined) {
+          if (!cell.font) throw new HostError(CODES.UNSUPPORTED, "formatting table cell font requires PowerPointApi 1.9");
+          if (textColor) cell.font.color = textColor;
+          if (typeof args.bold === "boolean") cell.font.bold = args.bold;
+          if (args.font_size !== undefined) cell.font.size = Number(args.font_size);
+        }
         await ctx.sync();
-        return { ok: true, slide: targetIndex(args), shape: args.shape, row: args.row, col: args.col };
+        return { ok: true, slide: slideIdx, shape: args.shape, row, col };
       });
     },
 
     async "ppt.add_callout_card"(args = {}) {
+      if (args.metric === undefined || args.metric === null || String(args.metric).trim() === "") {
+        throw new HostError(CODES.INVALID, "metric is required for add_callout_card");
+      }
+      if (args.label === undefined || args.label === null || String(args.label).trim() === "") {
+        throw new HostError(CODES.INVALID, "label is required for add_callout_card");
+      }
       const left = Number(args.left);
       const top = Number(args.top);
       const width = Number(args.width ?? 210);
       const height = Number(args.height ?? 110);
-      const fill = normaliseColour(args.fill ?? "#F8FAFC", "fill");
-      const accent = normaliseColour(args.accent ?? "#2563EB", "accent");
-      const textColor = args.text_color ? normaliseColour(args.text_color, "text_color") : readableOn(fill);
+      if (![left, top, width, height].every(Number.isFinite) || left < 0 || top < 0 || width < 80 || height < 88) {
+        throw new HostError(CODES.INVALID, "callout card needs finite left/top >= 0, width >= 80, height >= 88");
+      }
+      const fill = normaliseColour(args.fill, "fill") ?? "#F8FAFC";
+      const accent = normaliseColour(args.accent, "accent") ?? "#2563EB";
+      const textColor = normaliseColour(args.text_color, "text_color") ?? readableOn(fill);
+      const slideIdx = targetIndex(args);
 
       const card = await impl["ppt.add_shape"]({
-        slide: args.slide,
+        slide: slideIdx,
         shape: "rounded_rectangle",
         left,
         top,
@@ -15401,7 +15940,7 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
         outline: "#CBD5E1",
       });
       const bar = await impl["ppt.add_shape"]({
-        slide: args.slide,
+        slide: slideIdx,
         shape: "rectangle",
         left: left + 10,
         top: top + 10,
@@ -15411,7 +15950,7 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
         outline: "none",
       });
       const stat = await impl["ppt.add_text_box"]({
-        slide: args.slide,
+        slide: slideIdx,
         text: String(args.metric),
         left: left + 10,
         top: top + 20,
@@ -15423,7 +15962,7 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
         align: "Left",
       });
       const cap = await impl["ppt.add_text_box"]({
-        slide: args.slide,
+        slide: slideIdx,
         text: String(args.label),
         left: left + 10,
         top: top + 64,
@@ -15433,67 +15972,78 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
         font_size: 12,
         align: "Left",
       });
-      return { ok: true, slide: targetIndex(args), shapes: [card.shape, bar.shape, stat.shape, cap.shape].filter(Boolean) };
+      const warnings = {};
+      if (card.covers) warnings.covers = card.covers;
+      if (stat.contrast || cap.contrast) warnings.contrast = stat.contrast ?? cap.contrast;
+      return { ok: true, slide: slideIdx, shapes: [card.shape, bar.shape, stat.shape, cap.shape].filter(Boolean), ...warnings };
     },
 
     async "ppt.align_shapes"(args = {}) {
-      const names = Array.isArray(args.shapes) ? args.shapes : [];
-      if (names.length < 2) throw new HostError(CODES.INVALID, "align_shapes needs at least 2 shape names");
+      const MODES = new Set(["left", "right", "center", "top", "bottom", "middle", "distribute_h", "distribute_v"]);
+      const mode = args.mode;
+      if (!MODES.has(mode)) {
+        throw new HostError(CODES.INVALID, `mode must be one of ${[...MODES].join(", ")}; got ${JSON.stringify(mode)}`);
+      }
+      const names = [...new Set((Array.isArray(args.shapes) ? args.shapes : []).map((n) => String(n)).filter(Boolean))];
+      if (names.length < 2) throw new HostError(CODES.INVALID, "align_shapes needs at least 2 distinct shape names");
+      if ((mode === "distribute_h" || mode === "distribute_v") && names.length < 3) {
+        throw new HostError(CODES.INVALID, `${mode} needs at least 3 distinct shapes`);
+      }
       return run(async (ctx) => {
-        const slide = await shapesOf(ctx, targetIndex(args));
+        const slideIdx = targetIndex(args);
+        const slide = await shapesOf(ctx, slideIdx);
         const items = await shapesOn(ctx, slide);
         const found = names.map((name) => {
           const s = items.find((x) => x.name === name);
-          if (!s) throw new HostError(CODES.INVALID, `shape “${name}” not found on slide ${(targetIndex(args) ?? 0) + 1}`);
+          if (!s) throw new HostError(CODES.INVALID, `shape “${name}” not found on slide ${(slideIdx ?? 0) + 1}`);
           const box = rectOf(s);
           if (!box) throw new HostError(CODES.UNSUPPORTED, `cannot read geometry of “${name}”`);
           return { shape: s, box };
         });
 
-        const mode = args.mode;
         if (mode === "left") {
           const ref = Math.min(...found.map((f) => f.box.left));
-          for (const f of found) f.shape.left = ref;
+          for (const f of found) f.shape.left = Math.max(0, ref);
         } else if (mode === "right") {
           const ref = Math.max(...found.map((f) => f.box.left + f.box.width));
-          for (const f of found) f.shape.left = ref - f.box.width;
+          for (const f of found) f.shape.left = Math.max(0, ref - f.box.width);
         } else if (mode === "center") {
           const ref = found.reduce((a, f) => a + f.box.left + f.box.width / 2, 0) / found.length;
-          for (const f of found) f.shape.left = ref - f.box.width / 2;
+          for (const f of found) f.shape.left = Math.max(0, ref - f.box.width / 2);
         } else if (mode === "top") {
           const ref = Math.min(...found.map((f) => f.box.top));
-          for (const f of found) f.shape.top = ref;
+          for (const f of found) f.shape.top = Math.max(0, ref);
         } else if (mode === "bottom") {
           const ref = Math.max(...found.map((f) => f.box.top + f.box.height));
-          for (const f of found) f.shape.top = ref - f.box.height;
+          for (const f of found) f.shape.top = Math.max(0, ref - f.box.height);
         } else if (mode === "middle") {
           const ref = found.reduce((a, f) => a + f.box.top + f.box.height / 2, 0) / found.length;
-          for (const f of found) f.shape.top = ref - f.box.height / 2;
-        } else if (mode === "distribute_h" && found.length >= 3) {
+          for (const f of found) f.shape.top = Math.max(0, ref - f.box.height / 2);
+        } else if (mode === "distribute_h") {
           const sorted = [...found].sort((a, b) => a.box.left - b.box.left);
           const first = sorted[0].box.left;
-          const lastRight = sorted[sorted.length - 1].box.left + sorted[sorted.length - 1].box.width;
+          const lastRight = Math.max(...sorted.map((f) => f.box.left + f.box.width));
           const totalW = sorted.reduce((a, f) => a + f.box.width, 0);
           const gap = (lastRight - first - totalW) / (sorted.length - 1);
           let cursor = first;
           for (const f of sorted) {
-            f.shape.left = cursor;
+            f.shape.left = Math.max(0, cursor);
             cursor += f.box.width + gap;
           }
-        } else if (mode === "distribute_v" && found.length >= 3) {
+        } else if (mode === "distribute_v") {
           const sorted = [...found].sort((a, b) => a.box.top - b.box.top);
           const first = sorted[0].box.top;
-          const lastBottom = sorted[sorted.length - 1].box.top + sorted[sorted.length - 1].box.height;
+          const lastBottom = Math.max(...sorted.map((f) => f.box.top + f.box.height));
           const totalH = sorted.reduce((a, f) => a + f.box.height, 0);
           const gap = (lastBottom - first - totalH) / (sorted.length - 1);
           let cursor = first;
           for (const f of sorted) {
-            f.shape.top = cursor;
+            f.shape.top = Math.max(0, cursor);
             cursor += f.box.height + gap;
           }
         }
         await ctx.sync();
-        return { ok: true, slide: targetIndex(args), mode, aligned: names.length };
+        return { ok: true, slide: slideIdx, mode, aligned: names.length };
       });
     },
 
@@ -15508,6 +16058,7 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
         const denseSlides = [];
         const overlaps = [];
         const placeholders = [];
+        const missingNotes = [];
 
         for (let i = span.from; i <= span.to; i += 1) {
           const slide = slides.items[i];
@@ -15517,25 +16068,37 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
           let hasTitle = false;
           const textBoxes = [];
 
-          items.forEach((shape, idx) => {
-            const text = String(texts[idx] ?? "").trim();
-            if (!text) return;
+          for (let idx = 0; idx < items.length; idx += 1) {
+            const shape = items[idx];
+            let text = String(texts[idx] ?? "").trim();
+            if (!text && kindOf(shape) === "table") {
+              const rows = await tableValuesOf(ctx, shape);
+              if (rows) text = rows.flat().map((c) => String(c ?? "").trim()).filter(Boolean).join(" ");
+            }
+            if (!text) continue;
             const wc = text.split(/\s+/).filter(Boolean).length;
             words += wc;
-            if (/title/i.test(shape.name) || idx === 0) hasTitle = true;
-            if (PLACEHOLDER.test(text)) placeholders.push({ slide: i + 1, shape: shape.name, text: clip(text, 60) });
+            if (/^title/i.test(shape.name)) hasTitle = true;
+            if (PLACEHOLDER.test(text)) placeholders.push({ slide: i, slide_number: i + 1, shape: shape.name, text: clip(text, 60) });
             const box = rectOf(shape);
             if (box) textBoxes.push({ name: shape.name, box });
-          });
+          }
 
-          if (!hasTitle) untitled.push(i + 1);
-          if (words > 80) denseSlides.push({ slide: i + 1, words });
+          if (!hasTitle) untitled.push(i);
+          if (words > 80) denseSlides.push({ slide: i, slide_number: i + 1, words });
+          if (!notesMissing && slide.notesSlide) {
+            try {
+              slide.notesSlide.load("body/text");
+              await ctx.sync();
+              if (!String(slide.notesSlide.body?.text ?? "").trim()) missingNotes.push(i);
+            } catch { /* host does not support notesSlide */ }
+          }
 
           for (let a = 0; a < textBoxes.length; a += 1) {
             for (let b = a + 1; b < textBoxes.length; b += 1) {
               const frac = Math.max(coveredFraction(textBoxes[a].box, textBoxes[b].box), coveredFraction(textBoxes[b].box, textBoxes[a].box));
               if (frac >= 0.25) {
-                overlaps.push({ slide: i + 1, shapes: [textBoxes[a].name, textBoxes[b].name], overlap: Math.round(frac * 100) });
+                overlaps.push({ slide: i, slide_number: i + 1, shapes: [textBoxes[a].name, textBoxes[b].name], overlap: Math.round(frac * 100) });
               }
             }
           }
@@ -15547,6 +16110,7 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
           dense_slides: denseSlides,
           overlaps: overlaps.slice(0, 20),
           placeholders: placeholders.slice(0, 20),
+          ...(missingNotes.length ? { missing_notes: missingNotes } : {}),
         };
       });
     },
@@ -15892,14 +16456,23 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
   async function captureInverse(change) {
     const { verb, args } = change;
     if (verb === "ppt.set_shape_text" || verb === "ppt.set_shape_bullets") {
-      const before = await impl["ppt.read_slide"]({ index: args.slide });
-      const shape = before.shapes.find((s) => s.name === args.shape);
-      if (!shape) return null;
-      return { verb: "ppt.set_shape_text", args: { slide: args.slide, shape: args.shape, text: shape.text } };
+      return run(async (ctx) => {
+        const slideIdx = targetIndex(args);
+        const shape = await shapeOn(ctx, slideIdx, args.shape);
+        shape.load("textFrame/textRange/text");
+        await ctx.sync();
+        return { verb: "ppt.set_shape_text", args: { slide: slideIdx, shape: args.shape, text: shape.textFrame.textRange.text ?? "" } };
+      }).catch(() => null);
     }
     if (verb === "ppt.set_notes") {
-      const before = await impl["ppt.read_slide"]({ index: args.slide, include_notes: true });
-      return { verb: "ppt.set_notes", args: { slide: args.slide, text: before.notes ?? "" } };
+      return run(async (ctx) => {
+        const slideIdx = targetIndex(args);
+        const slide = await slideAt(ctx, slideIdx);
+        if (!slide.notesSlide) return null;
+        slide.notesSlide.load("body/text");
+        await ctx.sync();
+        return { verb: "ppt.set_notes", args: { slide: slideIdx, text: slide.notesSlide.body?.text ?? "" } };
+      }).catch(() => null);
     }
     if (verb === "ppt.apply_layout") {
       const before = await run(async (ctx) => {
@@ -15911,7 +16484,7 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
       return before ? { verb: "ppt.apply_layout", args: { slide: args.slide, layout: before } } : null;
     }
     if (verb === "ppt.move_slide") {
-      return { verb: "ppt.move_slide", args: { from: args.to, to: args.from } };
+      return { verb: "ppt.move_slide", args: { from: args.to ?? 0, to: args.from ?? 0 } };
     }
     if (verb === "ppt.arrange_shape") {
       // Where the shape sat in the stacking order, from 0 at the back. Undo re-sends it there
@@ -15932,6 +16505,7 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
       }).catch(() => null);
     }
     if (verb === "ppt.replace_text_everywhere") {
+      if (!args.replace) return null;
       // Describing the inverse must never change the deck: this used to *run* the
       // reverse replacement while "capturing", before the user had approved anything.
       return { verb: "ppt.replace_text_everywhere", args: { query: args.replace, replace: args.query, ...(args.from != null ? { from: args.from } : {}), ...(args.to != null ? { to: args.to } : {}) } };
@@ -15939,15 +16513,18 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
     if (verb === "ppt.format_shape") {
       // The formatting as it is now — that is what undo has to put back.
       return run(async (ctx) => {
-        const shape = await shapeOn(ctx, args.slide, args.shape);
-        shape.load("textFrame/textRange/font/bold,textFrame/textRange/font/italic,textFrame/textRange/font/size,textFrame/textRange/font/color");
+        const slideIdx = targetIndex(args);
+        const shape = await shapeOn(ctx, slideIdx, args.shape);
+        shape.load("textFrame/textRange/font/bold,textFrame/textRange/font/italic,textFrame/textRange/font/size,textFrame/textRange/font/color,textFrame/textRange/paragraphFormat/horizontalAlignment");
         await ctx.sync();
         const font = shape.textFrame.textRange.font;
-        const before = { slide: args.slide, shape: args.shape };
+        const align = shape.textFrame.textRange.paragraphFormat?.horizontalAlignment;
+        const before = { slide: slideIdx, shape: args.shape };
         if (args.bold !== undefined) before.bold = Boolean(font.bold);
         if (args.italic !== undefined) before.italic = Boolean(font.italic);
         if (args.size !== undefined && font.size) before.size = font.size;
         if (args.color !== undefined && font.color) before.color = font.color;
+        if (args.align !== undefined && align) before.align = align;
         return { verb: "ppt.format_shape", args: before };
       }).catch(() => null);
     }
@@ -16008,7 +16585,7 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
       // Speaker notes exist in some versions of PowerPoint's API and not in others;
       // where the Slide class has no notesSlide the verb is not offered at all.
       unavailable: {
-        ...(notesMissing ? { "ppt.set_notes": NO_NOTES } : {}),
+        ...(notesMissing ? { "ppt.set_notes": NO_NOTES, "ppt.read_notes": NO_NOTES } : {}),
         "ppt.hide_slide": NO_HIDE_SLIDE,
       },
       documentId: docIdFrom(documentUrl),
@@ -16048,10 +16625,13 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
       // Show the slide itself: a citation of "slide 3" used to do nothing at all.
       if (typeof ctx.presentation.setSelectedSlides === "function") ctx.presentation.setSelectedSlides([slide.id]);
       if (slide && parsed.shape) {
-        slide.shapes.load("items/name");
+        slide.shapes.load("items/id,items/name");
         await ctx.sync();
         const shape = slide.shapes.items.find((s) => s.name === parsed.shape);
-        if (shape) shape.select?.();
+        if (shape) {
+          if (typeof slide.setSelectedShapes === "function" && shape.id) slide.setSelectedShapes([shape.id]);
+          else shape.select?.();
+        }
       }
       await ctx.sync();
     });
@@ -16201,7 +16781,8 @@ __llmDefine("src/ui/app.js", async (__llmExports, __llmRequire, __llmUrl, __llmE
 // The Network Guard installs before anything else runs, so even a bug in this file cannot
 // make an unexpected request: it is refused by name and surfaced on the header shield.
 
-const { runAgent } = await __llmRequire("src/core/agent.js");
+const { formatRange, parseRange } = await __llmRequire("src/core/a1.js");
+const { runAgent, sealToolCalls } = await __llmRequire("src/core/agent.js");
 const { fetchApiIndex, formatMatches, searchApi } = await __llmRequire("src/core/apiIndex.js");
 const { Changeset, applyChangeset, createActionRunner, previewForModel } = await __llmRequire("src/core/changeset.js");
 const { excelAnchor, linkifyCitations, pptAnchor, renderMarkdown, wordAnchor } = await __llmRequire("src/core/citations.js");
@@ -16222,7 +16803,7 @@ const { AUTH_KINDS, DEFAULTS, applyProfile, clearSettings, deleteProfile, loadSe
 const { createSkillTools } = await __llmRequire("src/core/skillTools.js");
 const { appendToJournal, describeUndo, markRedone, markReverted, planRedo, planUndo } = await __llmRequire("src/core/undo.js");
 const { VERBS, readsDocumentContent, toolDefinitions } = await __llmRequire("src/core/verbs.js");
-const { attachmentMessage, imageMessage, resolveAttachment } = await __llmRequire("src/core/vision.js");
+const { attachedText, attachmentMessage, resolveAttachment } = await __llmRequire("src/core/vision.js");
 const { armYolo, endedBecause, formatRemaining, tickYolo } = await __llmRequire("src/core/yolo.js");
 const { createAdapterFor, detectHost, gateVerbs, hostLabel } = await __llmRequire("src/hosts/registry.js");
 const { LOGO_MARK_SVG } = await __llmRequire("src/ui/logo.js");
@@ -16265,8 +16846,10 @@ const state = {
   yoloArmed: null,
   yoloRemainingMs: 0,
   changeset: new Changeset(),
-  selectedChanges: new Set(), // changeIds checked in Review Card
+  unselectedChanges: new Set(), // changeIds explicitly unchecked in Review Card
   beforeCache: new Map(), // changeId -> before values/text for visual diff
+  liveBubbleNode: null,
+  liveEntry: null,
   deleteConfirmText: "",
   journal: [],
   restorePoints: [],
@@ -16410,7 +16993,7 @@ function startYoloTicker() {
     state.yoloRemainingMs = tick.remainingMs;
     if (tick.drop) {
       setMode("review", { user: true, reason: tick.notice });
-      render();
+      if (state.view !== "settings") render();
     } else {
       const badge = document.getElementById("yolo-timer");
       if (badge) badge.textContent = formatRemaining(tick.remainingMs);
@@ -16476,7 +17059,7 @@ function renderAssistantBody(node, text) {
   }
   const linked = state.hostKind ? linkifyCitations(text, { host: state.hostKind }) : text;
   node.innerHTML = renderMarkdown(linked);
-  for (const button of node.querySelectorAll("button.cite[data-anchor]")) {
+  for (const button of node.querySelectorAll("button.cite[data-anchor], button.citation[data-anchor]")) {
     button.addEventListener("click", () => {
       const anchor = button.getAttribute("data-anchor");
       if (anchor && state.adapter?.navigate) state.adapter.navigate(anchor).catch(() => {});
@@ -16529,12 +17112,13 @@ async function refreshLiveSelection() {
       const sel = await state.adapter.execute({ verb: "ppt.get_selection", args: {} }).catch(() => null);
       if (sel?.slides?.length) {
         const first = sel.slides[0];
+        const firstIdx = typeof first === "number" ? first : first?.index ?? 0;
         const shapeCount = sel.shapes?.length ?? 0;
-        const label = shapeCount ? `Slide ${first.index + 1} · ${shapeCount} shape${shapeCount === 1 ? "" : "s"}` : `Slide ${first.index + 1}`;
+        const label = shapeCount ? `Slide ${firstIdx + 1} · ${shapeCount} shape${shapeCount === 1 ? "" : "s"}` : `Slide ${firstIdx + 1}`;
         state.liveSelection = {
           label,
-          anchor: pptAnchor(first.index),
-          contextText: `ACTIVE SELECTION: ${label}${sel.shapes?.length ? ` (${sel.shapes.map((s) => s.name).join(", ")})` : ""}`,
+          anchor: pptAnchor(firstIdx),
+          contextText: `ACTIVE SELECTION: ${label}${sel.shapes?.length ? ` (${sel.shapes.map((s) => (typeof s === "string" ? s : s.name)).join(", ")})` : ""}`,
           active: wasActive,
         };
       } else {
@@ -16620,8 +17204,33 @@ async function prefetchDiffsForPending() {
     try {
       if ((change.verb === "excel.write_range" || change.verb === "excel.write_formulas") && change.args?.address) {
         const after = change.args.values ?? change.args.formulas;
-        const read = await state.adapter.execute({ verb: "excel.read_range", args: { sheet: change.args.sheet, address: change.args.address } });
-        if (Array.isArray(read?.values)) state.beforeCache.set(change.id, { kind: "grid", before: read.values, after });
+        let readAddress = change.args.address;
+        if (Array.isArray(after) && after.length && !readAddress.includes(":")) {
+          try {
+            const p = parseRange(readAddress);
+            const rows = after.length;
+            const cols = Math.max(1, ...after.map((r) => (Array.isArray(r) ? r.length : 1)));
+            readAddress = formatRange({
+              start: p.start,
+              end: { row: p.start.row + rows - 1, col: p.start.col + cols - 1 },
+            });
+          } catch {
+            /* keep original address */
+          }
+        }
+        const read = await state.adapter.execute({
+          verb: "excel.read_range",
+          args: { sheet: change.args.sheet, address: readAddress, include_formulas: true },
+        });
+        if (Array.isArray(read?.values)) {
+          const before = read.values.map((row, r) =>
+            (row ?? []).map((val, c) => {
+              const f = read.formulas?.[r]?.[c];
+              return typeof f === "string" && f.startsWith("=") ? f : val;
+            }),
+          );
+          state.beforeCache.set(change.id, { kind: "grid", before, after });
+        }
       } else if (change.verb === "word.replace_paragraph" && Number.isInteger(change.args?.index)) {
         const read = await state.adapter.execute({ verb: "word.read_paragraphs", args: { start: change.args.index, count: 1 } });
         const beforeText = read?.paragraphs?.[0]?.text ?? "";
@@ -16633,13 +17242,10 @@ async function prefetchDiffsForPending() {
   }
 }
 
-function syncSelectedPendingChanges() {
+function pruneUnselectedChanges() {
   const pendingIds = new Set(state.changeset.pending.map((c) => c.id));
-  for (const id of [...state.selectedChanges]) {
-    if (!pendingIds.has(id)) state.selectedChanges.delete(id);
-  }
-  for (const c of state.changeset.pending) {
-    if (!state.selectedChanges.has(c.id)) state.selectedChanges.add(c.id);
+  for (const id of [...state.unselectedChanges]) {
+    if (!pendingIds.has(id)) state.unselectedChanges.delete(id);
   }
 }
 
@@ -16700,7 +17306,9 @@ function headerEl() {
               {
                 type: "button",
                 class: `popover-item${active ? " active" : ""}`,
+                disabled: state.streaming,
                 onclick: () => {
+                  if (state.streaming) return;
                   const next = applyProfile(state.settings, p.id);
                   const saved = saveSettings(globalThis.localStorage, next);
                   state.settings = saved.settings;
@@ -16766,11 +17374,29 @@ function headerEl() {
 function render() {
   const app = root();
   if (!app) return;
+  // Preserve any unsent composer draft & caret position across mid-chat re-renders.
+  const prevInput = document.getElementById("input");
+  const savedDraft = prevInput ? { value: prevInput.value, start: prevInput.selectionStart, end: prevInput.selectionEnd, focused: document.activeElement === prevInput } : null;
+
   app.dataset.view = state.view;
   app.dataset.host = state.hostKind || "generic";
   const header = headerEl();
   const body = state.view === "settings" ? settingsView() : state.view === "network" ? networkView() : chatView();
   app.replaceChildren(header, body);
+
+  if (savedDraft && state.view === "chat") {
+    const nextInput = document.getElementById("input");
+    if (nextInput && !nextInput.value && savedDraft.value) {
+      nextInput.value = savedDraft.value;
+      autoGrow(nextInput);
+      updateGhostText(nextInput);
+      if (savedDraft.focused) {
+        nextInput.focus();
+        if (typeof savedDraft.start === "number") nextInput.setSelectionRange?.(savedDraft.start, savedDraft.end ?? savedDraft.start);
+      }
+    }
+  }
+
   for (const task of state.after.splice(0)) {
     try {
       task();
@@ -17028,6 +17654,10 @@ function settingsView() {
   }
 
   async function listModels(button) {
+    if (state.streaming) {
+      messages.replaceChildren(h("p", { class: "field-hint warn" }, "Wait for the current response to finish before listing models."));
+      return;
+    }
     const candidate = validate(draft).settings;
     const tempGuard = createNetworkGuard({ origin: originOf(candidate.baseUrl), window: globalThis, install: typeof window !== "undefined" });
     const tempClient = createLlmClient({ settings: candidate, guard: tempGuard });
@@ -17039,7 +17669,8 @@ function settingsView() {
       messages.replaceChildren(h("p", { class: "field-hint" }, models.length ? `${models.length} models offered. Pick one above, then Save.` : "The server returned no models."));
       if (!draft.model && models.length) {
         draft.model = models[0].id;
-        document.getElementById("field-model").value = models[0].id;
+        const fieldModel = document.getElementById("field-model");
+        if (fieldModel) fieldModel.value = models[0].id;
       }
     } catch (error) {
       messages.replaceChildren(
@@ -17155,11 +17786,11 @@ function diffPreviewEl(change) {
             "tr",
             {},
             ...row.map((cell) => {
-              const hasBefore = cell.changed && cell.before !== "" && cell.before != null;
+              const hasBefore = cell.changed && cell.was !== "" && cell.was != null;
               return h(
                 "td",
                 { class: `${cell.changed ? "changed" : ""} ${cell.formula ? "formula" : ""}`.trim() },
-                hasBefore ? [h("span", { class: "diff-old" }, String(cell.before)), " → "] : null,
+                hasBefore ? [h("span", { class: "diff-old" }, String(cell.was)), " → "] : null,
                 cell.formula ? h("span", { class: "fx-tag" }, "fx") : null,
                 h("span", { class: cell.changed ? "diff-new" : "" }, String(cell.value ?? "")),
               );
@@ -17176,14 +17807,16 @@ function diffPreviewEl(change) {
 function reviewCardEl() {
   const pending = state.changeset.pending;
   if (!pending.length) return null;
-  syncSelectedPendingChanges();
+  pruneUnselectedChanges();
   const presented = presentChanges(pending);
-  const selectedList = pending.filter((c) => state.selectedChanges.has(c.id));
-  const hasDestructive = selectedList.some((c) => c.risk === "destructive");
-  const deleteUnlocked = !hasDestructive || state.deleteConfirmText.trim().toUpperCase() === "DELETE";
+  const selectedList = pending.filter((c) => !state.unselectedChanges.has(c.id));
+  const anyDestructive = pending.some((c) => c.risk === "destructive");
+  const selectedDestructive = selectedList.some((c) => c.risk === "destructive");
+  const deleteTyped = state.deleteConfirmText.trim().toUpperCase() === "DELETE";
 
   const renderItem = (change) => {
-    const checked = state.selectedChanges.has(change.id);
+    const checked = !state.unselectedChanges.has(change.id);
+    const isDestructive = change.risk === "destructive";
     const anchor = anchorOfCall(change.verb, change.args);
     const targetLabel = targetLabelOfCall(change.verb, change.args);
     return h(
@@ -17196,8 +17829,8 @@ function reviewCardEl() {
         disabled: state.applying,
         title: "Include this change when applying",
         onchange: (e) => {
-          if (e.target.checked) state.selectedChanges.add(change.id);
-          else state.selectedChanges.delete(change.id);
+          if (e.target.checked) state.unselectedChanges.delete(change.id);
+          else state.unselectedChanges.add(change.id);
           render();
         },
       }),
@@ -17225,29 +17858,37 @@ function reviewCardEl() {
         change.why ? h("div", { class: "review-why" }, change.why) : null,
         diffPreviewEl(change),
       ),
-      change.risk !== "destructive" || deleteUnlocked
-        ? h("button", { type: "button", class: "secondary small", disabled: state.applying, onclick: () => applyPending([change.id]) }, "Apply")
-        : null,
+      h(
+        "button",
+        {
+          type: "button",
+          class: `secondary small${isDestructive ? " delete-gated" : ""}`,
+          disabled: state.applying || (isDestructive && !deleteTyped),
+          title: isDestructive && !deleteTyped ? "Type DELETE below to unlock" : "Apply this change now",
+          onclick: () => applyPending([change.id]),
+        },
+        "Apply",
+      ),
     );
   };
 
   const applyLabel = state.applying
     ? "Applying…"
     : selectedList.length === pending.length
-      ? hasDestructive
+      ? selectedDestructive
         ? "Confirm & apply all"
         : `Apply all (${pending.length})`
       : `Apply selected (${selectedList.length})`;
 
   return h(
     "div",
-    { class: `review-card${hasDestructive ? " destructive" : ""}`, id: "review-card" },
+    { class: `review-card${anyDestructive ? " destructive" : ""}`, id: "review-card" },
     h("div", { class: "row" }, h("strong", {}, presented.summary), h("span", { class: "spacer" }), h("span", { class: "muted small" }, `${selectedList.length}/${pending.length} selected`)),
     ...(presented.mode === "grouped"
       ? presented.groups.map((g) => h("div", {}, h("div", { class: "field-label" }, `${g.label} (${g.changes.length})`), ...g.changes.map(renderItem)))
       : pending.slice(0, 20).map(renderItem)),
     pending.length > 20 ? h("div", { class: "muted" }, `…and ${pending.length - 20} more queued changes`) : null,
-    hasDestructive
+    anyDestructive
       ? h(
           "label",
           { class: "confirm-delete" },
@@ -17258,8 +17899,12 @@ function reviewCardEl() {
             placeholder: "DELETE",
             oninput: (event) => {
               state.deleteConfirmText = event.target.value;
+              const unlocked = state.deleteConfirmText.trim().toUpperCase() === "DELETE";
               const btn = document.getElementById("apply-all-btn");
-              if (btn) btn.disabled = state.applying || !selectedList.length || state.deleteConfirmText.trim().toUpperCase() !== "DELETE";
+              if (btn) btn.disabled = state.applying || !selectedList.length || (selectedDestructive && !unlocked);
+              for (const gated of document.querySelectorAll("#review-card .delete-gated")) {
+                gated.disabled = state.applying || !unlocked;
+              }
             },
           }),
         )
@@ -17273,8 +17918,8 @@ function reviewCardEl() {
         {
           type: "button",
           id: "apply-all-btn",
-          class: hasDestructive ? "danger" : "primary",
-          disabled: state.applying || !selectedList.length || !deleteUnlocked,
+          class: selectedDestructive ? "danger" : "primary",
+          disabled: state.applying || !selectedList.length || (selectedDestructive && !deleteTyped),
           onclick: () => applyPending(selectedList.map((c) => c.id)),
         },
         applyLabel,
@@ -17508,6 +18153,7 @@ function chatView() {
     const item = state.transcript[i];
     if (item.kind === "user") transcript.append(userBubble(item.text));
     else if (item.kind === "warning") transcript.append(h("div", { class: "warning-banner" }, item.text));
+    else if (item === state.liveEntry && state.liveBubbleNode) transcript.append(state.liveBubbleNode);
     else transcript.append(assistantBubble(item, i));
   }
 
@@ -17887,13 +18533,14 @@ function onComposerKeyDown(event) {
     return;
   }
 
-  // 3. Prompt history recall (ArrowUp when empty or browsing history).
+  // 3. Prompt history recall (ArrowUp when empty or already browsing history).
   if (event.key === "ArrowUp" && state.promptHistory.length && (!textarea.value || state.historyCursor !== -1)) {
-    if (textarea.selectionStart === 0) {
+    if (state.historyCursor !== -1 || textarea.selectionStart === 0) {
       event.preventDefault();
       if (state.historyCursor === -1) state.historyCursor = state.promptHistory.length - 1;
       else state.historyCursor = Math.max(0, state.historyCursor - 1);
       textarea.value = state.promptHistory[state.historyCursor] ?? "";
+      textarea.setSelectionRange?.(textarea.value.length, textarea.value.length);
       autoGrow(textarea);
       updateGhostText(textarea);
       return;
@@ -18079,7 +18726,7 @@ function assistantBubble(item, index) {
 
 function findPreviousUserPrompt(index) {
   for (let i = index - 1; i >= 0; i -= 1) {
-    if (state.transcript[i]?.kind === "user") return state.transcript[i].text.split("\n(")[0];
+    if (state.transcript[i]?.kind === "user") return state.transcript[i].rawPrompt ?? state.transcript[i].text;
   }
   return "";
 }
@@ -18131,6 +18778,18 @@ function openBubble(initialPhase = "Thinking…") {
     setPhase(label) {
       liveActivity.hidden = false;
       liveLabel.textContent = label;
+      scrollToEnd();
+    },
+    resetForRetry(reason = "") {
+      rawText = "";
+      thinkingText = "";
+      thinkingStart = 0;
+      body.textContent = "";
+      traceBody.textContent = "";
+      traceDetails.hidden = true;
+      traceDetails.open = false;
+      liveActivity.hidden = false;
+      liveLabel.textContent = reason ? `Retrying (${reason})…` : "Retrying request…";
       scrollToEnd();
     },
     setMarkdown(fullText) {
@@ -18219,6 +18878,11 @@ function setStreaming(on) {
   const stopBtn = document.getElementById("stop");
   if (sendBtn) sendBtn.disabled = on;
   if (stopBtn) stopBtn.hidden = !on;
+  if (on) {
+    state.ghost = null;
+    const layer = document.getElementById("ghost-layer");
+    if (layer) layer.replaceChildren();
+  }
 }
 
 function stop() {
@@ -18234,8 +18898,10 @@ function newChat() {
   state.transcript = [];
   state.messages = [];
   state.changeset = new Changeset();
-  state.selectedChanges.clear();
+  state.unselectedChanges.clear();
   state.beforeCache.clear();
+  state.liveBubbleNode = null;
+  state.liveEntry = null;
   state.deleteConfirmText = "";
   state.pendingAsk = null;
   state.attachments = [];
@@ -18294,9 +18960,9 @@ async function applyPending(selectedIds = null) {
     for (const c of targetList) state.changeset.approve(c.id);
     const res = await applyChangeset(state.adapter, state.changeset);
     if (res.stale) {
-      // Document moved outside this changeset: return approved items to pending so cards are never lost.
+      // Document moved outside this changeset: return approved items to "proposed" so cards stay visible.
       for (const c of targetList) {
-        if (c.state === "approved") c.state = "pending";
+        if (c.state === "approved") c.state = "proposed";
       }
       state.changeset.documentVersion = state.adapter.version?.() ?? state.changeset.documentVersion;
       state.transcript.push({
@@ -18329,7 +18995,7 @@ async function applyPending(selectedIds = null) {
 
 function discardPending() {
   state.changeset.discard();
-  state.selectedChanges.clear();
+  state.unselectedChanges.clear();
   state.beforeCache.clear();
   state.deleteConfirmText = "";
   state.transcript.push({ kind: "assistant", text: "Discarded pending changes.", thinking: "", steps: [] });
@@ -18350,7 +19016,10 @@ async function runUndo(kind, changeId = null) {
   try {
     const cs = new Changeset();
     for (const inv of plan.inverseChanges) cs.add({ ...inv, state: "approved" });
-    const res = await applyChangeset(state.adapter, cs);
+    const res = await applyChangeset(state.adapter, cs, { preserveOrder: true });
+    if (typeof state.adapter.version === "function") {
+      state.changeset.documentVersion = state.adapter.version();
+    }
     if (!res.failed.length) {
       state.journal = markReverted(state.journal, plan.entries);
       if (state.docState) await state.docState.sync().catch(() => {});
@@ -18378,7 +19047,10 @@ async function runRedo(changeId) {
   try {
     const cs = new Changeset();
     for (const ch of plan.changes) cs.add({ ...ch, state: "approved" });
-    const res = await applyChangeset(state.adapter, cs);
+    const res = await applyChangeset(state.adapter, cs, { preserveOrder: true });
+    if (typeof state.adapter.version === "function") {
+      state.changeset.documentVersion = state.adapter.version();
+    }
     if (!res.failed.length) {
       state.journal = markRedone(state.journal, plan.entries);
       if (state.docState) await state.docState.sync().catch(() => {});
@@ -18396,7 +19068,6 @@ async function runRedo(changeId) {
 async function rewindToIndex(index) {
   if (!state.adapter || index < 0 || index >= state.restorePoints.length || state.applying) return;
   const point = state.restorePoints[index];
-  state.restorePoints = state.restorePoints.slice(0, index);
   state.applying = true;
   render();
   try {
@@ -18409,9 +19080,15 @@ async function rewindToIndex(index) {
       externalChange: Boolean(sync.external),
     });
     if (res.ok && res.messages) {
-      const keep = new Set(point.changeIds ?? []);
-      state.journal = state.journal.map((e) => (keep.has(e.changeId) ? e : { ...e, reverted: true }));
+      state.restorePoints = state.restorePoints.slice(0, index);
+      const revertedSet = new Set(res.revertedIds ?? []);
+      state.journal = state.journal.map((e) => (revertedSet.has(e.changeId) ? { ...e, reverted: true } : e));
       state.messages = res.messages;
+      state.changeset.discard();
+      state.unselectedChanges.clear();
+      if (typeof state.adapter.version === "function") {
+        state.changeset.documentVersion = state.adapter.version();
+      }
       if (state.docState) await state.docState.sync().catch(() => {});
       refreshDocumentHints().catch(() => {});
     }
@@ -18462,156 +19139,157 @@ async function send() {
   const attached = state.attachments.splice(0);
   input.value = "";
   autoGrow(input);
-  updateGhostText(input);
   document.querySelector("#transcript .empty")?.remove();
   document.getElementById("next-strip")?.remove();
 
   const displayLabel = attached.length ? `${rawInput}\n(${attached.map((a) => a.name).join(", ")})` : rawInput;
-  state.transcript.push({ kind: "user", text: displayLabel });
+  state.transcript.push({ kind: "user", text: displayLabel, rawPrompt: rawInput });
   document.getElementById("transcript")?.append(userBubble(displayLabel));
 
   const entry = { kind: "assistant", text: "", thinking: "", thinkingMs: 0, steps: [], durationMs: 0 };
   state.transcript.push(entry);
   const bubble = openBubble(state.adapter && state.settings.toolsEnabled ? "Reading document context…" : `Waiting for ${shortModelName(state.settings.model)}…`);
+  state.liveBubbleNode = bubble.node;
+  state.liveEntry = entry;
   setStreaming(true);
   state.abort = new AbortController();
 
   const turnStart = Date.now();
-  let thinkingStart = 0;
-
-  // Detect external edits made directly in Office since our last turn.
-  const driftMessages = [];
-  if (state.docState) {
-    try {
-      const sync = await state.docState.sync();
-      if (sync.external) {
-        refreshDocumentHints().catch(() => {});
-        driftMessages.push(externalChangeNote(sync.delta));
-        if (effectiveMode() === "yolo") {
-          setMode("review", { user: true, reason: endedBecause("the document changed outside the pane") });
-        }
-      }
-    } catch {
-      /* ignore */
-    }
-  }
-
-  const mode = effectiveMode();
-  const useOfficeTools = Boolean(state.adapter && state.settings.toolsEnabled);
-  if (useOfficeTools && mode !== "read-only") recordRestorePoint();
-
-  let snapshot = null;
-  if (useOfficeTools && typeof state.adapter.snapshot === "function") {
-    try {
-      snapshot = await state.adapter.snapshot({ budget: 1200 });
-    } catch {
-      snapshot = null;
-    }
-  }
-
-  const foundMentions = useOfficeTools ? findMentions(text, state.mentions) : [];
-  const extraParts = [mentionContext(foundMentions)];
-  if (useOfficeTools && state.liveSelection?.active && state.liveSelection.contextText) {
-    extraParts.push(state.liveSelection.contextText);
-  }
-  const extraContext = extraParts.filter(Boolean).join("\n\n");
-
-  const systemPrompt = useOfficeTools
-    ? buildSystemPrompt({
-        host: state.hostKind,
-        mode,
-        snapshot,
-        skills: state.skills,
-        extra: extraContext,
-      })
-    : "";
-
-  const offeredTools = useOfficeTools ? toolDefinitions({ supported: state.supportedVerbs, allowExecuteJs: false }) : [];
-  const skillTools = createSkillTools({
-    host: state.hostKind,
-    skills: () => state.skills,
-    load: async (name) => state.skills.find((s) => s.name === name)?.body ?? "",
-  });
-
-  state.changeset = new Changeset({ turnIndex: state.messages.length, documentVersion: state.adapter?.version?.() ?? 0 });
-  state.selectedChanges.clear();
-  state.beforeCache.clear();
-  state.deleteConfirmText = "";
-
-  const imageAttachments = attached.filter((a) => a.kind === "image");
-  const textAttachments = attached.filter((a) => a.kind === "text");
+  const prevMessages = [...state.messages];
   const turnActions = [];
-  const pendingStepStarts = new Map();
   let appliedThisTurn = 0;
-
-  const runner = useOfficeTools
-    ? createActionRunner({
-        adapter: state.adapter,
-        changeset: state.changeset,
-        mode,
-        onEvent: (ev) => {
-          if (ev.type === "warning" && ev.kind === "injection") {
-            state.transcript.push({ kind: "warning", text: ev.message });
-          } else if (ev.type === "applied") {
-            appliedThisTurn += 1;
-            if (mode === "yolo") {
-              state.yoloArmed = armYolo();
-              state.yoloRemainingMs = state.yoloArmed.expiresAt - Date.now();
-            }
-            state.journal = appendToJournal(state.journal, state.changeset, { turnIndex: state.messages.length });
-          }
-        },
-      })
-    : null;
-
-  async function runTool(name, args) {
-    const nextArgs = { ...(args ?? {}) };
-    turnActions.push({ name, args: nextArgs });
-    if (skillTools.handles(name)) return skillTools.run(name, nextArgs);
-    if (name === "meta.lookup_api") {
-      const index = await fetchApiIndex();
-      return { text: formatMatches(searchApi(nextArgs.query, { host: nextArgs.host ?? null, index })) };
-    }
-    if (name === "meta.changeset_preview") return previewForModel(state.changeset);
-    if (name === "meta.ask_person") {
-      return new Promise((resolve) => {
-        state.pendingAsk = {
-          question: String(nextArgs.question ?? "Please confirm"),
-          options: Array.isArray(nextArgs.options) ? nextArgs.options : [],
-          detail: nextArgs.detail ? String(nextArgs.detail) : "",
-          resolve,
-        };
-        render();
-      });
-    }
-    if (!runner) throw new Error(`tool ${name} is not available outside Office`);
-    if (Number.isInteger(nextArgs.attachment) && !nextArgs.base64 && imageAttachments.length) {
-      const picked = resolveAttachment(imageAttachments, nextArgs.attachment);
-      if (picked?.base64) nextArgs.base64 = picked.base64;
-    }
-    return runner.run(name, nextArgs);
-  }
-
-  let userMsg = { role: "user", content: text };
-  if (textAttachments.length) {
-    const blocks = textAttachments.map((a) => attachmentMessage(a.name, a.text)).join("\n\n");
-    userMsg = { role: "user", content: `${text}\n\n${blocks}` };
-  }
-  if (imageAttachments.length) {
-    userMsg = imageMessage(
-      typeof userMsg.content === "string" ? userMsg.content : text,
-      imageAttachments.map((img) => ({ mime: img.mime, base64: img.base64 })),
-    );
-  }
-
-  const baseMessages = [...state.messages, ...driftMessages, userMsg];
-  const working = systemPrompt
-    ? [{ role: "system", content: systemPrompt }, ...baseMessages]
-    : baseMessages.map((m) => ({ ...m }));
+  let thinkingStart = 0;
+  let working = prevMessages.map((m) => ({ ...m }));
 
   try {
+    // Detect external edits made directly in Office since our last turn.
+    const driftMessages = [];
+    if (state.docState) {
+      try {
+        const sync = await state.docState.sync();
+        if (sync.external) {
+          refreshDocumentHints().catch(() => {});
+          driftMessages.push(externalChangeNote(sync.delta));
+          if (effectiveMode() === "yolo") {
+            setMode("review", { user: true, reason: endedBecause("the document changed outside the pane") });
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const mode = effectiveMode();
+    const useOfficeTools = Boolean(state.adapter && state.settings.toolsEnabled);
+    if (useOfficeTools && mode !== "read-only") recordRestorePoint();
+
+    let snapshot = null;
+    if (useOfficeTools && typeof state.adapter.snapshot === "function") {
+      try {
+        snapshot = await state.adapter.snapshot({ budgetTokens: 1200 });
+      } catch {
+        snapshot = null;
+      }
+    }
+
+    const foundMentions = useOfficeTools ? findMentions(text, state.mentions) : [];
+    const extraParts = [mentionContext(foundMentions)];
+    if (useOfficeTools && state.liveSelection?.active && state.liveSelection.contextText) {
+      extraParts.push(state.liveSelection.contextText);
+    }
+    const extraContext = extraParts.filter(Boolean).join("\n\n");
+
+    const systemPrompt = useOfficeTools
+      ? buildSystemPrompt({
+          host: state.hostKind,
+          mode,
+          snapshot,
+          skills: state.skills,
+          extra: extraContext,
+        })
+      : "";
+
+    const offeredTools = useOfficeTools ? toolDefinitions({ supported: state.supportedVerbs, allowExecuteJs: false }) : [];
+    const skillTools = createSkillTools({
+      host: state.hostKind,
+      skills: () => state.skills,
+      load: async (name) => state.skills.find((s) => s.name === name)?.body ?? "",
+    });
+
+    state.changeset = new Changeset({ turnIndex: state.messages.length, documentVersion: state.adapter?.version?.() ?? 0 });
+    state.unselectedChanges.clear();
+    state.beforeCache.clear();
+    state.deleteConfirmText = "";
+
+    const imageAttachments = attached.filter((a) => a.kind === "image");
+    const textAttachments = attached.filter((a) => a.kind === "text");
+    const pendingStepStarts = new Map();
+
+    const runner = useOfficeTools
+      ? createActionRunner({
+          adapter: state.adapter,
+          changeset: state.changeset,
+          mode,
+          onEvent: (ev) => {
+            if (ev.type === "warning" && ev.kind === "injection") {
+              state.transcript.push({ kind: "warning", text: ev.message });
+            } else if (ev.type === "applied") {
+              appliedThisTurn += 1;
+              if (mode === "yolo") {
+                state.yoloArmed = armYolo();
+                state.yoloRemainingMs = state.yoloArmed.expiresAt - Date.now();
+              }
+              state.journal = appendToJournal(state.journal, state.changeset, { turnIndex: state.messages.length });
+            }
+          },
+        })
+      : null;
+
+    let textBody = text;
+    if (textAttachments.length) {
+      const blocks = textAttachments.map((a) => attachedText(a.name, a.text)).join("\n\n");
+      textBody = `${text}\n\n${blocks}`;
+    }
+    const userMsg = imageAttachments.length
+      ? attachmentMessage(
+          textBody,
+          imageAttachments.map((img) => `data:${img.mime || "image/png"};base64,${img.base64}`),
+        )
+      : { role: "user", content: textBody };
+
+    const baseMessages = [...prevMessages, ...driftMessages, userMsg];
+    working = systemPrompt ? [{ role: "system", content: systemPrompt }, ...baseMessages] : baseMessages.map((m) => ({ ...m }));
+
+    async function runTool(name, args) {
+      let nextArgs = { ...(args ?? {}) };
+      turnActions.push({ name, args: nextArgs });
+      if (skillTools.handles(name)) return skillTools.run(name, nextArgs);
+      if (name === "meta.lookup_api") {
+        const index = await fetchApiIndex();
+        return { text: formatMatches(searchApi(nextArgs.query, { host: nextArgs.host ?? null, index })) };
+      }
+      if (name === "meta.changeset_preview") return previewForModel(state.changeset);
+      if (name === "meta.ask_person") {
+        return new Promise((resolve) => {
+          state.pendingAsk = {
+            question: String(nextArgs.question ?? "Please confirm"),
+            options: Array.isArray(nextArgs.options) ? nextArgs.options : [],
+            detail: nextArgs.detail ? String(nextArgs.detail) : "",
+            resolve,
+          };
+          render();
+        });
+      }
+      if (!runner) throw new Error(`tool ${name} is not available outside Office`);
+      if (nextArgs.attachment !== undefined && nextArgs.attachment !== null && !nextArgs.base64) {
+        nextArgs = resolveAttachment(nextArgs, working);
+      }
+      return runner.run(name, nextArgs);
+    }
+
     bubble.setPhase(`Waiting for ${shortModelName(state.settings.model)}…`);
     let failed = null;
+    let sawToolSinceText = false;
     for await (const event of runAgent({
       messages: working,
       chat: (msgs) =>
@@ -18634,22 +19312,34 @@ async function send() {
           entry.thinkingMs = Date.now() - thinkingStart;
           bubble.finishThinking(entry.thinkingMs);
         }
+        if (sawToolSinceText && entry.text && !entry.text.endsWith("\n")) {
+          entry.text += "\n\n";
+          bubble.appendText("\n\n");
+        }
+        sawToolSinceText = false;
         entry.text += event.text;
         bubble.appendText(event.text);
       } else if (event.type === "thinking") {
         if (!thinkingStart) thinkingStart = Date.now();
         entry.thinking += event.text;
         bubble.appendThinking(event.text);
-      } else if (event.type === "tool_start") {
-        const key = `${event.name}:${entry.steps.length}`;
-        pendingStepStarts.set(event.name, { start: Date.now(), key, args: event.args ?? {} });
+      } else if (event.type === "retry") {
+        entry.text = "";
+        entry.thinking = "";
+        thinkingStart = 0;
+        bubble.resetForRetry(event.reason);
+      } else if (event.type === "tool_call") {
+        sawToolSinceText = true;
+        const callKey = event.id || `${event.name}:${entry.steps.length}`;
+        pendingStepStarts.set(callKey, { start: Date.now(), args: event.args ?? {} });
         bubble.showLiveTool(event.name, event.args ?? {}, entry.steps.length + 1);
-      } else if (event.type === "tool_end") {
-        const meta = pendingStepStarts.get(event.name);
-        const lastCall = [...turnActions].reverse().find((a) => a.name === event.name);
+      } else if (event.type === "tool_result") {
+        const callKey = event.id || `${event.name}:${entry.steps.length}`;
+        const meta = pendingStepStarts.get(callKey);
+        if (meta) pendingStepStarts.delete(callKey);
         entry.steps.push({
           name: event.name,
-          args: lastCall?.args ?? meta?.args ?? {},
+          args: meta?.args ?? {},
           ok: event.ok,
           ms: meta ? Date.now() - meta.start : 0,
         });
@@ -18657,6 +19347,7 @@ async function send() {
       } else if (event.type === "interrupted") {
         entry.text += "\n(stopped)";
         bubble.appendText("\n(stopped)");
+        sealToolCalls(working);
         working.push(
           interruptionNote({
             applied: appliedThisTurn,
@@ -18665,7 +19356,7 @@ async function send() {
           }),
         );
       } else if (event.type === "error") {
-        failed = event.message;
+        failed = event;
       }
     }
 
@@ -18673,10 +19364,10 @@ async function send() {
     if (thinkingStart && !entry.thinkingMs) entry.thinkingMs = Date.now() - thinkingStart;
 
     if (failed) {
-      const display = failed === UNREACHABLE ? "Could not reach the model server." : failed;
+      const display = failed.message === UNREACHABLE ? "Could not reach the model server." : failed.message;
       entry.text = entry.text ? `${entry.text}\n${display}` : display;
-      bubble.fail(display, "");
-      state.messages = baseMessages;
+      bubble.fail(display, hintFor({ code: failed.code }));
+      state.messages = prevMessages;
     } else {
       const parsed = parseNextSteps(entry.text);
       entry.text = parsed.cleanText;
@@ -18692,21 +19383,27 @@ async function send() {
     if (aborted) {
       entry.text += "\n(stopped)";
       bubble.appendText("\n(stopped)");
-      state.messages = working.filter((m) => m.role !== "system");
+      sealToolCalls(working);
+      working.push(interruptionNote({ applied: appliedThisTurn, queued: state.changeset.pending.length, stage: "during-stream" }));
+      state.messages = working.filter(
+        (m) => m.role !== "system" || String(m.content).startsWith("DOCUMENT CHANGED") || String(m.content).startsWith("The user interrupted"),
+      );
     } else {
       const message = error?.message ?? String(error);
       const display = message === UNREACHABLE ? "Could not reach the model server." : message;
       entry.text = entry.text ? `${entry.text}\n${display}` : display;
       bubble.fail(display, hintFor(error));
-      state.messages = baseMessages;
+      state.messages = prevMessages;
     }
   } finally {
     bubble.done();
+    state.liveBubbleNode = null;
+    state.liveEntry = null;
     setStreaming(false);
     state.abort = null;
     state.lastTurnActions = turnActions;
     state.journal = appendToJournal(state.journal, state.changeset, { turnIndex: state.messages.length });
-    syncSelectedPendingChanges();
+    pruneUnselectedChanges();
     if (state.changeset.pending.length) await prefetchDiffsForPending();
     if (state.docState && appliedThisTurn > 0) await state.docState.sync().catch(() => {});
     if (appliedThisTurn > 0) refreshDocumentHints().catch(() => {});

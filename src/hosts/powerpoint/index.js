@@ -44,7 +44,7 @@ export function deckSpan(total, args = {}, what = "this") {
 const THEME_COLOURS = ["Dark1", "Light1", "Dark2", "Light2", "Accent1", "Accent2", "Accent3", "Accent4", "Accent5", "Accent6", "Hyperlink", "FollowedHyperlink"];
 
 // Verbs that add one named shape to a slide: undone by deleting that shape.
-const ADDS_SHAPE = new Set(["ppt.add_text_box", "ppt.add_table", "ppt.add_shape"]);
+const ADDS_SHAPE = new Set(["ppt.add_text_box", "ppt.add_table", "ppt.add_shape", "ppt.set_slide_background"]);
 
 // The catalogue's shape names → PowerPoint.GeometricShapeType.
 const GEOMETRY = {
@@ -154,7 +154,7 @@ function fitTextInside(shape) {
     shape.textFrame.wordWrap = true;
   } catch { /* an older build: nothing to wrap with */ }
   try {
-    shape.textFrame.autoSize = "AutoSizeTextToFitShape";
+    shape.textFrame.autoSizeSetting = "AutoSizeTextToFitShape";
   } catch { /* no ShapeAutoSize here: the words can still wrap */ }
 }
 /** One TableCellProperties per cell: a header row, banded body rows, readable text on both. */
@@ -333,9 +333,13 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         }
         let notes = null;
         if (args.include_notes && slide.notesSlide) {
-          slide.notesSlide.load("body/text");
-          await ctx.sync();
-          notes = slide.notesSlide.body?.text ?? "";
+          try {
+            slide.notesSlide.load("body/text");
+            await ctx.sync();
+            notes = slide.notesSlide.body?.text ?? "";
+          } catch {
+            notes = null;
+          }
         }
         return { index, shapes, notes, anchor: pptAnchor(index) };
       });
@@ -647,7 +651,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         if (!slide) throw new HostError(CODES.BOUNDS, `there is no slide ${(index ?? 0) + 1}`);
         slide.delete();
         await ctx.sync();
-        return { deleted: (args.index ?? 0) + 1 };
+        return { deleted: index + 1 };
       });
     },
 
@@ -656,11 +660,18 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         const slides = ctx.presentation.slides;
         slides.load("items/id");
         await ctx.sync();
-        const slide = slides.items[args.from];
-        if (!slide) throw new HostError(CODES.BOUNDS, `there is no slide ${(args.from ?? 0) + 1}`);
-        slide.moveTo(args.to ?? 0);
+        const from = Number.isInteger(args.from) ? args.from : Math.trunc(Number(args.from));
+        const slide = slides.items[from];
+        if (!slide) throw new HostError(CODES.BOUNDS, `there is no slide ${(from ?? 0) + 1}`);
+        if (typeof slide.moveTo !== "function") {
+          throw new HostError(CODES.UNSUPPORTED, "moving slides requires PowerPointApi 1.8");
+        }
+        const rawTo = args.to === undefined ? 0 : Number(args.to);
+        if (!Number.isFinite(rawTo)) throw new HostError(CODES.INVALID, `to must be a slide index from 0; got ${JSON.stringify(args.to)}`);
+        const to = Math.max(0, Math.min(slides.items.length - 1, Math.trunc(rawTo)));
+        slide.moveTo(to);
         await ctx.sync();
-        return { from: args.from, to: args.to };
+        return { from, to };
       });
     },
 
@@ -984,6 +995,10 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
     },
 
     async "ppt.replace_text_everywhere"(args = {}) {
+      if (typeof args.query !== "string" || !args.query) {
+        throw new HostError(CODES.INVALID, "query must be a non-empty string");
+      }
+      const replacement = args.replace ?? "";
       return run(async (ctx) => {
         const slides = ctx.presentation.slides;
         slides.load("items/id");
@@ -996,11 +1011,32 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           const items = await namedShapes(ctx, slide);
           const texts = await textsOf(ctx, items);
           for (const [n, shape] of items.entries()) {
-            const text = texts[n] ?? "";
-            if (!args.query || !text.includes(args.query)) continue;
-            before.push({ slide: i, shape: shape.name, text });
-            shape.textFrame.textRange.text = text.split(args.query).join(args.replace ?? "");
-            changed += 1;
+            const text = texts[n];
+            if (text !== null) {
+              if (!text.includes(args.query)) continue;
+              before.push({ slide: i, shape: shape.name, text });
+              shape.textFrame.textRange.text = text.split(args.query).join(replacement);
+              changed += 1;
+              continue;
+            }
+            if (kindOf(shape) === "table" && typeof shape.getTable === "function") {
+              const rows = await tableValuesOf(ctx, shape);
+              if (!rows) continue;
+              const table = shape.getTable();
+              for (let r = 0; r < rows.length; r += 1) {
+                for (let c = 0; c < rows[r].length; c += 1) {
+                  const cellText = String(rows[r][c] ?? "");
+                  if (!cellText.includes(args.query)) continue;
+                  const cell = table.getCellOrNullObject(r, c);
+                  cell.load("isNullObject");
+                  await ctx.sync();
+                  if (cell.isNullObject) continue;
+                  before.push({ slide: i, shape: shape.name, row: r, col: c, text: cellText });
+                  cell.text = cellText.split(args.query).join(replacement);
+                  changed += 1;
+                }
+              }
+            }
           }
         }
         await ctx.sync();
@@ -1026,25 +1062,39 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
 
     async "ppt.get_selection"() {
       return run(async (ctx) => {
+        if (typeof ctx.presentation.getSelectedSlides !== "function") {
+          throw new HostError(CODES.UNSUPPORTED, "reading selection requires PowerPointApi 1.5");
+        }
         const allSlides = ctx.presentation.slides;
         allSlides.load("items/id");
         const selSlides = ctx.presentation.getSelectedSlides();
         selSlides.load("items/id");
-        const selShapes = ctx.presentation.getSelectedShapes();
-        selShapes.load("items/name,items/type");
         await ctx.sync();
         const idToIndex = new Map(allSlides.items.map((s, i) => [s.id, i]));
+        let shapes = [];
+        if (typeof ctx.presentation.getSelectedShapes === "function") {
+          try {
+            const selShapes = ctx.presentation.getSelectedShapes();
+            selShapes.load("items/name,items/type");
+            await ctx.sync();
+            shapes = selShapes.items.map((s) => ({ name: s.name, type: s.type }));
+          } catch {
+            shapes = [];
+          }
+        }
         return {
           slides: selSlides.items.map((s) => idToIndex.get(s.id)).filter((i) => i !== undefined),
-          shapes: selShapes.items.map((s) => ({ name: s.name, type: s.type })),
+          shapes,
         };
       });
     },
 
     async "ppt.set_slide_background"(args = {}) {
       const color = normaliseColour(args.color, "color");
+      if (!color) throw new HostError(CODES.INVALID, "color is required (#RRGGBB)");
+      const slideIdx = targetIndex(args);
       return impl["ppt.add_shape"]({
-        slide: args.slide,
+        slide: slideIdx,
         shape: "rectangle",
         left: 0,
         top: 0,
@@ -1061,61 +1111,100 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
     },
 
     async "ppt.set_shape_style"(args = {}) {
-      const fill = args.fill && args.fill !== "none" ? normaliseColour(args.fill, "fill") : args.fill;
-      const outline = args.outline && args.outline !== "none" ? normaliseColour(args.outline, "outline") : args.outline;
+      const fill = normaliseColour(args.fill, "fill", { none: true });
+      const outline = normaliseColour(args.outline, "outline", { none: true });
+      if (args.outline_weight !== undefined && (!Number.isFinite(Number(args.outline_weight)) || Number(args.outline_weight) <= 0)) {
+        throw new HostError(CODES.INVALID, `outline_weight must be a positive number; got ${JSON.stringify(args.outline_weight)}`);
+      }
+      if (args.transparency !== undefined && !Number.isFinite(Number(args.transparency))) {
+        throw new HostError(CODES.INVALID, `transparency must be a number between 0 and 1; got ${JSON.stringify(args.transparency)}`);
+      }
       return run(async (ctx) => {
-        const slide = await shapesOf(ctx, targetIndex(args));
+        const slideIdx = targetIndex(args);
+        const slide = await shapesOf(ctx, slideIdx);
         const items = await shapesOn(ctx, slide);
         const shape = items.find((s) => s.name === args.shape);
-        if (!shape) throw new HostError(CODES.INVALID, `slide ${(targetIndex(args) ?? 0) + 1} has no shape “${args.shape}”`);
+        if (!shape) throw new HostError(CODES.INVALID, `slide ${(slideIdx ?? 0) + 1} has no shape “${args.shape}”`);
         if (fill === "none") shape.fill.clear();
         else if (fill) shape.fill.setSolidColor(fill);
-        if (typeof args.transparency === "number" && shape.fill) shape.fill.transparency = Math.min(1, Math.max(0, args.transparency));
+        if (args.transparency !== undefined && fill !== "none" && shape.fill) {
+          shape.fill.transparency = Math.min(1, Math.max(0, Number(args.transparency)));
+        }
         if (outline === "none") shape.lineFormat.visible = false;
         else if (outline) {
           shape.lineFormat.visible = true;
           shape.lineFormat.color = outline;
         }
-        if (typeof args.outline_weight === "number") shape.lineFormat.weight = args.outline_weight;
+        if (args.outline_weight !== undefined) shape.lineFormat.weight = Number(args.outline_weight);
         await ctx.sync();
-        return { ok: true, slide: targetIndex(args), shape: args.shape };
+        return { ok: true, slide: slideIdx, shape: args.shape };
       });
     },
 
     async "ppt.format_table_cell"(args = {}) {
+      const row = Number(args.row);
+      const col = Number(args.col);
+      if (!Number.isInteger(row) || row < 0 || !Number.isInteger(col) || col < 0) {
+        throw new HostError(CODES.INVALID, `row and col must be non-negative integers; got (${args.row}, ${args.col})`);
+      }
+      if (args.font_size !== undefined && (!Number.isFinite(Number(args.font_size)) || Number(args.font_size) <= 0)) {
+        throw new HostError(CODES.INVALID, `font_size must be a positive number; got ${JSON.stringify(args.font_size)}`);
+      }
       const fill = args.fill ? normaliseColour(args.fill, "fill") : null;
       const textColor = args.text_color ? normaliseColour(args.text_color, "text_color") : null;
       return run(async (ctx) => {
-        const slide = await shapesOf(ctx, targetIndex(args));
+        const slideIdx = targetIndex(args);
+        const slide = await shapesOf(ctx, slideIdx);
         const items = await shapesOn(ctx, slide);
         const shape = items.find((s) => s.name === args.shape);
-        if (!shape) throw new HostError(CODES.INVALID, `slide ${(targetIndex(args) ?? 0) + 1} has no shape “${args.shape}”`);
+        if (!shape) throw new HostError(CODES.INVALID, `slide ${(slideIdx ?? 0) + 1} has no shape “${args.shape}”`);
+        if (kindOf(shape) !== "table" || typeof shape.getTable !== "function") {
+          throw new HostError(CODES.INVALID, `shape “${args.shape}” on slide ${(slideIdx ?? 0) + 1} is not a table`);
+        }
         const table = shape.getTable();
-        const cell = table.getCellOrNullObject(Number(args.row), Number(args.col));
+        const cell = table.getCellOrNullObject(row, col);
         cell.load("isNullObject");
         await ctx.sync();
-        if (cell.isNullObject) throw new HostError(CODES.BOUNDS, `no table cell at (${args.row}, ${args.col})`);
+        if (cell.isNullObject) throw new HostError(CODES.BOUNDS, `no table cell at (${row}, ${col})`);
         if (args.text !== undefined) cell.text = String(args.text);
-        if (fill) cell.fill.setSolidColor(fill);
-        if (textColor) cell.font.color = textColor;
-        if (typeof args.bold === "boolean") cell.font.bold = args.bold;
-        if (typeof args.font_size === "number") cell.font.size = args.font_size;
+        if (fill) {
+          if (!cell.fill || typeof cell.fill.setSolidColor !== "function") {
+            throw new HostError(CODES.UNSUPPORTED, "setting table cell fill requires PowerPointApi 1.9");
+          }
+          cell.fill.setSolidColor(fill);
+        }
+        if (textColor || typeof args.bold === "boolean" || args.font_size !== undefined) {
+          if (!cell.font) throw new HostError(CODES.UNSUPPORTED, "formatting table cell font requires PowerPointApi 1.9");
+          if (textColor) cell.font.color = textColor;
+          if (typeof args.bold === "boolean") cell.font.bold = args.bold;
+          if (args.font_size !== undefined) cell.font.size = Number(args.font_size);
+        }
         await ctx.sync();
-        return { ok: true, slide: targetIndex(args), shape: args.shape, row: args.row, col: args.col };
+        return { ok: true, slide: slideIdx, shape: args.shape, row, col };
       });
     },
 
     async "ppt.add_callout_card"(args = {}) {
+      if (args.metric === undefined || args.metric === null || String(args.metric).trim() === "") {
+        throw new HostError(CODES.INVALID, "metric is required for add_callout_card");
+      }
+      if (args.label === undefined || args.label === null || String(args.label).trim() === "") {
+        throw new HostError(CODES.INVALID, "label is required for add_callout_card");
+      }
       const left = Number(args.left);
       const top = Number(args.top);
       const width = Number(args.width ?? 210);
       const height = Number(args.height ?? 110);
-      const fill = normaliseColour(args.fill ?? "#F8FAFC", "fill");
-      const accent = normaliseColour(args.accent ?? "#2563EB", "accent");
-      const textColor = args.text_color ? normaliseColour(args.text_color, "text_color") : readableOn(fill);
+      if (![left, top, width, height].every(Number.isFinite) || left < 0 || top < 0 || width < 80 || height < 88) {
+        throw new HostError(CODES.INVALID, "callout card needs finite left/top >= 0, width >= 80, height >= 88");
+      }
+      const fill = normaliseColour(args.fill, "fill") ?? "#F8FAFC";
+      const accent = normaliseColour(args.accent, "accent") ?? "#2563EB";
+      const textColor = normaliseColour(args.text_color, "text_color") ?? readableOn(fill);
+      const slideIdx = targetIndex(args);
 
       const card = await impl["ppt.add_shape"]({
-        slide: args.slide,
+        slide: slideIdx,
         shape: "rounded_rectangle",
         left,
         top,
@@ -1125,7 +1214,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         outline: "#CBD5E1",
       });
       const bar = await impl["ppt.add_shape"]({
-        slide: args.slide,
+        slide: slideIdx,
         shape: "rectangle",
         left: left + 10,
         top: top + 10,
@@ -1135,7 +1224,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         outline: "none",
       });
       const stat = await impl["ppt.add_text_box"]({
-        slide: args.slide,
+        slide: slideIdx,
         text: String(args.metric),
         left: left + 10,
         top: top + 20,
@@ -1147,7 +1236,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         align: "Left",
       });
       const cap = await impl["ppt.add_text_box"]({
-        slide: args.slide,
+        slide: slideIdx,
         text: String(args.label),
         left: left + 10,
         top: top + 64,
@@ -1157,67 +1246,78 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         font_size: 12,
         align: "Left",
       });
-      return { ok: true, slide: targetIndex(args), shapes: [card.shape, bar.shape, stat.shape, cap.shape].filter(Boolean) };
+      const warnings = {};
+      if (card.covers) warnings.covers = card.covers;
+      if (stat.contrast || cap.contrast) warnings.contrast = stat.contrast ?? cap.contrast;
+      return { ok: true, slide: slideIdx, shapes: [card.shape, bar.shape, stat.shape, cap.shape].filter(Boolean), ...warnings };
     },
 
     async "ppt.align_shapes"(args = {}) {
-      const names = Array.isArray(args.shapes) ? args.shapes : [];
-      if (names.length < 2) throw new HostError(CODES.INVALID, "align_shapes needs at least 2 shape names");
+      const MODES = new Set(["left", "right", "center", "top", "bottom", "middle", "distribute_h", "distribute_v"]);
+      const mode = args.mode;
+      if (!MODES.has(mode)) {
+        throw new HostError(CODES.INVALID, `mode must be one of ${[...MODES].join(", ")}; got ${JSON.stringify(mode)}`);
+      }
+      const names = [...new Set((Array.isArray(args.shapes) ? args.shapes : []).map((n) => String(n)).filter(Boolean))];
+      if (names.length < 2) throw new HostError(CODES.INVALID, "align_shapes needs at least 2 distinct shape names");
+      if ((mode === "distribute_h" || mode === "distribute_v") && names.length < 3) {
+        throw new HostError(CODES.INVALID, `${mode} needs at least 3 distinct shapes`);
+      }
       return run(async (ctx) => {
-        const slide = await shapesOf(ctx, targetIndex(args));
+        const slideIdx = targetIndex(args);
+        const slide = await shapesOf(ctx, slideIdx);
         const items = await shapesOn(ctx, slide);
         const found = names.map((name) => {
           const s = items.find((x) => x.name === name);
-          if (!s) throw new HostError(CODES.INVALID, `shape “${name}” not found on slide ${(targetIndex(args) ?? 0) + 1}`);
+          if (!s) throw new HostError(CODES.INVALID, `shape “${name}” not found on slide ${(slideIdx ?? 0) + 1}`);
           const box = rectOf(s);
           if (!box) throw new HostError(CODES.UNSUPPORTED, `cannot read geometry of “${name}”`);
           return { shape: s, box };
         });
 
-        const mode = args.mode;
         if (mode === "left") {
           const ref = Math.min(...found.map((f) => f.box.left));
-          for (const f of found) f.shape.left = ref;
+          for (const f of found) f.shape.left = Math.max(0, ref);
         } else if (mode === "right") {
           const ref = Math.max(...found.map((f) => f.box.left + f.box.width));
-          for (const f of found) f.shape.left = ref - f.box.width;
+          for (const f of found) f.shape.left = Math.max(0, ref - f.box.width);
         } else if (mode === "center") {
           const ref = found.reduce((a, f) => a + f.box.left + f.box.width / 2, 0) / found.length;
-          for (const f of found) f.shape.left = ref - f.box.width / 2;
+          for (const f of found) f.shape.left = Math.max(0, ref - f.box.width / 2);
         } else if (mode === "top") {
           const ref = Math.min(...found.map((f) => f.box.top));
-          for (const f of found) f.shape.top = ref;
+          for (const f of found) f.shape.top = Math.max(0, ref);
         } else if (mode === "bottom") {
           const ref = Math.max(...found.map((f) => f.box.top + f.box.height));
-          for (const f of found) f.shape.top = ref - f.box.height;
+          for (const f of found) f.shape.top = Math.max(0, ref - f.box.height);
         } else if (mode === "middle") {
           const ref = found.reduce((a, f) => a + f.box.top + f.box.height / 2, 0) / found.length;
-          for (const f of found) f.shape.top = ref - f.box.height / 2;
-        } else if (mode === "distribute_h" && found.length >= 3) {
+          for (const f of found) f.shape.top = Math.max(0, ref - f.box.height / 2);
+        } else if (mode === "distribute_h") {
           const sorted = [...found].sort((a, b) => a.box.left - b.box.left);
           const first = sorted[0].box.left;
-          const lastRight = sorted[sorted.length - 1].box.left + sorted[sorted.length - 1].box.width;
+          const lastRight = Math.max(...sorted.map((f) => f.box.left + f.box.width));
           const totalW = sorted.reduce((a, f) => a + f.box.width, 0);
           const gap = (lastRight - first - totalW) / (sorted.length - 1);
           let cursor = first;
           for (const f of sorted) {
-            f.shape.left = cursor;
+            f.shape.left = Math.max(0, cursor);
             cursor += f.box.width + gap;
           }
-        } else if (mode === "distribute_v" && found.length >= 3) {
+        } else if (mode === "distribute_v") {
           const sorted = [...found].sort((a, b) => a.box.top - b.box.top);
           const first = sorted[0].box.top;
-          const lastBottom = sorted[sorted.length - 1].box.top + sorted[sorted.length - 1].box.height;
+          const lastBottom = Math.max(...sorted.map((f) => f.box.top + f.box.height));
           const totalH = sorted.reduce((a, f) => a + f.box.height, 0);
           const gap = (lastBottom - first - totalH) / (sorted.length - 1);
           let cursor = first;
           for (const f of sorted) {
-            f.shape.top = cursor;
+            f.shape.top = Math.max(0, cursor);
             cursor += f.box.height + gap;
           }
         }
         await ctx.sync();
-        return { ok: true, slide: targetIndex(args), mode, aligned: names.length };
+        return { ok: true, slide: slideIdx, mode, aligned: names.length };
       });
     },
 
@@ -1232,6 +1332,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         const denseSlides = [];
         const overlaps = [];
         const placeholders = [];
+        const missingNotes = [];
 
         for (let i = span.from; i <= span.to; i += 1) {
           const slide = slides.items[i];
@@ -1241,25 +1342,37 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           let hasTitle = false;
           const textBoxes = [];
 
-          items.forEach((shape, idx) => {
-            const text = String(texts[idx] ?? "").trim();
-            if (!text) return;
+          for (let idx = 0; idx < items.length; idx += 1) {
+            const shape = items[idx];
+            let text = String(texts[idx] ?? "").trim();
+            if (!text && kindOf(shape) === "table") {
+              const rows = await tableValuesOf(ctx, shape);
+              if (rows) text = rows.flat().map((c) => String(c ?? "").trim()).filter(Boolean).join(" ");
+            }
+            if (!text) continue;
             const wc = text.split(/\s+/).filter(Boolean).length;
             words += wc;
-            if (/title/i.test(shape.name) || idx === 0) hasTitle = true;
-            if (PLACEHOLDER.test(text)) placeholders.push({ slide: i + 1, shape: shape.name, text: clip(text, 60) });
+            if (/^title/i.test(shape.name)) hasTitle = true;
+            if (PLACEHOLDER.test(text)) placeholders.push({ slide: i, slide_number: i + 1, shape: shape.name, text: clip(text, 60) });
             const box = rectOf(shape);
             if (box) textBoxes.push({ name: shape.name, box });
-          });
+          }
 
-          if (!hasTitle) untitled.push(i + 1);
-          if (words > 80) denseSlides.push({ slide: i + 1, words });
+          if (!hasTitle) untitled.push(i);
+          if (words > 80) denseSlides.push({ slide: i, slide_number: i + 1, words });
+          if (!notesMissing && slide.notesSlide) {
+            try {
+              slide.notesSlide.load("body/text");
+              await ctx.sync();
+              if (!String(slide.notesSlide.body?.text ?? "").trim()) missingNotes.push(i);
+            } catch { /* host does not support notesSlide */ }
+          }
 
           for (let a = 0; a < textBoxes.length; a += 1) {
             for (let b = a + 1; b < textBoxes.length; b += 1) {
               const frac = Math.max(coveredFraction(textBoxes[a].box, textBoxes[b].box), coveredFraction(textBoxes[b].box, textBoxes[a].box));
               if (frac >= 0.25) {
-                overlaps.push({ slide: i + 1, shapes: [textBoxes[a].name, textBoxes[b].name], overlap: Math.round(frac * 100) });
+                overlaps.push({ slide: i, slide_number: i + 1, shapes: [textBoxes[a].name, textBoxes[b].name], overlap: Math.round(frac * 100) });
               }
             }
           }
@@ -1271,6 +1384,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           dense_slides: denseSlides,
           overlaps: overlaps.slice(0, 20),
           placeholders: placeholders.slice(0, 20),
+          ...(missingNotes.length ? { missing_notes: missingNotes } : {}),
         };
       });
     },
@@ -1616,14 +1730,23 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
   async function captureInverse(change) {
     const { verb, args } = change;
     if (verb === "ppt.set_shape_text" || verb === "ppt.set_shape_bullets") {
-      const before = await impl["ppt.read_slide"]({ index: args.slide });
-      const shape = before.shapes.find((s) => s.name === args.shape);
-      if (!shape) return null;
-      return { verb: "ppt.set_shape_text", args: { slide: args.slide, shape: args.shape, text: shape.text } };
+      return run(async (ctx) => {
+        const slideIdx = targetIndex(args);
+        const shape = await shapeOn(ctx, slideIdx, args.shape);
+        shape.load("textFrame/textRange/text");
+        await ctx.sync();
+        return { verb: "ppt.set_shape_text", args: { slide: slideIdx, shape: args.shape, text: shape.textFrame.textRange.text ?? "" } };
+      }).catch(() => null);
     }
     if (verb === "ppt.set_notes") {
-      const before = await impl["ppt.read_slide"]({ index: args.slide, include_notes: true });
-      return { verb: "ppt.set_notes", args: { slide: args.slide, text: before.notes ?? "" } };
+      return run(async (ctx) => {
+        const slideIdx = targetIndex(args);
+        const slide = await slideAt(ctx, slideIdx);
+        if (!slide.notesSlide) return null;
+        slide.notesSlide.load("body/text");
+        await ctx.sync();
+        return { verb: "ppt.set_notes", args: { slide: slideIdx, text: slide.notesSlide.body?.text ?? "" } };
+      }).catch(() => null);
     }
     if (verb === "ppt.apply_layout") {
       const before = await run(async (ctx) => {
@@ -1635,7 +1758,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       return before ? { verb: "ppt.apply_layout", args: { slide: args.slide, layout: before } } : null;
     }
     if (verb === "ppt.move_slide") {
-      return { verb: "ppt.move_slide", args: { from: args.to, to: args.from } };
+      return { verb: "ppt.move_slide", args: { from: args.to ?? 0, to: args.from ?? 0 } };
     }
     if (verb === "ppt.arrange_shape") {
       // Where the shape sat in the stacking order, from 0 at the back. Undo re-sends it there
@@ -1656,6 +1779,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       }).catch(() => null);
     }
     if (verb === "ppt.replace_text_everywhere") {
+      if (!args.replace) return null;
       // Describing the inverse must never change the deck: this used to *run* the
       // reverse replacement while "capturing", before the user had approved anything.
       return { verb: "ppt.replace_text_everywhere", args: { query: args.replace, replace: args.query, ...(args.from != null ? { from: args.from } : {}), ...(args.to != null ? { to: args.to } : {}) } };
@@ -1663,15 +1787,18 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
     if (verb === "ppt.format_shape") {
       // The formatting as it is now — that is what undo has to put back.
       return run(async (ctx) => {
-        const shape = await shapeOn(ctx, args.slide, args.shape);
-        shape.load("textFrame/textRange/font/bold,textFrame/textRange/font/italic,textFrame/textRange/font/size,textFrame/textRange/font/color");
+        const slideIdx = targetIndex(args);
+        const shape = await shapeOn(ctx, slideIdx, args.shape);
+        shape.load("textFrame/textRange/font/bold,textFrame/textRange/font/italic,textFrame/textRange/font/size,textFrame/textRange/font/color,textFrame/textRange/paragraphFormat/horizontalAlignment");
         await ctx.sync();
         const font = shape.textFrame.textRange.font;
-        const before = { slide: args.slide, shape: args.shape };
+        const align = shape.textFrame.textRange.paragraphFormat?.horizontalAlignment;
+        const before = { slide: slideIdx, shape: args.shape };
         if (args.bold !== undefined) before.bold = Boolean(font.bold);
         if (args.italic !== undefined) before.italic = Boolean(font.italic);
         if (args.size !== undefined && font.size) before.size = font.size;
         if (args.color !== undefined && font.color) before.color = font.color;
+        if (args.align !== undefined && align) before.align = align;
         return { verb: "ppt.format_shape", args: before };
       }).catch(() => null);
     }
@@ -1732,7 +1859,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       // Speaker notes exist in some versions of PowerPoint's API and not in others;
       // where the Slide class has no notesSlide the verb is not offered at all.
       unavailable: {
-        ...(notesMissing ? { "ppt.set_notes": NO_NOTES } : {}),
+        ...(notesMissing ? { "ppt.set_notes": NO_NOTES, "ppt.read_notes": NO_NOTES } : {}),
         "ppt.hide_slide": NO_HIDE_SLIDE,
       },
       documentId: docIdFrom(documentUrl),
@@ -1772,10 +1899,13 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       // Show the slide itself: a citation of "slide 3" used to do nothing at all.
       if (typeof ctx.presentation.setSelectedSlides === "function") ctx.presentation.setSelectedSlides([slide.id]);
       if (slide && parsed.shape) {
-        slide.shapes.load("items/name");
+        slide.shapes.load("items/id,items/name");
         await ctx.sync();
         const shape = slide.shapes.items.find((s) => s.name === parsed.shape);
-        if (shape) shape.select?.();
+        if (shape) {
+          if (typeof slide.setSelectedShapes === "function" && shape.id) slide.setSelectedShapes([shape.id]);
+          else shape.select?.();
+        }
       }
       await ctx.sync();
     });

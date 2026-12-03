@@ -30,7 +30,8 @@ const AFTER_WRITES = new Set([
   "excel.conditional_format", "excel.data_validation", "excel.autofit", "excel.fill_down", "excel.copy_range", "excel.goal_seek",
   "excel.update_pivot", "excel.sort_pivot", "excel.filter_pivot", "excel.refresh_pivot",
   "excel.set_borders", "excel.set_page_setup", "excel.remove_duplicates", "excel.toggle_table_totals", "excel.set_table_style", "excel.insert_table_column",
-  "word.insert_toc", "word.style_table", "ppt.apply_layout", "ppt.align_shapes",
+  "excel.add_table_row", "excel.delete_table_row",
+  "word.insert_toc", "word.style_table", "ppt.align_shapes",
 ]);
 
 export class Changeset {
@@ -214,7 +215,7 @@ export async function executeOne(adapter, change, { onEvent = () => {} } = {}) {
  * Apply an approved changeset. Partial application is normal and reported.
  * @returns {{applied: object[], failed: object[], skipped: object[], stale: boolean}}
  */
-export async function applyChangeset(adapter, changeset, { onEvent = () => {} } = {}) {
+export async function applyChangeset(adapter, changeset, { onEvent = () => {}, preserveOrder = false } = {}) {
   const version = adapter.version?.() ?? 0;
   if (changeset.documentVersion && version && changeset.documentVersion !== version) {
     return { applied: [], failed: [], skipped: changeset.pending, stale: true };
@@ -223,10 +224,11 @@ export async function applyChangeset(adapter, changeset, { onEvent = () => {} } 
   const applied = [];
   const failed = [];
   const skipped = [];
+  const queue = preserveOrder ? changeset.approved : changeset.ordered();
 
   await adapter.withLock(async () => {
     let halted = false;
-    for (const change of changeset.ordered()) {
+    for (const change of queue) {
       if (halted) {
         change.state = "skipped";
         skipped.push(change);

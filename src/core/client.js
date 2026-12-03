@@ -111,7 +111,19 @@ export function createLlmClient({
   guard = null,
   timeoutMs = 180_000,
   retries = 2,
-  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  sleep = (ms, signal = null) =>
+    new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+      };
+      const timer = setTimeout(() => {
+        signal?.removeEventListener?.("abort", onAbort);
+        resolve();
+      }, ms);
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+    }),
 } = {}) {
   const cfg = () => normalise(settings);
 
@@ -167,12 +179,12 @@ export function createLlmClient({
     const s = cfg();
     const base = assertOrigin(s);
     const url = endpoint(s, CHAT_PATH);
-    const timeout = AbortSignal.timeout(timeoutMs);
-    const combined = signal ? AbortSignal.any([timeout, signal]) : timeout;
     const attempts = 1 + Math.max(0, Number(retries) || 0);
     let last = null;
 
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      const timeout = AbortSignal.timeout(timeoutMs);
+      const combined = signal ? AbortSignal.any([timeout, signal]) : timeout;
       let res;
       try {
         res = await call(url, {
@@ -186,14 +198,14 @@ export function createLlmClient({
         if (signal?.aborted) throw error; // the person pressed Stop: never retry that
         last = asUnreachable(error, base);
         if (attempt === attempts) throw last;
-        await sleep(retryDelay(attempt));
+        await sleep(retryDelay(attempt), signal);
         continue;
       }
       if (res.ok) return res;
       const detail = await readErrorBody(res);
       last = new LlmError(`The server answered ${res.status}.`, { status: res.status, code: codeForStatus(res.status), detail });
       if (!RETRYABLE.has(res.status) || attempt === attempts) throw last;
-      await sleep(retryDelay(attempt, res.headers.get("retry-after")));
+      await sleep(retryDelay(attempt, res.headers.get("retry-after")), signal);
     }
     throw last ?? new LlmError("The request failed.", { status: 0, code: "UPSTREAM" });
   }

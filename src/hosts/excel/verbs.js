@@ -188,6 +188,7 @@ def("excel", "append_rows", {
 def("excel", "fill_down", {
   risk: RISK.OVERWRITE,
   reversible: true,
+  requires: { set: "ExcelApi", version: "1.9" },
   description: "Fill a range downwards from its first row (the classic 'copy this formula down').",
   parameters: {
     sheet: { ...S.sheet, description: "Required." },
@@ -217,6 +218,7 @@ def("excel", "append_columns", {
 def("excel", "move_range", {
   risk: RISK.STRUCTURAL,
   reversible: false,
+  requires: { set: "ExcelApi", version: "1.9" },
   description: "Move a range's values and formulas to another range, clearing the source.",
   parameters: {
     sheet: { ...S.sheet, description: "Source sheet." },
@@ -244,6 +246,7 @@ def("excel", "clear_range", {
 def("excel", "copy_range", {
   risk: RISK.OVERWRITE,
   reversible: true,
+  requires: { set: "ExcelApi", version: "1.9" },
   description: "Copy a range to another range (values and formulas).",
   parameters: {
     sheet: { ...S.sheet, description: "Source sheet." },
@@ -319,6 +322,7 @@ def("excel", "hide_columns", {
 def("excel", "merge_cells", {
   risk: RISK.STRUCTURAL,
   reversible: true,
+  requires: { set: "ExcelApi", version: "1.2" },
   description: "Merge a range into one cell. Only the top-left value survives.",
   parameters: { sheet: S.sheet, address: { ...S.address, description: "Required." } },
   required: ["address"],
@@ -328,6 +332,7 @@ def("excel", "merge_cells", {
 def("excel", "unmerge_cells", {
   risk: RISK.STRUCTURAL,
   reversible: false,
+  requires: { set: "ExcelApi", version: "1.2" },
   description: "Split merged cells apart. Cannot be merged back exactly, so cannot be undone.",
   parameters: { sheet: S.sheet, address: { ...S.address, description: "Required." } },
   required: ["address"],
@@ -396,6 +401,7 @@ def("excel", "delete_sheet", {
 def("excel", "duplicate_sheet", {
   risk: RISK.ADDITIVE,
   reversible: true,
+  requires: { set: "ExcelApi", version: "1.7" },
   description: "Duplicate a worksheet — the safe way to build a scenario.",
   parameters: { sheet: { ...S.sheet, description: "Source." }, new_name: { type: "string" } },
   required: ["sheet", "new_name"],
@@ -509,9 +515,10 @@ def("excel", "sort_range", {
 def("excel", "freeze_panes", {
   risk: RISK.OVERWRITE,
   reversible: true,
+  requires: { set: "ExcelApi", version: "1.7" },
   description: "Freeze rows/columns at a cell, or unfreeze the sheet.",
   parameters: { sheet: S.sheet, address: S.address, freeze: { type: "boolean" } },
-  preview: (a) => (a.freeze ? `Freeze panes at ${a.address ?? "A1"}` : "Unfreeze panes"),
+  preview: (a) => (a.freeze !== false ? `Freeze panes at ${a.address ?? "A2"}` : "Unfreeze panes"),
 });
 
 def("excel", "set_named_range", {
@@ -527,6 +534,7 @@ def("excel", "set_named_range", {
 def("excel", "protect_sheet", {
   risk: RISK.STRUCTURAL,
   reversible: true,
+  requires: { set: "ExcelApi", version: "1.2" },
   description: "Protect or unprotect a sheet.",
   parameters: { sheet: S.sheet, protect: { type: "boolean" } },
   preview: (a) => (a.protect === false ? "Unprotect sheet" : "Protect sheet"),
@@ -1094,6 +1102,7 @@ def("excel", "group_columns", {
 
 def("excel", "inspect_formulas", {
   risk: RISK.READ,
+  requires: { set: "ExcelApi", version: "1.4" },
   description:
     "One-shot formula audit of a sheet or range: reports formula errors (#REF!, #DIV/0!, etc.), hardcoded numeric constants embedded inside formula columns, volatile functions (INDIRECT, OFFSET, NOW, TODAY, RAND), external references, and inconsistent formula patterns in one call.",
   parameters: {
@@ -1105,6 +1114,7 @@ def("excel", "inspect_formulas", {
 
 def("excel", "summarize_column", {
   risk: RISK.READ,
+  requires: { set: "ExcelApi", version: "1.4" },
   description:
     "One-shot statistical profile of one or more columns in a range: count, non-empty, missing, unique count, plus numeric min/max/mean/median/stdev/p25/p75 and top categorical frequencies — computed locally without dumping hundreds of raw rows into chat.",
   parameters: {
@@ -1150,7 +1160,7 @@ def("excel", "toggle_table_totals", {
 def("excel", "set_table_style", {
   risk: RISK.OVERWRITE,
   reversible: false,
-  requires: { set: "ExcelApi", version: "1.2" },
+  requires: { set: "ExcelApi", version: "1.3" },
   description: "Style an existing Excel Table: built-in style name (e.g. 'TableStyleMedium2', 'TableStyleLight9'), banded rows/columns, and filter dropdown visibility.",
   parameters: {
     sheet: S.sheet,

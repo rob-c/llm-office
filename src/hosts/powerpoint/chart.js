@@ -18,9 +18,10 @@ const short = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}…
 /** 1234567 → "1.2M": axis and data labels have little room. */
 export function compact(n) {
   const a = Math.abs(n);
-  if (a >= 1e9) return `${round(n / 1e9)}B`.replace(/(\.\d)\d+/, "$1");
+  if (a >= 1e9) return `${(n / 1e9).toFixed(1).replace(/\.0$/, "")}B`;
   if (a >= 1e6) return `${(n / 1e6).toFixed(1).replace(/\.0$/, "")}M`;
   if (a >= 1e4) return `${(n / 1e3).toFixed(1).replace(/\.0$/, "")}k`;
+  if (a > 0 && a < 0.01) return String(Number(n.toPrecision(3)));
   return String(round(n));
 }
 
@@ -32,7 +33,10 @@ export function niceTicks(lo, hi, count = 5) {
   const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= raw);
   const first = Math.floor(lo / step) * step;
   const ticks = [];
-  for (let v = first; v < hi + step - 1e-9; v += step) ticks.push(round(v));
+  for (let v = first; v <= hi + step * (1 - 1e-9); v += step) {
+    const clean = Math.abs(v) < step * 1e-9 ? 0 : Number(v.toPrecision(10));
+    ticks.push(clean);
+  }
   return ticks;
 }
 
@@ -65,7 +69,8 @@ export function chartSpec(args = {}) {
  */
 export function chartSvg(spec, { width = 640, height = 360, palette = DEFAULT_PALETTE, ink = "#1F2933", paper = "#FFFFFF" } = {}) {
   const { type, categories, series, title } = spec;
-  const colour = (i) => palette[i % palette.length];
+  const colours = Array.isArray(palette) && palette.length ? palette : DEFAULT_PALETTE;
+  const colour = (i) => colours[i % colours.length];
   const font = `font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif"`;
   const out = [`<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`, `<rect width="${width}" height="${height}" fill="${paper}"/>`];
   let top = 16;
@@ -91,7 +96,7 @@ export function chartSvg(spec, { width = 640, height = 360, palette = DEFAULT_PA
     const total = values.reduce((a, b) => a + b, 0);
     const cx = width / 2;
     const cy = top + (height - top - legendH - 12) / 2;
-    const r = Math.min(width / 2 - 24, (height - top - legendH - 12) / 2 - 4);
+    const r = Math.max(1, Math.min(width / 2 - 24, (height - top - legendH - 12) / 2 - 4));
     let angle = -Math.PI / 2;
     values.forEach((v, i) => {
       if (v <= 0) return;
@@ -118,8 +123,14 @@ export function chartSvg(spec, { width = 640, height = 360, palette = DEFAULT_PA
   const hi = type === "line" ? Math.max(...all) : Math.max(0, ...all);
   const ticks = niceTicks(lo, hi);
   const [min, max] = [ticks[0], ticks[ticks.length - 1]];
-  const labelW = horizontal ? Math.min(140, Math.max(...categories.map((c) => c.length)) * 6.5 + 12) : Math.max(...ticks.map((t) => compact(t).length)) * 7 + 14;
-  const plot = { x: 16 + labelW, y: top + 8, w: width - 32 - labelW, h: height - top - legendH - (horizontal ? 34 : 44) };
+  const rawLabelW = horizontal ? Math.min(140, Math.max(...categories.map((c) => c.length)) * 6.5 + 12) : Math.max(...ticks.map((t) => compact(t).length)) * 7 + 14;
+  const labelW = Math.min(rawLabelW, Math.max(24, width * 0.45));
+  const plot = {
+    x: 16 + labelW,
+    y: top + 8,
+    w: Math.max(40, width - 32 - labelW),
+    h: Math.max(40, height - top - legendH - (horizontal ? 34 : 44)),
+  };
   const scale = (v) => (v - min) / (max - min || 1);
   const muted = "#8894A3";
 
@@ -168,8 +179,16 @@ export function chartSvg(spec, { width = 640, height = 360, palette = DEFAULT_PA
     // With one series and room for it, say the numbers: a slide is read from a distance.
     if (series.length === 1 && categories.length <= 12) {
       series[0].values.forEach((v, i) => {
-        if (horizontal) out.push(`<text x="${round(plot.x + Math.max(zero, scale(v)) * plot.w + 5)}" y="${round(plot.y + band * (i + 0.5) + 4)}" ${font} font-size="11" fill="${ink}">${esc(compact(v))}</text>`);
-        else out.push(`<text x="${round(plot.x + band * (i + 0.5))}" y="${round(plot.y + plot.h - Math.max(zero, scale(v)) * plot.h - 5)}" text-anchor="middle" ${font} font-size="11" fill="${ink}">${esc(compact(v))}</text>`);
+        if (horizontal) {
+          const endX = plot.x + scale(v) * plot.w;
+          const x = v < 0 ? round(endX - 5) : round(endX + 5);
+          const anchor = v < 0 ? ` text-anchor="end"` : "";
+          out.push(`<text x="${x}" y="${round(plot.y + band * (i + 0.5) + 4)}"${anchor} ${font} font-size="11" fill="${ink}">${esc(compact(v))}</text>`);
+        } else {
+          const endY = plot.y + plot.h - scale(v) * plot.h;
+          const y = v < 0 ? round(endY + 13) : round(endY - 5);
+          out.push(`<text x="${round(plot.x + band * (i + 0.5))}" y="${y}" text-anchor="middle" ${font} font-size="11" fill="${ink}">${esc(compact(v))}</text>`);
+        }
       });
     }
   }
@@ -183,14 +202,14 @@ export function chartSvg(spec, { width = 640, height = 360, palette = DEFAULT_PA
  */
 export async function rasterize(specOrSvg, widthOrLook = 640, height = 360, scale = 2) {
   if (typeof document === "undefined") throw new Error("drawing a chart needs a browser");
-  if (typeof specOrSvg !== "object" || !specOrSvg?.categories) {
-    throw new Error("rasterize expects a chartSpec object");
+  if (typeof specOrSvg !== "object" || !Array.isArray(specOrSvg?.categories) || !specOrSvg.categories.length || !Array.isArray(specOrSvg?.series) || !specOrSvg.series.length) {
+    throw new Error("rasterize expects a valid chartSpec object with non-empty categories and series");
   }
   const spec = specOrSvg;
-  const look = typeof widthOrLook === "object" ? widthOrLook : { width: widthOrLook, height };
-  const width = look.width ?? 640;
-  const h = look.height ?? 360;
-  const palette = look.palette ?? DEFAULT_PALETTE;
+  const look = typeof widthOrLook === "object" && widthOrLook !== null ? widthOrLook : { width: widthOrLook, height };
+  const width = Math.max(120, Number(look.width ?? 640));
+  const h = Math.max(100, Number(look.height ?? 360));
+  const palette = Array.isArray(look.palette) && look.palette.length ? look.palette : DEFAULT_PALETTE;
   const ink = look.ink ?? "#1F2933";
   const paper = look.paper ?? "#FFFFFF";
   const colour = (i) => palette[i % palette.length];
@@ -200,6 +219,7 @@ export async function rasterize(specOrSvg, widthOrLook = 640, height = 360, scal
   canvas.width = width * scale;
   canvas.height = h * scale;
   const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("canvas 2D context is unavailable");
   ctx.scale(scale, scale);
 
   ctx.fillStyle = paper;
@@ -233,24 +253,31 @@ export async function rasterize(specOrSvg, widthOrLook = 640, height = 360, scal
   }
 
   if (type === "pie") {
-    const values = series[0].values;
+    const values = series[0]?.values ?? [];
     const total = values.reduce((a, b) => a + b, 0);
+    if (!(total > 0)) throw new Error("a pie chart needs at least one value above zero");
     const cx = width / 2;
     const cy = top + (h - top - legendH - 12) / 2;
-    const r = Math.min(width / 2 - 24, (h - top - legendH - 12) / 2 - 4);
+    const r = Math.max(1, Math.min(width / 2 - 24, (h - top - legendH - 12) / 2 - 4));
     let angle = -Math.PI / 2;
     values.forEach((v, i) => {
       if (v <= 0) return;
       const sweep = (v / total) * Math.PI * 2;
       ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.arc(cx, cy, r, angle, angle + sweep);
-      ctx.closePath();
-      ctx.fillStyle = colour(i);
-      ctx.fill();
-      ctx.strokeStyle = paper;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
+      if (sweep >= Math.PI * 2 - 1e-9) {
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.fillStyle = colour(i);
+        ctx.fill();
+      } else {
+        ctx.moveTo(cx, cy);
+        ctx.arc(cx, cy, r, angle, angle + sweep);
+        ctx.closePath();
+        ctx.fillStyle = colour(i);
+        ctx.fill();
+        ctx.strokeStyle = paper;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
       if (v / total >= 0.06) {
         const mid = angle + sweep / 2;
         ctx.fillStyle = "#FFFFFF";
@@ -263,14 +290,21 @@ export async function rasterize(specOrSvg, widthOrLook = 640, height = 360, scal
     return canvas.toDataURL("image/png").replace(/^data:image\/png;base64,/, "");
   }
 
-  const all = series.flatMap((s) => s.values);
+  const all = series.flatMap((s) => s.values ?? []);
+  if (!all.length) throw new Error("chart series contains no values");
   const horizontal = type === "bar";
   const lo = type === "line" ? Math.min(...all) : Math.min(0, ...all);
   const hi = type === "line" ? Math.max(...all) : Math.max(0, ...all);
   const ticks = niceTicks(lo, hi);
   const [min, max] = [ticks[0], ticks[ticks.length - 1]];
-  const labelW = horizontal ? Math.min(140, Math.max(...categories.map((c) => c.length)) * 6.5 + 12) : Math.max(...ticks.map((t) => compact(t).length)) * 7 + 14;
-  const plot = { x: 16 + labelW, y: top + 8, w: width - 32 - labelW, h: h - top - legendH - (horizontal ? 34 : 44) };
+  const rawLabelW = horizontal ? Math.min(140, Math.max(...categories.map((c) => c.length)) * 6.5 + 12) : Math.max(...ticks.map((t) => compact(t).length)) * 7 + 14;
+  const labelW = Math.min(rawLabelW, Math.max(24, width * 0.45));
+  const plot = {
+    x: 16 + labelW,
+    y: top + 8,
+    w: Math.max(40, width - 32 - labelW),
+    h: Math.max(40, h - top - legendH - (horizontal ? 34 : 44)),
+  };
   const scaleV = (v) => (v - min) / (max - min || 1);
   const muted = "#8894A3";
 
@@ -352,11 +386,13 @@ export async function rasterize(specOrSvg, widthOrLook = 640, height = 360, scal
       ctx.fillStyle = ink;
       series[0].values.forEach((v, i) => {
         if (horizontal) {
-          ctx.textAlign = "left";
-          ctx.fillText(compact(v), plot.x + Math.max(zero, scaleV(v)) * plot.w + 5, plot.y + band * (i + 0.5) + 4);
+          const endX = plot.x + scaleV(v) * plot.w;
+          ctx.textAlign = v < 0 ? "right" : "left";
+          ctx.fillText(compact(v), v < 0 ? endX - 5 : endX + 5, plot.y + band * (i + 0.5) + 4);
         } else {
+          const endY = plot.y + plot.h - scaleV(v) * plot.h;
           ctx.textAlign = "center";
-          ctx.fillText(compact(v), plot.x + band * (i + 0.5), plot.y + plot.h - Math.max(zero, scaleV(v)) * plot.h - 5);
+          ctx.fillText(compact(v), plot.x + band * (i + 0.5), v < 0 ? endY + 13 : endY - 5);
         }
       });
     }

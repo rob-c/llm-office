@@ -23,6 +23,7 @@ const TRACKED_EDITS = new Set([
   "word.insert_list", "word.insert_table", "word.set_table_cell", "word.add_table_row", "word.delete_table_row",
   "word.insert_ooxml", "word.insert_hyperlink", "word.insert_page_break", "word.insert_toc", "word.insert_field",
   "word.insert_image", "word.apply_style", "word.delete_range",
+  "word.format_paragraph", "word.insert_heading", "word.insert_section_break", "word.add_footnote", "word.style_table",
 ]);
 
 // The catalogue's names → Word.FieldType, Word.PaperSize and the PageSetup margin properties.
@@ -293,20 +294,19 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       return run(async (ctx) => {
         const sel = ctx.document.getSelection();
         sel.load(["text", "style"]);
-        // Which paragraph the selection starts in: Office.js has no index, so the first
-        // selected paragraph is found among the body's by its text.
-        const first = sel.paragraphs.getFirst();
-        first.load("text");
+        const first = sel.paragraphs.getFirstOrNullObject ? sel.paragraphs.getFirstOrNullObject() : sel.paragraphs.getFirst();
+        first.load(sel.paragraphs.getFirstOrNullObject ? ["isNullObject", "text"] : "text");
         const all = ctx.document.body.paragraphs;
         all.load("items/text");
         await ctx.sync();
         const text = clip(sel.text ?? "", LIMITS.selectionChars);
-        const index = Math.max(0, all.items.findIndex((p) => p.text === first.text));
+        const firstText = first && !first.isNullObject ? first.text : null;
+        const index = firstText != null ? Math.max(0, all.items.findIndex((p) => p.text === firstText)) : 0;
         return {
           text,
           style: sel.style ?? "Normal",
           paragraph: index,
-          anchor: wordAnchor(index, first.text ?? text),
+          anchor: wordAnchor(index, firstText ?? text),
           truncated: (sel.text ?? "").length > LIMITS.selectionChars,
         };
       });
@@ -340,14 +340,14 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         const all = ctx.document.body.paragraphs;
         all.load("items/text");
         await ctx.sync();
-        // Where each comment sits: the paragraph its range starts in, found by text.
         const places = comments.items.map((c) => {
           try {
-            const para = c.getRange().paragraphs.getFirst();
-            para.load("text");
+            const pCol = c.getRange().paragraphs;
+            const para = pCol.getFirstOrNullObject ? pCol.getFirstOrNullObject() : pCol.getFirst();
+            para.load(pCol.getFirstOrNullObject ? ["isNullObject", "text"] : "text");
             return para;
           } catch {
-            return null; // a build (or the fake) without Comment.getRange
+            return null;
           }
         });
         await ctx.sync().catch(() => {});
@@ -356,7 +356,8 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
           if (!args.include_resolved && c.resolved) return;
           let on = null;
           try {
-            on = places[i]?.text ?? null;
+            const p = places[i];
+            on = p && !p.isNullObject ? p.text ?? null : null;
           } catch { /* not loaded */ }
           const index = on === null ? -1 : all.items.findIndex((p) => p.text === on);
           out.push({
@@ -409,7 +410,11 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
           // its heading style). Create a fresh Normal paragraph first, then replace it so
           // the inserted OOXML lands cleanly on its own paragraph(s).
           const anchor = ctx.document.body.insertParagraph("", "End");
-          anchor.style = "Normal";
+          try {
+            anchor.styleBuiltIn = "Normal";
+          } catch {
+            anchor.style = "Normal";
+          }
           await ctx.sync();
           anchor.insertOoxml(xml, "Replace");
           await ctx.sync();
@@ -794,7 +799,8 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     async "word.set_table_cell"(args = {}) {
       // Checked before Office sees anything: a colour Word would refuse is the model's typo,
       // and the message says the shape to use (fill is cell shading, not a font colour).
-      const fill = hexColour(args.fill, "fill");
+      const clearFill = args.fill === "";
+      const fill = clearFill ? "" : hexColour(args.fill, "fill");
       const textColor = hexColour(args.text_color, "text_color");
       const formatting = fill !== undefined || textColor !== undefined || args.bold !== undefined;
       return run(async (ctx) => {
@@ -1059,7 +1065,15 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     // ── power-user & audit verbs beyond standard Office add-ins
 
     async "word.format_paragraph"(args = {}) {
+      const ALIGNS = { left: "Left", center: "Centered", centered: "Centered", right: "Right", justify: "Justified", justified: "Justified" };
       const color = args.color ? normaliseColour(args.color, "color") : null;
+      let align = null;
+      if (args.align !== undefined && args.align !== null && String(args.align).trim() !== "") {
+        align = ALIGNS[String(args.align).trim().toLowerCase()];
+        if (!align) throw new HostError(CODES.INVALID, `unknown alignment “${args.align}”; use Left, Centered, Right, or Justified`);
+      }
+      const hasHighlight = args.highlight !== undefined && args.highlight !== null && String(args.highlight).trim() !== "";
+      const highlightValue = hasHighlight ? (/^none$/i.test(String(args.highlight).trim()) ? null : String(args.highlight).trim()) : undefined;
       return run(async (ctx) => {
         let target;
         if (args.target === "selection") {
@@ -1076,14 +1090,24 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         if (typeof args.italic === "boolean") font.italic = args.italic;
         if (typeof args.underline === "boolean") font.underline = args.underline ? "Single" : "None";
         if (args.font) font.name = String(args.font);
-        if (typeof args.size === "number") font.size = args.size;
+        if (typeof args.size === "number" && Number.isFinite(args.size)) font.size = args.size;
         if (color) font.color = color;
-        if (args.highlight) font.highlightColor = String(args.highlight);
-        if (args.target !== "selection") {
-          if (args.align) target.alignment = args.align;
-          if (typeof args.space_before === "number") target.spaceBefore = args.space_before;
-          if (typeof args.space_after === "number") target.spaceAfter = args.space_after;
-          if (typeof args.line_spacing === "number") target.lineSpacing = args.line_spacing;
+        if (highlightValue !== undefined) font.highlightColor = highlightValue;
+        const hasParaProps = align || typeof args.space_before === "number" || typeof args.space_after === "number" || typeof args.line_spacing === "number";
+        if (hasParaProps) {
+          let paras = [target];
+          if (args.target === "selection") {
+            const pCol = target.paragraphs;
+            pCol.load("items");
+            await ctx.sync();
+            paras = pCol.items ?? [];
+          }
+          for (const p of paras) {
+            if (align) p.alignment = align;
+            if (typeof args.space_before === "number" && Number.isFinite(args.space_before)) p.spaceBefore = args.space_before;
+            if (typeof args.space_after === "number" && Number.isFinite(args.space_after)) p.spaceAfter = args.space_after;
+            if (typeof args.line_spacing === "number" && Number.isFinite(args.line_spacing)) p.lineSpacing = args.line_spacing;
+          }
         }
         await ctx.sync();
         return { ok: true, target: args.target === "selection" ? "selection" : `¶${args.index ?? 0}` };
@@ -1091,44 +1115,58 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     },
 
     async "word.insert_heading"(args = {}) {
-      const level = Math.max(1, Math.min(6, Number(args.level ?? 1)));
+      const rawLevel = args.level ?? 1;
+      const level = Number(rawLevel);
+      if (!Number.isInteger(level) || level < 1 || level > 6) {
+        throw new HostError(CODES.INVALID, `heading level must be an integer 1..6, got ${JSON.stringify(rawLevel)}`);
+      }
+      const text = String(args.text ?? "");
       const styleName = `Heading ${level}`;
       return run(async (ctx) => {
         const loc = args.location ?? "end";
         let para;
         if (loc === "start") {
-          para = ctx.document.body.insertParagraph(String(args.text), "Start");
+          para = ctx.document.body.insertParagraph(text, "Start");
         } else if (loc === "after_selection") {
-          para = ctx.document.getSelection().insertParagraph(String(args.text), "After");
+          para = ctx.document.getSelection().insertParagraph(text, "After");
         } else if (loc === "before_paragraph" || loc === "after_paragraph") {
           const paragraphs = ctx.document.body.paragraphs;
           paragraphs.load("items");
           await ctx.sync();
           const anchor = paragraphs.items[args.index ?? 0];
           if (!anchor) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index ?? 0}`);
-          para = anchor.insertParagraph(String(args.text), loc === "before_paragraph" ? "Before" : "After");
+          para = anchor.insertParagraph(text, loc === "before_paragraph" ? "Before" : "After");
         } else {
-          para = ctx.document.body.insertParagraph(String(args.text), "End");
+          para = ctx.document.body.insertParagraph(text, "End");
         }
-        para.style = styleName;
+        try {
+          para.styleBuiltIn = `Heading${level}`;
+        } catch {
+          para.style = styleName;
+        }
         await ctx.sync();
-        return { ok: true, heading: styleName, text: clip(args.text, 80) };
+        return { ok: true, heading: styleName, text: clip(text, 80) };
       });
     },
 
     async "word.insert_section_break"(args = {}) {
+      const kind = String(args.kind ?? "next_page").toLowerCase();
+      if (kind !== "next_page" && kind !== "continuous") {
+        throw new HostError(CODES.INVALID, `section break kind must be next_page or continuous, got “${args.kind}”`);
+      }
       return run(async (ctx) => {
-        const type = args.kind === "continuous" ? "Continuous" : "Next";
-        ctx.document.body.insertBreak(type === "Continuous" ? "SectionContinuous" : "SectionNext", "End");
+        ctx.document.body.insertBreak(kind === "continuous" ? "SectionContinuous" : "SectionNext", "End");
         await ctx.sync();
-        return { ok: true, kind: args.kind ?? "next_page" };
+        return { ok: true, kind };
       });
     },
 
     async "word.add_footnote"(args = {}) {
+      const text = String(args.text ?? "");
       return run(async (ctx) => {
         let range;
-        if (Number.isInteger(args.index)) {
+        if (args.index !== undefined && args.index !== null) {
+          if (!Number.isInteger(args.index) || args.index < 0) throw new HostError(CODES.INVALID, `paragraph index must be a non-negative integer, got ${JSON.stringify(args.index)}`);
           const paragraphs = ctx.document.body.paragraphs;
           paragraphs.load("items");
           await ctx.sync();
@@ -1141,9 +1179,9 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         if (typeof range.insertFootnote !== "function") {
           throw new HostError(CODES.UNSUPPORTED, "footnotes require WordApi 1.5");
         }
-        range.insertFootnote(String(args.text));
+        range.insertFootnote(text);
         await ctx.sync();
-        return { ok: true, text: clip(args.text, 80) };
+        return { ok: true, text: clip(text, 80) };
       });
     },
 
@@ -1162,9 +1200,11 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     async "word.add_bookmark"(args = {}) {
       const name = String(args.name ?? "").replace(/[^A-Za-z0-9_]/g, "_");
       if (!name || !/^[A-Za-z]/.test(name)) throw new HostError(CODES.INVALID, "bookmark name must start with a letter and contain letters, numbers or underscores");
+      if (name.length > 40) throw new HostError(CODES.INVALID, `bookmark name “${name}” is longer than Word's 40-character limit`);
       return run(async (ctx) => {
         let range;
-        if (Number.isInteger(args.index)) {
+        if (args.index !== undefined && args.index !== null) {
+          if (!Number.isInteger(args.index) || args.index < 0) throw new HostError(CODES.INVALID, `paragraph index must be a non-negative integer, got ${JSON.stringify(args.index)}`);
           const paragraphs = ctx.document.body.paragraphs;
           paragraphs.load("items");
           await ctx.sync();
@@ -1173,6 +1213,9 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
           range = p.getRange("Whole");
         } else {
           range = ctx.document.getSelection();
+        }
+        if (typeof range.insertBookmark !== "function") {
+          throw new HostError(CODES.UNSUPPORTED, "bookmarks require WordApi 1.4");
         }
         range.insertBookmark(name);
         await ctx.sync();
@@ -1203,17 +1246,21 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         const tableRows = table.rows;
         tableRows.load("items");
         await ctx.sync();
-        for (let r = 0; r < tableRows.items.length; r += 1) {
-          const cells = tableRows.items[r].cells;
+        const cellCollections = tableRows.items.map((row) => {
+          const cells = row.cells;
           cells.load("items");
-          await ctx.sync();
+          return cells;
+        });
+        await ctx.sync();
+        for (let r = 0; r < cellCollections.length; r += 1) {
           const isHeader = r === 0;
           const isBanded = !isHeader && r % 2 === 0;
-          for (const cell of cells.items) {
+          for (const cell of cellCollections[r].items) {
             if (isHeader) {
               if (headerFill) cell.shadingColor = headerFill;
               if (headerTextColor) cell.body.font.color = headerTextColor;
-              if (args.header_bold !== false && (headerFill || headerTextColor || args.header_bold === true)) cell.body.font.bold = true;
+              if (args.header_bold === false) cell.body.font.bold = false;
+              else if (headerFill || headerTextColor || args.header_bold === true) cell.body.font.bold = true;
             } else {
               if (bandFill && isBanded) cell.shadingColor = bandFill;
               if (textColor) cell.body.font.color = textColor;
@@ -1265,6 +1312,30 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
           }
         });
 
+        let openComments = null;
+        try {
+          const commentCol = ctx.document.body.getComments ? ctx.document.body.getComments() : ctx.document.getComments?.();
+          if (commentCol) {
+            commentCol.load("items/resolved");
+            await ctx.sync();
+            openComments = (commentCol.items ?? []).filter((c) => !c.resolved).length;
+          }
+        } catch {
+          openComments = null;
+        }
+
+        let trackedChanges = null;
+        try {
+          const tcCol = ctx.document.body.getTrackedChanges?.();
+          if (tcCol) {
+            tcCol.load("items");
+            await ctx.sync();
+            trackedChanges = (tcCol.items ?? []).length;
+          }
+        } catch {
+          trackedChanges = null;
+        }
+
         return {
           paragraphs: paragraphs.items.length,
           words,
@@ -1272,6 +1343,8 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
           heading_skips: headingSkips.slice(0, 20),
           placeholders: placeholders.slice(0, 20),
           long_sentences: longSentences,
+          ...(openComments !== null ? { open_comments: openComments } : {}),
+          ...(trackedChanges !== null ? { pending_tracked_changes: trackedChanges } : {}),
         };
       });
     },
@@ -1297,12 +1370,13 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
   async function selectionParagraph(ctx) {
     const sel = ctx.document.getSelection();
     sel.load("text");
-    const first = sel.paragraphs.getFirst();
-    first.load("text");
+    const first = sel.paragraphs.getFirstOrNullObject ? sel.paragraphs.getFirstOrNullObject() : sel.paragraphs.getFirst();
+    first.load(sel.paragraphs.getFirstOrNullObject ? ["isNullObject", "text"] : "text");
     const all = ctx.document.body.paragraphs;
     all.load("items/text");
     await ctx.sync();
-    const index = all.items.findIndex((p) => p.text === first.text);
+    const firstText = first && !first.isNullObject ? first.text : null;
+    const index = firstText != null ? all.items.findIndex((p) => p.text === firstText) : 0;
     return { index: Math.max(0, index), selected: String(sel.text ?? "").length > 0 };
   }
 
@@ -1462,14 +1536,13 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       return out ? { verb: "word.replace_selection", args: { text: out } } : null;
     }
     if (verb === "word.search_replace") {
-      // Replacing A→B is undone by replacing B→A, which is only safe for the *one*
-      // occurrence we replaced: the all=true form is refused by the catalogue instead.
-      return { verb: "word.search_replace", args: { query: args.replace, replace: args.query, all: args.all ?? false } };
+      // Replacing A→B is undone by replacing B→A only when B is non-empty and only a
+      // single occurrence was replaced (all=true or empty replace cannot be safely inverted).
+      if (!args.replace || args.all) return null;
+      return { verb: "word.search_replace", args: { query: args.replace, replace: args.query, all: false } };
     }
     if (verb === "word.set_style_format") {
-      // The style's font as it is now, for whichever of the five settings the change
-      // touches: undo is the same verb with those values. A setting the style inherits
-      // (Word reports null) is left alone — there is nothing of its own to put back.
+      const HEX = /^#[0-9A-Fa-f]{6}$/;
       const was = await run(async (ctx) => {
         const style = await styleNamed(ctx, args.style);
         const font = style.font;
@@ -1479,12 +1552,12 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       }).catch(() => null);
       if (!was) return null;
       const back = { style: args.style };
-      if (args.color !== undefined && was.color) back.color = was.color;
+      if (args.color !== undefined && typeof was.color === "string" && HEX.test(was.color)) back.color = was.color;
       if (args.size !== undefined && was.size) back.size = was.size;
       if (args.bold !== undefined && was.bold !== null) back.bold = was.bold;
       if (args.italic !== undefined && was.italic !== null) back.italic = was.italic;
       if (args.font !== undefined && was.font) back.font = was.font;
-      return { verb: "word.set_style_format", args: back };
+      return Object.keys(back).length > 1 ? { verb: "word.set_style_format", args: back } : null;
     }
     if (verb === "word.apply_style") {
       const previous = await run(async (ctx) => {
@@ -1545,9 +1618,13 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         };
       });
       if (!was || was.text === undefined) return null;
+      const HEX = /^#[0-9A-Fa-f]{6}$/;
       const back = { table: args.table, row: args.row, col: args.col, text: was.text };
-      if (args.fill !== undefined && was.shading !== undefined) back.fill = was.shading;
-      if (args.text_color !== undefined && was.colour !== null) back.text_color = was.colour;
+      if (args.fill !== undefined) {
+        if (typeof was.shading === "string" && HEX.test(was.shading)) back.fill = was.shading;
+        else back.fill = "";
+      }
+      if (args.text_color !== undefined && typeof was.colour === "string" && HEX.test(was.colour)) back.text_color = was.colour;
       if (args.bold !== undefined && was.bold !== undefined) back.bold = was.bold;
       return { verb: "word.set_table_cell", args: back };
     }

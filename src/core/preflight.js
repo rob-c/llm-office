@@ -17,11 +17,21 @@ export function preflight({ changes = [], facts = {} } = {}) {
   const live = changes.filter((change) => change && change.state !== "skipped");
   const valid = [];
   const stale = [];
+  // Clone mutable facts so creations earlier in the same batch (e.g. add_sheet followed by
+  // write_range on that new sheet, or add_slide followed by add_callout_card) validate cleanly.
+  const virtual = {
+    sheets: Array.isArray(facts.sheets) ? [...facts.sheets] : null,
+    paragraphs: typeof facts.paragraphs === "number" ? facts.paragraphs : null,
+    slides: typeof facts.slides === "number" ? facts.slides : null,
+  };
 
   for (const change of live) {
-    const problem = checkChange(change, facts);
+    const problem = checkChange(change, virtual);
     if (problem) stale.push({ id: change.id, preview: change.preview, verb: change.verb, reason: problem });
-    else valid.push(change);
+    else {
+      valid.push(change);
+      advanceVirtual(change, virtual);
+    }
   }
 
   const reason = stale.length
@@ -34,6 +44,30 @@ export function preflight({ changes = [], facts = {} } = {}) {
   return { valid, stale, reason };
 }
 
+function advanceVirtual(change, virtual) {
+  const args = change?.args ?? {};
+  if (virtual.sheets) {
+    if (change.verb === "excel.add_sheet" && args.name) virtual.sheets.push(args.name);
+    else if (change.verb === "excel.duplicate_sheet" && args.new_name) virtual.sheets.push(args.new_name);
+    else if (change.verb === "excel.rename_sheet" && args.sheet && args.new_name) {
+      const idx = virtual.sheets.indexOf(args.sheet);
+      if (idx !== -1) virtual.sheets[idx] = args.new_name;
+    } else if (change.verb === "excel.delete_sheet" && args.sheet) {
+      const idx = virtual.sheets.indexOf(args.sheet);
+      if (idx !== -1) virtual.sheets.splice(idx, 1);
+    }
+  }
+  if (typeof virtual.paragraphs === "number") {
+    if (change.verb === "word.insert_paragraph" || change.verb === "word.insert_heading" || change.verb === "word.insert_text" || change.verb === "word.insert_ooxml") {
+      virtual.paragraphs += 1;
+    }
+  }
+  if (typeof virtual.slides === "number") {
+    if (change.verb === "ppt.add_slide" || change.verb === "ppt.duplicate_slide") virtual.slides += 1;
+    else if (change.verb === "ppt.delete_slide") virtual.slides = Math.max(0, virtual.slides - 1);
+  }
+}
+
 function checkChange(change, facts) {
   const args = change?.args ?? {};
   const host = String(change?.verb ?? "").split(".")[0];
@@ -41,17 +75,17 @@ function checkChange(change, facts) {
   if (host === "excel") {
     if (!Array.isArray(facts.sheets) || !facts.sheets.length) return null; // nothing to check against
 
-    // Creation is checked *first*: it has no `sheet` argument, and the sheet it must
-    // not collide with may have been created while the review was open.
-    if (change.verb === "excel.add_sheet" || change.verb === "excel.duplicate_sheet") {
-      const target = change.verb === "excel.add_sheet" ? args.name : args.new_name;
-      if (target && facts.sheets.includes(target)) return `a sheet called “${target}” already exists`;
+    if (change.verb === "excel.add_sheet") {
+      if (args.name && facts.sheets.includes(args.name)) return `a sheet called “${args.name}” already exists`;
+      return null;
+    }
+    if (change.verb === "excel.duplicate_sheet") {
+      if (args.sheet && !facts.sheets.includes(args.sheet)) return `sheet “${args.sheet}” is gone`;
+      if (args.new_name && facts.sheets.includes(args.new_name)) return `a sheet called “${args.new_name}” already exists`;
       return null;
     }
 
-    // Every sheet the change names has to still be there: a copy into a sheet that was
-    // deleted while the review was open fails at Apply, which is what this check is for.
-    const named = [args.sheet, args.dest_sheet].filter((name) => typeof name === "string" && name);
+    const named = [args.sheet, args.dest_sheet, args.target_sheet].filter((name) => typeof name === "string" && name);
     const gone = named.find((name) => !facts.sheets.includes(name));
     if (gone) return `sheet “${gone}” is gone`;
     return null;
@@ -67,6 +101,11 @@ function checkChange(change, facts) {
 
   if (host === "ppt") {
     if (typeof facts.slides !== "number") return null;
+    if (change.verb === "ppt.move_slide") {
+      if (typeof args.from === "number" && args.from >= facts.slides) return `there is no slide ${args.from + 1} any more (${facts.slides} slides)`;
+      if (typeof args.to === "number" && args.to >= facts.slides) return `there is no slide ${args.to + 1} any more (${facts.slides} slides)`;
+      return null;
+    }
     const index = typeof args.slide === "number" ? args.slide : typeof args.index === "number" ? args.index : null;
     if (index != null && index >= facts.slides) return `there is no slide ${index + 1} any more (${facts.slides} slides)`;
     return null;

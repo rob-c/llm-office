@@ -138,7 +138,7 @@ const RULES = [
  * OOXML rules, which are the ways *they* can be made to fetch something.
  */
 const RULES_FOR = {
-  excel: RULES,
+  excel: RULES.filter((rule) => !rule.hosts || rule.hosts.includes("excel")),
   word: RULES.filter((rule) => !rule.hosts || rule.hosts.includes("word")),
   powerpoint: RULES.filter((rule) => !rule.hosts || rule.hosts.includes("powerpoint")),
 };

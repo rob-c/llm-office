@@ -35,10 +35,12 @@ export function classifyChunk(chunk) {
     events.push({ type: "thinking", text: reasoning });
   }
   if (typeof delta.content === "string" && delta.content) events.push({ type: "text", text: delta.content });
-  for (const call of delta.tool_calls || []) {
+  const toolCalls = delta.tool_calls || [];
+  for (let i = 0; i < toolCalls.length; i += 1) {
+    const call = toolCalls[i];
     events.push({
       type: "tool_call_delta",
-      index: call.index ?? 0,
+      index: call.index ?? i,
       id: call.id,
       name: call.function?.name,
       args: call.function?.arguments ?? "",
@@ -82,18 +84,101 @@ export async function* streamEvents(response) {
     return;
   }
 
-  if (!type.includes("text/event-stream") || !response.body) {
-    // A buffered answer, or a server that ignored `stream: true`.
-    const text = await response.text();
-    const body = text.trim().startsWith("data:") ? text.replace(/^data:\s*/gm, "") : text;
-    let chunk = null;
+  // Split inline `<think>...</think>` blocks emitted inside delta.content by local servers
+  // (Ollama, llama.cpp, LM Studio) into `thinking` events so they render in the trace drawer.
+  let inThink = false;
+  let thinkCarry = "";
+  function* splitThink(text) {
+    let buf = thinkCarry + text;
+    thinkCarry = "";
+    while (buf.length) {
+      if (!inThink) {
+        const open = buf.indexOf("<think>");
+        if (open !== -1) {
+          if (open > 0) yield { type: "text", text: buf.slice(0, open) };
+          inThink = true;
+          buf = buf.slice(open + 7);
+          continue;
+        }
+        const partial = buf.match(/<(?:t(?:h(?:i(?:n(?:k)?)?)?)?)?$/);
+        if (partial && partial[0].length >= 1) {
+          const cut = buf.length - partial[0].length;
+          if (cut > 0) yield { type: "text", text: buf.slice(0, cut) };
+          thinkCarry = partial[0];
+          break;
+        }
+        yield { type: "text", text: buf };
+        break;
+      } else {
+        const close = buf.indexOf("</think>");
+        if (close !== -1) {
+          if (close > 0) yield { type: "thinking", text: buf.slice(0, close) };
+          inThink = false;
+          buf = buf.slice(close + 8);
+          continue;
+        }
+        const partial = buf.match(/<(?:\/(?:t(?:h(?:i(?:n(?:k)?)?)?)?)?)?$/);
+        if (partial && partial[0].length >= 1) {
+          const cut = buf.length - partial[0].length;
+          if (cut > 0) yield { type: "thinking", text: buf.slice(0, cut) };
+          thinkCarry = partial[0];
+          break;
+        }
+        yield { type: "thinking", text: buf };
+        break;
+      }
+    }
+  }
+  function* flushThink() {
+    if (!thinkCarry) return;
+    const tail = thinkCarry;
+    thinkCarry = "";
+    yield { type: inThink ? "thinking" : "text", text: tail };
+  }
+  function* emitChunk(chunk) {
+    for (const ev of classifyChunk(chunk)) {
+      if (ev.type === "text") yield* splitThink(ev.text);
+      else yield ev;
+    }
+  }
+  function* parseFrame(frame) {
+    const data = frame
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart())
+      .join("\n");
+    if (!data) return false;
+    if (data.trim() === DONE) return true;
+    let chunk;
     try {
-      chunk = JSON.parse(body);
+      chunk = JSON.parse(data);
     } catch {
-      yield { type: "error", message: `Could not read the response: ${body.slice(0, 200)}` };
+      return false;
+    }
+    yield* emitChunk(chunk);
+    return false;
+  }
+
+  if (!type.includes("text/event-stream") || !response.body) {
+    // A buffered JSON answer, or multi-frame SSE sent without an event-stream header.
+    const text = await response.text();
+    if (text.trimStart().startsWith("data:")) {
+      for (const frame of text.split(/\r?\n\r?\n/)) {
+        const ended = yield* parseFrame(frame);
+        if (ended) break;
+      }
+      yield* flushThink();
       return;
     }
-    for (const event of classifyChunk(chunk)) yield event;
+    let chunk = null;
+    try {
+      chunk = JSON.parse(text);
+    } catch {
+      yield { type: "error", message: `Could not read the response: ${text.slice(0, 200)}` };
+      return;
+    }
+    yield* emitChunk(chunk);
+    yield* flushThink();
     return;
   }
 
@@ -102,27 +187,23 @@ export async function* streamEvents(response) {
   let buffer = "";
   for (;;) {
     const { done, value } = await reader.read();
-    if (done) break;
+    if (done) {
+      buffer += decoder.decode();
+      if (buffer.trim()) yield* parseFrame(buffer);
+      yield* flushThink();
+      break;
+    }
     buffer += decoder.decode(value, { stream: true });
     // Frames end at a blank line; \r\n tolerated. The tail is a partial frame and stays
     // in the buffer until the next read completes it.
     const frames = buffer.split(/\r?\n\r?\n/);
     buffer = frames.pop() ?? "";
     for (const frame of frames) {
-      const data = frame
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).trimStart())
-        .join("\n");
-      if (!data) continue; // a keep-alive comment, or an `event:` line with no data
-      if (data.trim() === DONE) return;
-      let chunk;
-      try {
-        chunk = JSON.parse(data);
-      } catch {
-        continue;
+      const ended = yield* parseFrame(frame);
+      if (ended) {
+        yield* flushThink();
+        return;
       }
-      for (const event of classifyChunk(chunk)) yield event;
     }
   }
 }

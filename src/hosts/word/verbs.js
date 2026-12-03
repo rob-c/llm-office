@@ -105,6 +105,7 @@ def("word", "read_tables", {
 def("word", "insert_hyperlink", {
   risk: RISK.ADDITIVE,
   reversible: false,
+  requires: { set: "WordApi", version: "1.3" },
   description: "Insert a hyperlink at the end of the document.",
   parameters: { text: { type: "string" }, url: { type: "string" } },
   required: ["text", "url"],
@@ -122,7 +123,7 @@ def("word", "insert_toc", {
   risk: RISK.ADDITIVE,
   reversible: false,
   requires: { set: "WordApi", version: "1.5" },
-  description: "Insert a table of contents at the end of the document, using the document's heading styles.",
+  description: "Insert a table of contents at the start of the document, using the document's heading styles.",
   parameters: { include_page_numbers: { type: "boolean", description: "Default true." } },
   preview: (a) => `Insert a table of contents${a.include_page_numbers === false ? " (no page numbers)" : ""}`,
 });
@@ -198,7 +199,7 @@ def("word", "search_replace", {
 def("word", "apply_style", {
   risk: RISK.OVERWRITE,
   reversible: true,
-  requires: { set: "WordApi", version: "1.5" },
+  requires: { set: "WordApi", version: "1.1" },
   description:
     "Apply a named style. Set target to 'paragraph' and give its zero-based index when the user named a paragraph; use 'selection' only when they selected text.",
   parameters: {
@@ -565,7 +566,7 @@ def("word", "style_table", {
   risk: RISK.OVERWRITE,
   reversible: false,
   requires: { set: "WordApi", version: "1.3" },
-  description: "Bulk-style an entire Word table in one call: header row fill/text/bold, alternating row shading (zebra banding), body text colour, and alignment.",
+  description: "Bulk-style an entire Word table in one call: header row fill/text/bold, alternating row shading (zebra banding), and body text colour.",
   parameters: {
     table: S.index,
     header_fill: { type: "string", description: "Header background colour (#RRGGBB)." },
