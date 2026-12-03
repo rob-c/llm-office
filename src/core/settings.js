@@ -30,10 +30,43 @@ export const DEFAULTS = Object.freeze({
   toolsEnabled: true,
   /** Let a tool write into the document without asking again. Off unless chosen. */
   allowWrites: false,
+  /** Optional saved model-server profiles (stored inside this same single key). */
+  profiles: [],
 });
 
 /** The fields that are strings, so normalise() can be exhaustive rather than clever. */
 const STRING_FIELDS = ["baseUrl", "model", "apiKey", "username", "password", "headerName", "headerValue"];
+
+/** Normalise one saved server profile, dropping any unknown keys. */
+function normaliseProfile(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const baseUrl = normaliseBaseUrl(raw.baseUrl);
+  const model = String(raw.model ?? "").trim();
+  const name = String(raw.name ?? "").trim() || model || baseUrl;
+  if (!baseUrl && !model) return null;
+  const id = String(raw.id ?? "").trim() || `p_${Math.abs(hashText(`${name}|${baseUrl}|${model}`)).toString(36)}`;
+  return {
+    id,
+    name: name.slice(0, 60),
+    baseUrl,
+    model,
+    authKind: AUTH_KINDS.includes(raw.authKind) ? raw.authKind : DEFAULTS.authKind,
+    apiKey: String(raw.apiKey ?? "").trim(),
+    username: String(raw.username ?? "").trim(),
+    password: String(raw.password ?? "").trim(),
+    headerName: String(raw.headerName ?? "").trim(),
+    headerValue: String(raw.headerValue ?? "").trim(),
+  };
+}
+
+function hashText(text) {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i += 1) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
 
 /**
  * A base URL the way the rest of the code wants it: no trailing slash, and no
@@ -63,6 +96,18 @@ export function normalise(settings) {
   out.authKind = AUTH_KINDS.includes(settings?.authKind) ? settings.authKind : DEFAULTS.authKind;
   out.toolsEnabled = settings?.toolsEnabled === undefined ? DEFAULTS.toolsEnabled : Boolean(settings.toolsEnabled);
   out.allowWrites = Boolean(settings?.allowWrites);
+  const seen = new Set();
+  const profiles = [];
+  if (Array.isArray(settings?.profiles)) {
+    for (const raw of settings.profiles) {
+      const p = normaliseProfile(raw);
+      if (!p || seen.has(p.id)) continue;
+      seen.add(p.id);
+      profiles.push(p);
+      if (profiles.length >= 12) break;
+    }
+  }
+  out.profiles = profiles;
   return out;
 }
 
@@ -226,5 +271,60 @@ export function endpoint(settings, path) {
 export function redact(settings) {
   const s = normalise(settings);
   const secret = (value) => (value ? "••••" : "");
-  return { ...s, apiKey: secret(s.apiKey), password: secret(s.password), headerValue: secret(s.headerValue) };
+  return {
+    ...s,
+    apiKey: secret(s.apiKey),
+    password: secret(s.password),
+    headerValue: secret(s.headerValue),
+    profiles: s.profiles.map((p) => ({
+      ...p,
+      apiKey: secret(p.apiKey),
+      password: secret(p.password),
+      headerValue: secret(p.headerValue),
+    })),
+  };
+}
+
+/** Save or update the current connection as a named profile inside the same settings object. */
+export function upsertProfile(settings, name = "") {
+  const s = normalise(settings);
+  const label = String(name ?? "").trim() || `${s.model || "server"} (${originOf(s.baseUrl) || "local"})`;
+  const entry = normaliseProfile({
+    name: label,
+    baseUrl: s.baseUrl,
+    model: s.model,
+    authKind: s.authKind,
+    apiKey: s.apiKey,
+    username: s.username,
+    password: s.password,
+    headerName: s.headerName,
+    headerValue: s.headerValue,
+  });
+  if (!entry) return s;
+  const rest = s.profiles.filter((p) => p.id !== entry.id && p.name.toLowerCase() !== entry.name.toLowerCase());
+  return normalise({ ...s, profiles: [entry, ...rest].slice(0, 12) });
+}
+
+/** Switch active connection fields to a saved profile without touching tool permissions. */
+export function applyProfile(settings, profileId) {
+  const s = normalise(settings);
+  const hit = s.profiles.find((p) => p.id === profileId);
+  if (!hit) return s;
+  return normalise({
+    ...s,
+    baseUrl: hit.baseUrl,
+    model: hit.model,
+    authKind: hit.authKind,
+    apiKey: hit.apiKey,
+    username: hit.username,
+    password: hit.password,
+    headerName: hit.headerName,
+    headerValue: hit.headerValue,
+  });
+}
+
+/** Remove a saved profile by id. */
+export function deleteProfile(settings, profileId) {
+  const s = normalise(settings);
+  return normalise({ ...s, profiles: s.profiles.filter((p) => p.id !== profileId) });
 }

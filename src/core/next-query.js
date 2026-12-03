@@ -1,0 +1,406 @@
+// Mid-workflow next-query engine: turn-n follow-up suggestions, inline ghost-text
+// query completion, and the `/` slash-command palette for bundled Office skills.
+//
+// Everything here is pure JS and runs locally with zero extra API calls. When a model
+// appends an optional `<next_steps>` block to its reply, we strip it from the visible
+// markdown and merge those domain-specific follow-ups ahead of deterministic workflow
+// transitions derived from the tools just executed on this document.
+
+const NEXT_STEPS_BLOCK = /<next_steps>\s*([\s\S]*?)\s*<\/next_steps>\s*$/i;
+const NEXT_STEPS_OPEN = /<next_steps>[\s\S]*$/i;
+
+function clip(text, max = 140) {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean;
+}
+
+function shortLabel(prompt) {
+  const clean = String(prompt ?? "").replace(/^[/•\-*\d.)\s]+/, "").trim();
+  if (!clean) return "";
+  const firstClause = clean.split(/[,.;:–—]/)[0].trim();
+  const words = firstClause.split(/\s+/);
+  if (words.length <= 5 && firstClause.length <= 32) return firstClause;
+  return words.slice(0, 4).join(" ").replace(/[,:;]+$/, "");
+}
+
+function normaliseKey(text) {
+  return String(text ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+/**
+ * Strip a partial or complete trailing `<next_steps>` tag while streaming so raw tags
+ * never flicker into the visible assistant bubble.
+ */
+export function stripStreamingNextSteps(text) {
+  const raw = String(text ?? "");
+  const idx = raw.search(/<next_steps\b/i);
+  if (idx !== -1) return raw.slice(0, idx).trimEnd();
+  // Also hide an incomplete opening tag at the very tail, e.g. "<next_st".
+  const partial = raw.match(/<(?:n(?:e(?:x(?:t(?:_(?:s(?:t(?:e(?:p(?:s)?)?)?)?)?)?)?)?)?)?$/i);
+  if (partial && partial[0].length >= 2) return raw.slice(0, raw.length - partial[0].length);
+  return raw;
+}
+
+/**
+ * Extract an optional trailing `<next_steps>` block from a finished assistant message.
+ * Accepts either a JSON string array or newline-separated bullets.
+ */
+export function parseNextSteps(text) {
+  const raw = String(text ?? "");
+  const match = NEXT_STEPS_BLOCK.exec(raw);
+  if (!match) {
+    return { cleanText: raw.replace(NEXT_STEPS_OPEN, "").trimEnd(), suggestions: [] };
+  }
+  const cleanText = raw.slice(0, match.index).trimEnd();
+  const inner = match[1].trim();
+  let items = [];
+  if (inner.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(inner);
+      if (Array.isArray(parsed)) items = parsed.map((x) => (typeof x === "string" ? x : x?.prompt ?? x?.text ?? ""));
+    } catch {
+      /* fall back to line parsing */
+    }
+  }
+  if (!items.length) {
+    items = inner
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, "").replace(/^["'`]|["'`]$/g, "").trim())
+      .filter(Boolean);
+  }
+  const suggestions = [];
+  const seen = new Set();
+  for (const rawItem of items) {
+    const prompt = clip(rawItem, 140);
+    const key = normaliseKey(prompt);
+    if (!prompt || prompt.length < 6 || seen.has(key)) continue;
+    seen.add(key);
+    suggestions.push({ label: shortLabel(prompt), prompt, source: "model" });
+    if (suggestions.length >= 3) break;
+  }
+  return { cleanText, suggestions };
+}
+
+function lastActionOf(actions, names) {
+  const set = new Set(names);
+  for (let i = actions.length - 1; i >= 0; i -= 1) {
+    if (set.has(actions[i]?.name)) return actions[i];
+  }
+  return null;
+}
+
+function targetRef(action) {
+  const a = action?.args ?? {};
+  const sheet = a.sheet ? String(a.sheet) : "";
+  const addr = a.address ? String(a.address) : a.source ? String(a.source) : "";
+  if (sheet && addr) return `${sheet}!${addr}`;
+  return addr || sheet || "";
+}
+
+function workflowSuggestions({ host, actions = [], selection = null, turnCount = 0 }) {
+  const names = new Set(actions.map((a) => a?.name).filter(Boolean));
+  const out = [];
+  const add = (label, prompt, source = "workflow") => out.push({ label, prompt, source });
+
+  if (host === "excel") {
+    const wrote = lastActionOf(actions, ["excel.write_range", "excel.write_formulas", "excel.append_rows"]);
+    const profiled = lastActionOf(actions, ["excel.summarize_column"]);
+    const audited = lastActionOf(actions, ["excel.inspect_formulas", "excel.find_errors", "excel.trace"]);
+    const charted = lastActionOf(actions, ["excel.create_chart", "excel.configure_chart"]);
+    const tabled = lastActionOf(actions, ["excel.create_table", "excel.insert_table_column"]);
+    const pivoted = lastActionOf(actions, ["excel.create_pivot", "excel.update_pivot"]);
+    const read = lastActionOf(actions, ["excel.read_range", "excel.read_table", "excel.get_selection", "excel.snapshot"]);
+
+    if (audited) {
+      const ref = targetRef(audited);
+      add("Fix flagged errors", `Fix the formula errors and issues just found${ref ? ` on ${ref}` : ""} and explain each root cause`);
+      add("Color-code inputs", `Apply blue font to hardcoded inputs and black to formulas${ref ? ` in ${ref}` : ""}`);
+      add("Profile data", `Summarize and profile every column${audited.args?.sheet ? ` on ${audited.args.sheet}` : ""}`);
+    } else if (wrote) {
+      const ref = targetRef(wrote);
+      const sheet = wrote.args?.sheet ? ` on ${wrote.args.sheet}` : "";
+      if (!charted) add("Add chart", `Create a clean chart visualizing ${ref || "this table"}${sheet}`);
+      if (!names.has("excel.set_borders") && !names.has("excel.format_range")) {
+        add("Format & borders", `Style ${ref || "this range"} with bold headers, number formats, autofit columns, and accounting borders`);
+      }
+      add("Audit formulas", `Inspect formulas and check for errors${sheet}`);
+      add("Profile columns", `Summarize column statistics (min, median, mean, stdev, missing)${sheet}`);
+    } else if (profiled) {
+      const sheet = profiled.args?.sheet ? ` on ${profiled.args.sheet}` : "";
+      add("Flag outliers", `Highlight outliers and top/bottom 10% values with conditional formatting${sheet}`);
+      add("Build KPI summary", `Create a clean KPI summary table and chart${sheet}`);
+      add("Audit formulas", `Check formulas and hardcoded overrides${sheet}`);
+    } else if (tabled) {
+      const tbl = tabled.args?.table ? ` ${tabled.args.table}` : "";
+      add("Add totals row", `Turn on the totals row and apply clean banded styling to table${tbl}`);
+      add("Create pivot table", `Build a pivot table summarizing table${tbl}`);
+      add("Add chart", `Create a chart from table${tbl}`);
+    } else if (pivoted) {
+      add("Add slicer", "Add an interactive slicer for this pivot table");
+      add("Chart pivot", "Create a chart visualizing the pivot summary");
+      add("Prep for print", "Configure landscape fit-to-1-page print layout for this sheet");
+    } else if (charted) {
+      const sheet = charted.args?.sheet ? ` on ${charted.args.sheet}` : "";
+      add("Expand dashboard", `Add KPI callouts and arrange a polished executive dashboard${sheet}`);
+      add("Prep for print", `Set landscape fit-to-1-page print layout with gridlines off${sheet}`);
+      add("Audit formulas", `Run a formula audit to verify every number behind the chart`);
+    } else if (read || turnCount > 0) {
+      const ref = selection?.label || targetRef(read);
+      add("Profile data", `Profile every column${ref ? ` in ${ref}` : ""} with min, median, mean, stdev, and missing counts`);
+      add("Audit formulas", `Inspect formulas${ref ? ` in ${ref}` : ""} for errors, volatile functions, and hardcoded numbers`);
+      add("Summarize & chart", `Build a summary table with live formulas and a chart${ref ? ` from ${ref}` : ""}`);
+    } else {
+      const sel = selection?.label;
+      add("Profile sheet", sel ? `Profile the selected range ${sel} and highlight anomalies` : "Profile every column on the active sheet with key statistics", "starter");
+      add("Audit formulas", "Inspect formulas on this sheet for errors, volatile functions, and hardcoded values", "starter");
+      add("Build summary", sel ? `Summarize ${sel} with live formulas, formatting, and a chart` : "Summarize the active sheet into a formatted KPI table and chart", "starter");
+    }
+  } else if (host === "word") {
+    const audited = lastActionOf(actions, ["word.document_audit"]);
+    const edited = lastActionOf(actions, ["word.insert_paragraph", "word.replace_paragraph", "word.insert_heading", "word.insert_ooxml"]);
+    const tabled = lastActionOf(actions, ["word.insert_table", "word.style_table"]);
+    const reviewed = lastActionOf(actions, ["word.list_tracked_changes", "word.list_comments"]);
+
+    if (audited) {
+      add("Tighten prose", "Tighten the flagged long sentences and replace any TODO placeholders");
+      add("Executive summary", "Insert a concise 3-bullet executive summary at the top of the document");
+      add("Polish headings", "Apply cohesive heading styles and consistent paragraph spacing throughout");
+    } else if (tabled) {
+      add("Style table", "Apply header shading, clean borders, and readable column widths to the table");
+      add("Add takeaways", "Add a brief key-takeaways paragraph right below the table");
+      add("Audit document", "Run a full document audit for structure, long sentences, and placeholders");
+    } else if (reviewed) {
+      add("Summarize review", "Summarize all open comments and tracked changes grouped by section");
+      add("Draft replies", "Draft concise responses for each open comment");
+    } else if (edited || turnCount > 0) {
+      add("Audit document", "Run a document audit to check heading hierarchy, long sentences, and placeholders");
+      add("Redline copy-edit", "Turn on Track Changes and copy-edit for clarity and conciseness");
+      add("Add summary", "Add an executive summary section at the top of the document");
+    } else {
+      const sel = selection?.label;
+      add("Audit document", "Run a full document audit for structure, long sentences, and TODO placeholders", "starter");
+      add("Polish prose", sel ? `Copy-edit the selected text (${sel}) for clarity and flow` : "Improve clarity and conciseness while preserving my tone", "starter");
+      add("Review redlines", "Summarize all open comments and tracked changes in this document", "starter");
+    }
+  } else if (host === "powerpoint") {
+    const audited = lastActionOf(actions, ["ppt.deck_audit"]);
+    const built = lastActionOf(actions, ["ppt.add_slide", "ppt.add_callout_card", "ppt.add_chart", "ppt.add_shape", "ppt.add_table"]);
+
+    if (audited) {
+      add("Fix layout issues", "Fix overlapping shapes, align elements cleanly, and trim overly dense slides");
+      add("Add speaker notes", "Write concise 3-bullet presenter speaker notes for every slide missing them");
+      add("Polish typography", "Standardize fonts, visual hierarchy, and callout card styling across the deck");
+    } else if (built || turnCount > 0) {
+      add("Audit deck", "Run a deck audit to check for overlapping shapes, dense slides, and missing speaker notes");
+      add("Align shapes", "Align and evenly distribute shapes on the current slide");
+      add("Add speaker notes", "Add concise presenter speaker notes to the slides we just updated");
+    } else {
+      add("Audit deck", "Run a full deck audit for layout overlaps, text density, and missing speaker notes", "starter");
+      add("Add KPI slide", "Add an executive KPI summary slide with 3 styled callout cards", "starter");
+      add("Speaker notes", "Write crisp 3-bullet speaker notes for slides that currently have none", "starter");
+    }
+  } else {
+    add("Summarize", "Summarize the key points concisely", "starter");
+    add("Next steps", "Suggest concrete next steps with priorities", "starter");
+  }
+
+  return out;
+}
+
+/**
+ * Produce up to 3–4 context-aware next-query chips for the user at turn n.
+ * Model-emitted follow-ups come first, topped up with workflow transitions.
+ */
+export function suggestNextQueries({
+  host = null,
+  actions = [],
+  pendingCount = 0,
+  modelSuggestions = [],
+  selection = null,
+  lastUserPrompt = "",
+  turnCount = 0,
+  limit = 3,
+} = {}) {
+  const merged = [];
+  const seen = new Set();
+  const lastKey = normaliseKey(lastUserPrompt);
+
+  const push = (item) => {
+    const prompt = clip(item?.prompt, 140);
+    const key = normaliseKey(prompt);
+    if (!prompt || !key || key === lastKey || seen.has(key)) return;
+    seen.add(key);
+    merged.push({
+      label: item.label ? clip(item.label, 34) : shortLabel(prompt),
+      prompt,
+      source: item.source ?? "workflow",
+    });
+  };
+
+  for (const s of modelSuggestions ?? []) push({ ...s, source: "model" });
+  if (pendingCount > 0 && merged.length < limit) {
+    push({
+      label: "Explain queued diff",
+      prompt: "Walk me through the queued changes and any risks before I apply them",
+      source: "workflow",
+    });
+  }
+  for (const s of workflowSuggestions({ host, actions, selection, turnCount })) {
+    if (merged.length >= limit) break;
+    push(s);
+  }
+  return merged.slice(0, limit);
+}
+
+const SHORT_CMD = {
+  "excel-dashboard-builder": "dashboard",
+  "excel-data-cleanup": "cleanup",
+  "excel-data-profiler": "profile",
+  "excel-formula-debug": "debug",
+  "excel-model-audit": "audit",
+  "excel-scenario": "scenario",
+  "excel-sensitivity-table": "sensitivity",
+  "excel-to-word-report": "report",
+  "word-academic-polish": "polish",
+  "word-plain-english": "plain",
+  "word-redline-summary": "redline",
+  "ppt-deck-outline": "outline",
+  "ppt-speaker-notes": "notes",
+  "ppt-visual-polish": "visual-polish",
+};
+
+/** Build the `/` command palette entries from bundled host skills + quick built-in commands. */
+export function slashCommandsFor(host, skills = []) {
+  const out = [];
+  const seen = new Set();
+  for (const skill of skills ?? []) {
+    const slug = SHORT_CMD[skill.name] ?? String(skill.name ?? "").replace(/^(excel|word|ppt)-/, "");
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    out.push({
+      command: `/${slug}`,
+      skill: skill.name,
+      title: skill.name.replace(/-/g, " "),
+      description: clip(skill.description || `Run the ${skill.name} playbook`, 84),
+      prompt: `Load and follow the ${skill.name} skill for this document.`,
+    });
+  }
+  if (host === "word" && !seen.has("doc-audit")) {
+    out.unshift({
+      command: "/doc-audit",
+      skill: null,
+      title: "Document audit",
+      description: "Check headings, long sentences, passive phrasing, and TODO placeholders",
+      prompt: "Run a full word.document_audit and list the highest-impact improvements.",
+    });
+  }
+  if (host === "powerpoint" && !seen.has("deck-audit")) {
+    out.unshift({
+      command: "/deck-audit",
+      skill: null,
+      title: "Deck audit",
+      description: "Check overlapping shapes, dense slides, and missing speaker notes",
+      prompt: "Run ppt.deck_audit across the presentation and prioritize layout and notes fixes.",
+    });
+  }
+  return out;
+}
+
+/** Detect an active `/command` token at the start of the composer. */
+export function slashAtCaret(text, caret) {
+  const raw = String(text ?? "");
+  const pos = Number.isInteger(caret) ? caret : raw.length;
+  const before = raw.slice(0, pos);
+  const match = /^\/([a-z0-9-]*)$/i.exec(before);
+  if (!match) return null;
+  return { start: 0, end: pos, query: match[1].toLowerCase() };
+}
+
+/** Filter slash commands by query substring. */
+export function filterSlashCommands(commands, query = "", limit = 8) {
+  const q = String(query ?? "").trim().toLowerCase();
+  const list = Array.isArray(commands) ? commands : [];
+  if (!q) return list.slice(0, limit);
+  const scored = list
+    .map((cmd) => {
+      const c = cmd.command.slice(1).toLowerCase();
+      const hay = `${c} ${cmd.title} ${cmd.description}`.toLowerCase();
+      if (!hay.includes(q)) return null;
+      const rank = c.startsWith(q) ? 0 : cmd.title.toLowerCase().startsWith(q) ? 1 : 2;
+      return { cmd, rank };
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.rank - b.rank || a.cmd.command.localeCompare(b.cmd.command));
+  return scored.slice(0, limit).map((x) => x.cmd);
+}
+
+/**
+ * Compute inline ghost-text query completion for the composer.
+ * - When the composer is empty at turn n (>0) and suggestions exist, offer the #1 next step.
+ * - When typing a `/command`, offer the top matching slash command.
+ * - When typing free text (>=2 chars, single line), prefix-match against turn-n suggestions,
+ *   recent prompt history, and slash-command prompts.
+ */
+export function completeQuery({
+  draft = "",
+  suggestions = [],
+  slashCommands = [],
+  history = [],
+  turnCount = 0,
+} = {}) {
+  const raw = String(draft ?? "");
+  if (raw.includes("\n")) return null;
+
+  // Empty composer on turn n+: propose the #1 predicted follow-up right in ghost text.
+  if (!raw) {
+    if (turnCount > 0 && suggestions.length) {
+      const top = suggestions[0];
+      return { full: top.prompt, suffix: top.prompt, source: top.source ?? "workflow" };
+    }
+    return null;
+  }
+
+  // Slash command completion.
+  if (raw.startsWith("/") && !raw.includes(" ")) {
+    const q = raw.slice(1).toLowerCase();
+    const match = filterSlashCommands(slashCommands, q, 1)[0];
+    if (match && match.command.toLowerCase().startsWith(raw.toLowerCase()) && match.command.length > raw.length) {
+      return {
+        full: match.prompt,
+        suffix: match.command.slice(raw.length),
+        command: match.command,
+        source: "slash",
+      };
+    }
+    return null;
+  }
+
+  if (raw.length < 2) return null;
+  const lower = raw.toLowerCase();
+
+  const candidates = [
+    ...suggestions.map((s) => ({ text: s.prompt, source: s.source ?? "workflow" })),
+    ...[...history].reverse().map((text) => ({ text: String(text ?? ""), source: "history" })),
+    ...slashCommands.map((c) => ({ text: c.prompt, source: "skill" })),
+  ];
+
+  for (const cand of candidates) {
+    const full = String(cand.text ?? "").trim();
+    if (!full || full.length <= raw.length) continue;
+    if (full.toLowerCase().startsWith(lower)) {
+      return {
+        full: raw + full.slice(raw.length),
+        suffix: full.slice(raw.length),
+        source: cand.source,
+      };
+    }
+  }
+  return null;
+}
+
+/** Accept one word from a ghost-text suffix (for Right-Arrow partial acceptance). */
+export function nextWordOf(suffix) {
+  const match = /^(\s*\S+\s?)/.exec(String(suffix ?? ""));
+  return match ? match[1] : String(suffix ?? "");
+}

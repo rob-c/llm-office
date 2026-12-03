@@ -201,6 +201,12 @@ export function isRead(verb) {
   return VERBS[verb]?.risk === RISK.READ;
 }
 
+/** True only for host document reads (never meta.* tools like ask_person or skills_load). */
+export function readsDocumentContent(verb) {
+  const entry = VERBS[verb];
+  return Boolean(entry && entry.risk === RISK.READ && entry.host !== "meta");
+}
+
 export function describeVerb(verb) {
   return VERBS[verb]?.description ?? "";
 }

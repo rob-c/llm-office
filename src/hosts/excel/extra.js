@@ -33,7 +33,7 @@ export function extraVerbs(h) {
     async "excel.evaluate"(args = {}) {
       // Computed on a scratch sheet, then removed: the user's cells are never
       // written to just to answer a question.
-      const scratch = "_elm_scratch";
+      const scratch = "_llm_office_scratch";
       return run(async (ctx) => {
         const sheets = ctx.workbook.worksheets;
         sheets.load("items/name");

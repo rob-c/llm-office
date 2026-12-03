@@ -9,7 +9,7 @@ import { inlineAssets, inlineSkills } from "../scripts/build.mjs";
 import { looksLikeFormula, parseRange, qualifyFormula } from "../src/core/a1.js";
 import { runAgent } from "../src/core/agent.js";
 import { formatMatches, loadApiIndex, searchApi } from "../src/core/apiIndex.js";
-import { VERB_NAMES, VERBS, isRead, toolDefinitions, verbsFor } from "../src/core/catalogue.js";
+import { VERB_NAMES, VERBS, isRead, readsDocumentContent, toolDefinitions, verbsFor } from "../src/core/catalogue.js";
 import { Changeset, applyChangeset, createActionRunner } from "../src/core/changeset.js";
 import { linkifyCitations, parseAnchor, renderMarkdown } from "../src/core/citations.js";
 import { createLlmClient } from "../src/core/client.js";
@@ -17,6 +17,16 @@ import { filterTargets, findMentions, insightsFor, mentionAtCaret, mentionContex
 import { gridDiff, gridWarning, wordDiff } from "../src/core/diff.js";
 import { createDocumentState, externalChangeNote, interruptionNote } from "../src/core/document-state.js";
 import { createNetworkGuard } from "../src/core/guard.js";
+import {
+  completeQuery,
+  filterSlashCommands,
+  nextWordOf,
+  parseNextSteps,
+  slashAtCaret,
+  slashCommandsFor,
+  stripStreamingNextSteps,
+  suggestNextQueries,
+} from "../src/core/next-query.js";
 import { decide } from "../src/core/policy.js";
 import { preflight } from "../src/core/preflight.js";
 import { presentChanges } from "../src/core/present.js";
@@ -24,12 +34,14 @@ import { buildSystemPrompt } from "../src/core/prompt.js";
 import { makeRestorePoint } from "../src/core/restore.js";
 import { restoreToPoint } from "../src/core/restore-flow.js";
 import { armYolo, tickYolo } from "../src/core/yolo.js";
-import { originOf } from "../src/core/settings.js";
+import { applyProfile, deleteProfile, originOf, redact, upsertProfile } from "../src/core/settings.js";
 import { createSkillTools } from "../src/core/skillTools.js";
 import { appendToJournal, markReverted, planRedo, planUndo } from "../src/core/undo.js";
 import { detectHost, gateVerbs } from "../src/hosts/registry.js";
+import { createExcelAdapter } from "../src/hosts/excel/index.js";
+import { createPptAdapter } from "../src/hosts/powerpoint/index.js";
 import { chartSpec, chartSvg } from "../src/hosts/powerpoint/chart.js";
-import { ooxmlPackage } from "../src/hosts/word/index.js";
+import { createWordAdapter, ooxmlPackage } from "../src/hosts/word/index.js";
 import { DONE, startStub, textChunk, toolChunk } from "../support/stub-server.mjs";
 
 test("full catalogue registers all Excel, Word, PowerPoint and meta verbs", () => {
@@ -326,4 +338,142 @@ test("safety stack: visual diffs, grouped review, preflight staleness, timed yol
   const ins = insightsFor("excel", { errors: [{ sheet: "Sheet1", cell: "C4", error: "#REF!" }] });
   assert.equal(ins.length, 1);
   assert.match(ins[0].prompt, /#REF!/);
+});
+
+test("every catalogue verb for Excel, Word and PowerPoint is implemented and routable", async () => {
+  const stubHost = { run: async () => {} };
+  const excelHost = createExcelAdapter({ Excel: stubHost });
+  const excelExtra = await excelHost.__extra();
+  const extraKeys = new Set(Object.keys(excelExtra));
+  for (const name of extraKeys) {
+    assert.ok(excelHost.__extraNames.has(name), `Excel extra.js verb ${name} must be declared in EXTRA_VERBS`);
+  }
+  for (const name of excelHost.__extraNames) {
+    assert.ok(extraKeys.has(name), `EXTRA_VERBS entry ${name} must be implemented in extra.js`);
+  }
+  for (const name of verbsFor("excel")) {
+    const ok = typeof excelHost.__impl[name] === "function" || (excelHost.__extraNames.has(name) && typeof excelExtra[name] === "function");
+    assert.ok(ok, `Excel verb ${name} must be implemented and routable`);
+  }
+
+  const wordHost = createWordAdapter({ Word: stubHost });
+  for (const name of verbsFor("word")) {
+    assert.equal(typeof wordHost.__impl[name], "function", `Word verb ${name} must be implemented`);
+  }
+
+  const pptHost = createPptAdapter({ PowerPoint: stubHost });
+  for (const name of verbsFor("powerpoint")) {
+    assert.equal(typeof pptHost.__impl[name], "function", `PowerPoint verb ${name} must be implemented`);
+  }
+});
+
+test("next-query engine parses model <next_steps>, suggests turn-n transitions, and completes ghost text", () => {
+  // Streaming strip hides partial & full trailing tags
+  assert.equal(stripStreamingNextSteps("Done building the table.\n<next_st"), "Done building the table.\n");
+  assert.equal(stripStreamingNextSteps("Done.\n<next_steps>[\"Add chart\"]"), "Done.");
+
+  // Full parser extracts JSON follow-ups cleanly
+  const parsed = parseNextSteps('Updated [EngineCheck!A1:B7].\n\n<next_steps>["Add a clustered column chart for A1:B6", "Run a sensitivity table on growth rate"]</next_steps>');
+  assert.equal(parsed.cleanText, "Updated [EngineCheck!A1:B7].");
+  assert.equal(parsed.suggestions.length, 2);
+  assert.equal(parsed.suggestions[0].source, "model");
+
+  // Merge model suggestions ahead of deterministic Excel transitions without repeating last prompt
+  const merged = suggestNextQueries({
+    host: "excel",
+    actions: [{ name: "excel.write_range", args: { sheet: "EngineCheck", address: "A1:B7" } }],
+    modelSuggestions: parsed.suggestions,
+    lastUserPrompt: "Add a clustered column chart for A1:B6",
+    turnCount: 2,
+    limit: 3,
+  });
+  assert.equal(merged.length, 3);
+  assert.equal(merged[0].prompt, "Run a sensitivity table on growth rate");
+  assert.ok(merged.some((m) => m.source === "workflow"));
+
+  // Word & PowerPoint audit transitions
+  const wordNext = suggestNextQueries({ host: "word", actions: [{ name: "word.document_audit", args: {} }], turnCount: 1 });
+  assert.match(wordNext[0].prompt, /long sentences|TODO/i);
+  const pptNext = suggestNextQueries({ host: "powerpoint", actions: [{ name: "ppt.deck_audit", args: {} }], turnCount: 1 });
+  assert.match(pptNext[0].prompt, /overlapping shapes|speaker notes/i);
+
+  // Ghost-text completion: empty at turn n proposes top next query; typed prefix completes; /slash completes
+  const skills = inlineSkills().filter((s) => !s.hosts.length || s.hosts.includes("excel"));
+  const slash = slashCommandsFor("excel", skills);
+  assert.ok(slash.some((c) => c.command === "/audit"));
+  assert.equal(slashAtCaret("/aud", 4).query, "aud");
+  assert.equal(filterSlashCommands(slash, "aud", 3)[0].command, "/audit");
+
+  const emptyTurnN = completeQuery({ draft: "", suggestions: merged, slashCommands: slash, turnCount: 2 });
+  assert.equal(emptyTurnN.full, merged[0].prompt);
+  assert.equal(nextWordOf(emptyTurnN.suffix), "Run ");
+
+  const prefixMatch = completeQuery({ draft: "Run a sens", suggestions: merged, slashCommands: slash, turnCount: 2 });
+  assert.equal(prefixMatch.suffix, "itivity table on growth rate");
+
+  const slashMatch = completeQuery({ draft: "/aud", suggestions: merged, slashCommands: slash, turnCount: 2 });
+  assert.equal(slashMatch.suffix, "it");
+  assert.equal(slashMatch.source, "slash");
+});
+
+test("saved server profiles live inside settings, switch cleanly, and redact secrets", () => {
+  let s = upsertProfile(
+    { baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5:14b", authKind: "bearer", apiKey: "sk-local-secret", allowWrites: true },
+    "Local GPU",
+  );
+  s = upsertProfile({ ...s, baseUrl: "https://llm.example.test/v1", model: "llama-3.3-70b", apiKey: "sk-remote-secret" }, "Work Cluster");
+  assert.equal(s.profiles.length, 2);
+
+  const redacted = redact(s);
+  assert.ok(!JSON.stringify(redacted).includes("secret"), "profile secrets must be redacted");
+
+  const localProfile = s.profiles.find((p) => p.name === "Local GPU");
+  const switched = applyProfile(s, localProfile.id);
+  assert.equal(switched.model, "qwen2.5:14b");
+  assert.equal(switched.allowWrites, true);
+
+  const pruned = deleteProfile(switched, localProfile.id);
+  assert.equal(pruned.profiles.length, 1);
+});
+
+test("readsDocumentContent frames host reads but never meta.* tools", () => {
+  assert.equal(readsDocumentContent("excel.read_range"), true);
+  assert.equal(readsDocumentContent("word.read_paragraphs"), true);
+  assert.equal(readsDocumentContent("ppt.read_slide"), true);
+  assert.equal(readsDocumentContent("meta.skills_load"), false);
+  assert.equal(readsDocumentContent("meta.ask_person"), false);
+  assert.equal(readsDocumentContent("meta.lookup_api"), false);
+  assert.equal(readsDocumentContent("excel.write_range"), false);
+});
+
+test("partial apply advances changeset documentVersion so remaining review cards still apply", async () => {
+  let ver = 1;
+  const ran = [];
+  const adapter = {
+    version: () => ver,
+    withLock: (fn) => fn(),
+    async execute(call) {
+      ran.push(call.verb);
+      ver += 1;
+      return { ok: true };
+    },
+  };
+  const cs = new Changeset({ documentVersion: ver });
+  const c1 = cs.add({ verb: "excel.write_range", args: { address: "A1", values: [[1]] }, risk: "overwrite" });
+  const c2 = cs.add({ verb: "excel.write_range", args: { address: "A2", values: [[2]] }, risk: "overwrite" });
+  const c3 = cs.add({ verb: "excel.format_range", args: { address: "A1:A2", bold: true }, risk: "overwrite" });
+
+  // Apply first change only
+  cs.approve(c1.id);
+  const first = await applyChangeset(adapter, cs);
+  assert.equal(first.applied.length, 1);
+  cs.documentVersion = adapter.version();
+
+  // Remaining two changes apply cleanly without false staleness
+  cs.approve(c2.id);
+  cs.approve(c3.id);
+  const rest = await applyChangeset(adapter, cs);
+  assert.equal(rest.stale, false);
+  assert.equal(rest.applied.length, 2);
+  assert.equal(ran.length, 3);
 });

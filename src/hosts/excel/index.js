@@ -26,6 +26,11 @@ const EXTRA_VERBS = new Set([
   "excel.configure_chart", "excel.protect_sheet", "excel.insert_columns", "excel.delete_columns",
   "excel.duplicate_sheet", "excel.fill_down", "excel.merge_cells", "excel.unmerge_cells",
   "excel.hide_rows", "excel.hide_columns",
+  // power-user & auditing verbs
+  "excel.set_borders", "excel.set_page_setup", "excel.find_and_replace", "excel.remove_duplicates",
+  "excel.set_tab_color", "excel.set_internal_link", "excel.group_rows", "excel.group_columns",
+  "excel.inspect_formulas", "excel.summarize_column", "excel.insert_table_column",
+  "excel.toggle_table_totals", "excel.set_table_style",
 ]);
 
 // What a cell shows when its formula cannot be computed.

@@ -30,8 +30,9 @@ export function classifyChunk(chunk) {
   if (!choice) return [];
   const delta = choice.delta || choice.message || {};
   const events = [];
-  if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
-    events.push({ type: "thinking", text: delta.reasoning_content });
+  const reasoning = typeof delta.reasoning_content === "string" ? delta.reasoning_content : typeof delta.reasoning === "string" ? delta.reasoning : "";
+  if (reasoning) {
+    events.push({ type: "thinking", text: reasoning });
   }
   if (typeof delta.content === "string" && delta.content) events.push({ type: "text", text: delta.content });
   for (const call of delta.tool_calls || []) {
