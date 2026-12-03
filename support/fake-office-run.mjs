@@ -1,0 +1,232 @@
+// A permissive Office.js double: every object, every method, and a record of what was asked.
+//
+// The host adapters are the one part of this repository that cannot be driven from a handful of
+// fixtures: src/hosts/excel/index.js and its siblings are ~5 800 lines of `run(context => …)`
+// against the Office object model — tables, pivots, charts, conditional formats, sorts,
+// content controls, slides. Writing a double by hand for each of those objects would be a second
+// product. This is the other way round: a proxy answers *any* property with another permissive
+// object, so every line of an adapter can be executed, and the assertions are about the calls
+// that were made rather than about Excel's semantics.
+//
+// What it is for: a sweep over the whole catalogue, proving that every verb in every host is
+// wired, runs, and fails with a HostError rather than a TypeError — and, incidentally, taking
+// the adapters' line coverage from a fifth to most of it.
+//
+// What it is NOT: a simulation. Nothing here validates a range, evaluates a formula, or keeps a
+// cell. A test that needs to know *what* was written should assert on `calls`.
+
+const SCALARS = {
+  address: "Sheet1!A1:B2",
+  name: "Sheet1",
+  id: "id-1",
+  text: "some text",
+  textFrame: null,
+  style: "TableStyleMedium2",
+  color: "#1B5E20",
+  items: null,
+  rows: null,
+  columns: null,
+  values: [
+    ["a", "b"],
+    ["c", "d"],
+  ],
+  formulas: [
+    ["a", "b"],
+    ["c", "d"],
+  ],
+  numberFormat: "General",
+  rowCount: 2,
+  columnCount: 2,
+  count: 1,
+  length: 1,
+  position: 0,
+  visibility: "Visible",
+  index: 0,
+  width: 100,
+  height: 40,
+  left: 0,
+  top: 0,
+  title: "",
+  isNullObject: false,
+  valueTypes: [["String"]],
+  fontSize: 11,
+  currentRegion: null,
+  href: "",
+  slideNumber: 1,
+  layout: null,
+  type: "bar",
+  source: null,
+  isNull: false,
+  state: "On",
+  saved: true,
+  size: 1,
+  visibilityState: "Visible",
+  id_: "",
+};
+
+/**
+ * A proxy that answers every property with either a plausible scalar or another permissive
+ * object, and records every method call as `{ path, args }`.
+ *
+ * @param {object} [o]
+ * @param {string[]} [o.path]   the path this object was reached by, for the call log
+ * @param {Array} [o.calls]     the call log
+ * @param {number} [o.depth]    how deep the proxy chain may go before it stops recursing
+ */
+export function permissive(path = ["context"], calls = [], depth = 0, empty = false) {
+  return proxyFor(path, calls, depth, empty);
+}
+
+function proxyFor(path, calls, depth, empty = false) {
+  const target = function officeObject() {};
+  const at = path.join(".");
+
+  const handler = {
+    get(_target, key) {
+      if (typeof key === "symbol") {
+        if (key === Symbol.toPrimitive) return () => at;
+        return undefined;
+      }
+      // A proxy must not look like a promise, or `await` would try to resolve it.
+      if (key === "then" || key === "catch" || key === "finally") return undefined;
+      if (key === "__path") return at;
+      if (key === "toString" || key === "valueOf") return () => at;
+
+      // The two calls that must not recurse: load() is a request for later, and sync() is the
+      // point where Office would answer. Both are no-ops here, and both are recorded.
+      if (key === "load" || key === "track" || key === "untrack") {
+        return (...args) => {
+          calls.push({ path: `${at}.${key}`, args });
+          return undefined;
+        };
+      }
+      if (key === "sync") {
+        return (...args) => {
+          calls.push({ path: `${at}.sync`, args });
+          return Promise.resolve();
+        };
+      }
+
+      // Collections: one element, so a loop over items runs once and terminates — or none at
+      // all, which is how the "there is nothing there" half of every adapter branch is reached.
+      if (key === "items") return empty ? [] : [proxyFor([...path, "items[0]"], calls, depth + 1, empty)];
+      if (key === "length") return empty ? 0 : 1;
+      if (key === "isNullObject" || key === "isNull") return empty;
+      if (key === "text") return empty ? "" : SCALARS.text;
+      if (key === "values") return empty ? [] : SCALARS.values;
+      if (key === "formulas") return empty ? [] : SCALARS.formulas;
+      if (key === "rowCount" || key === "columnCount") return empty ? 0 : 2;
+      if (key in SCALARS && SCALARS[key] !== null) return SCALARS[key];
+
+      // Everything else is another object — which is also callable, so `x.workbook` and
+      // `x.getRange("A1")` are the same shape here — and the chain may go no deeper than this.
+      if (depth > 12) return undefined;
+      return proxyFor([...path, key], calls, depth + 1, empty);
+    },
+    apply(_target, _thisArg, args) {
+      calls.push({ path: at, args });
+      if (depth > 12) return undefined;
+      return proxyFor([...path, "()"], calls, depth + 1, empty);
+    },
+    // Office objects are written to (`table.name = "…"`, `range.formulas = [...]`): record the
+    // write and let it happen, or an adapter that sets a property would throw here.
+    set(_target, key, value) {
+      calls.push({ path: `${at}.${String(key)}`, args: [value], write: true });
+      return true;
+    },
+    has() {
+      return true;
+    },
+  };
+  return new Proxy(target, handler);
+}
+
+/**
+ * An Office global (Excel, Word or PowerPoint) whose `run` hands the callback a permissive
+ * context, plus the call log.
+ *
+ * @param {string} [name] the global's name, for the log paths
+ */
+export function officeGlobal(name = "Excel", { empty = false } = {}) {
+  const calls = [];
+  const context = permissive([`${name}.context`], calls, 0, empty);
+  return {
+    calls,
+    context,
+    run: async (callback) => callback(context),
+    RichAPI: {
+      Error: class RichApiError extends Error {},
+    },
+  };
+}
+
+/**
+ * Arguments for a verb, from the parameter schema the catalogue declares: a string where a
+ * string is wanted, a number where a number is, and the first enum value where one is listed.
+ *
+ * @param {object} def a catalogue entry (see core/verbs.js)
+ * @returns {object}
+ */
+export function sampleArgs(def = {}) {
+  const args = {};
+  for (const [name, spec] of Object.entries(def.parameters ?? {})) {
+    args[name] = sampleValue(name, spec);
+  }
+  return args;
+}
+
+/**
+ * Two more argument sets for a verb: one that leans the other way on every choice the schema
+ * offers (a different enum value, a boolean the other way round, one row instead of two), and
+ * one that names only what the verb requires. Between them the branches a verb takes on what it
+ * was given are both walked.
+ *
+ * @param {object} def a catalogue entry
+ * @returns {object[]}
+ */
+export function sampleVariants(def = {}) {
+  const flipped = {};
+  const minimal = {};
+  for (const [name, spec] of Object.entries(def.parameters ?? {})) {
+    if (Array.isArray(spec.enum) && spec.enum.length > 1) flipped[name] = spec.enum[spec.enum.length - 1];
+    else if (spec.type === "boolean") flipped[name] = false;
+    else if (spec.type === "number" || spec.type === "integer") flipped[name] = 1;
+    else if (spec.type === "array") flipped[name] = [[1]];
+    else flipped[name] = "B2:C3";
+    if ((def.required ?? []).includes(name)) minimal[name] = sampleValue(name, spec);
+  }
+  return [flipped, minimal];
+}
+
+function sampleValue(name, spec = {}) {
+  if (Array.isArray(spec.enum) && spec.enum.length) return spec.enum[0];
+  switch (spec.type) {
+    case "number":
+    case "integer":
+      return /rows|count|max|limit|size|index|width|height|font/i.test(name) ? 2 : 1;
+    case "boolean":
+      return true;
+    case "array":
+      return spec.items?.type === "array" ? [["a", "b"], ["c", "d"]] : ["a", "b"];
+    case "object":
+      return {};
+    default:
+      return sampleString(name);
+  }
+}
+
+function sampleString(name) {
+  if (/address|range|cell|target|area|source/i.test(name)) return "A1:B2";
+  if (/sheet|worksheet/i.test(name)) return "Sheet1";
+  if (/table/i.test(name)) return "Table1";
+  if (/chart/i.test(name)) return "Chart 1";
+  if (/pivot/i.test(name)) return "Pivot1";
+  if (/shape|name|id/i.test(name)) return "Shape 1";
+  if (/color|colour|fill|font/i.test(name)) return "#1B5E20";
+  if (/formula/i.test(name)) return "=SUM(A1:A2)";
+  if (/text|body|content|html|markdown|value/i.test(name)) return "hello";
+  if (/style/i.test(name)) return "TableStyleMedium2";
+  if (/path|file|url/i.test(name)) return "https://example.test/x.png";
+  if (/slide/i.test(name)) return "1";
+  return "x";
+}

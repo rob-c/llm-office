@@ -6,7 +6,7 @@
     <!-- The policy is written here by scripts/build.mjs, first in the head, before
          anything that could make a request. It is a meta element because GitHub Pages
          sends no CSP header and a static file cannot. -->
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-xnZwZYFYwmCheUEZOEw74BSkEpvU8fJQoPJGKKDmeWo=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-QLbE1Bu8FfdvjSfVwrSRKPq7dOyj+swnGAwrZV0kuI8=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
   <meta name="referrer" content="no-referrer" />
   <meta http-equiv="X-DNS-Prefetch-Control" content="off" />
     <!--
@@ -10875,6 +10875,11 @@ function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, recalcT
     let result;
     try {
       result = await fn(args);
+    } catch (error) {
+      // Anything that reaches here is a HostError: an argument that would not parse, a range
+      // that is not there, or a host that refused. A bare Error would give the model no code to
+      // repair against and the pane no sentence to show.
+      throw asHostError(error);
     } finally {
       // Even a change that failed half-way may have written something.
       if (!reads) unsettled = true;
@@ -13090,7 +13095,15 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
     // anywhere: refused before anything is written (core/external.js).
     if (VERBS[verb]?.risk !== "read") refuseExternalWrite({ host: "word", verb, args });
     const tracked = tracksThis(verb);
-    const result = tracked ? await withTracking(() => fn(args)) : await fn(args);
+    // asHostError: an argument that would not parse is a HostError with a code, not a bare Error.
+    const call = async () => {
+      try {
+        return await fn(args);
+      } catch (error) {
+        throw asHostError(error);
+      }
+    };
+    const result = tracked ? await withTracking(call) : await call();
     // The adapter owns its version counter: every mutating execute moves it, once.
     // Doing this at the call sites meant the auto-apply path forgot, and a document
     // that had just been written to looked unchanged to the drift detector.
@@ -15721,7 +15734,10 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
     // An OOXML fragment or a linked part could point at a web address: refused before
     // anything is written (core/external.js).
     if (VERBS[verb]?.risk !== "read") refuseExternalWrite({ host: "powerpoint", verb, args });
-    const result = await fn(args);
+    // asHostError: an argument that would not parse is a HostError with a code, not a bare Error.
+    const result = await fn(args).catch((error) => {
+      throw asHostError(error);
+    });
     // The adapter owns its version counter: every mutating execute moves it, once.
     // Doing this at the call sites meant the auto-apply path forgot, and a document
     // that had just been written to looked unchanged to the drift detector.

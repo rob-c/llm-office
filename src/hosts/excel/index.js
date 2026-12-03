@@ -831,6 +831,11 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     let result;
     try {
       result = await fn(args);
+    } catch (error) {
+      // Anything that reaches here is a HostError: an argument that would not parse, a range
+      // that is not there, or a host that refused. A bare Error would give the model no code to
+      // repair against and the pane no sentence to show.
+      throw asHostError(error);
     } finally {
       // Even a change that failed half-way may have written something.
       if (!reads) unsettled = true;

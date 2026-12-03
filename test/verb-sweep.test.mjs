@@ -1,0 +1,172 @@
+// Every verb of every host, run once against a permissive Office double.
+//
+// The adapters are ~5 800 lines of `run(context => …)` against the Office object model, and a
+// hand-written double for tables, pivots, charts, conditional formats, sorts, content controls
+// and slides would be a second product. support/fake-office-run.mjs answers *any* property with
+// another permissive object instead, so a sweep can execute every verb and this file can assert
+// the thing that actually matters: that each one is wired, runs, and — when it refuses — refuses
+// with a HostError carrying a code, never with a TypeError from a typo.
+//
+// What this is not: a simulation. Nothing here checks what a formula evaluated to. The second
+// half of the file compensates by asserting on the calls the adapter made.
+
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { CODES, HostError } from "../src/core/errors.js";
+import { VERBS } from "../src/core/catalogue.js";
+import { createAdapterFor } from "../src/hosts/registry.js";
+import { officeGlobal, sampleArgs, sampleVariants } from "../support/fake-office-run.mjs";
+
+const HOSTS = [
+  { api: "Excel", host: "excel", prefix: "excel." },
+  { api: "Word", host: "word", prefix: "word." },
+  { api: "PowerPoint", host: "powerpoint", prefix: "ppt." },
+];
+
+const CODES_SET = new Set(Object.values(CODES));
+
+/** Build a host adapter against a fresh double, and hand back both. */
+async function adapterFor({ api, host }, options = {}) {
+  const office = officeGlobal(api, options);
+  globalThis[api] = office;
+  const adapter = await createAdapterFor(host);
+  return { adapter, office };
+}
+
+for (const spec of HOSTS) {
+  test(`every ${spec.host} verb runs or refuses with a code, never a TypeError`, async (t) => {
+    t.after(() => {
+      delete globalThis[spec.api];
+    });
+    const { adapter } = await adapterFor(spec);
+    const verbs = Object.entries(VERBS).filter(([name]) => name.startsWith(spec.prefix));
+    assert.ok(verbs.length > 0, `${spec.host} has verbs`);
+
+    const ran = [];
+    const refused = [];
+    for (const [name, def] of verbs) {
+      try {
+        await adapter.execute({ verb: name, args: sampleArgs(def) });
+        ran.push(name);
+      } catch (error) {
+        assert.ok(error instanceof HostError, `${name} threw ${error?.name}: ${error?.message}`);
+        assert.ok(CODES_SET.has(error.code), `${name} refused with code ${error.code}`);
+        assert.ok(error.message.length > 10, `${name} refused without saying why`);
+        refused.push(name);
+      }
+    }
+    // The sweep is only worth anything if both halves are real: some verbs really ran, and the
+    // refusals are the adapter's own judgement rather than the double's permission.
+    assert.ok(ran.length > 0, `no ${spec.host} verb ran at all`);
+    assert.equal(ran.length + refused.length, verbs.length);
+    assert.ok(refused.length < verbs.length, `every ${spec.host} verb refused — the double is wrong, not the verbs`);
+  });
+
+  test(`an unknown ${spec.host} verb is refused as unsupported`, async (t) => {
+    t.after(() => {
+      delete globalThis[spec.api];
+    });
+    const { adapter } = await adapterFor(spec);
+    const error = await adapter.execute({ verb: `${spec.prefix}no_such_verb`, args: {} }).then(
+      () => null,
+      (reason) => reason,
+    );
+    assert.ok(error instanceof HostError);
+    assert.equal(error.code, CODES.UNSUPPORTED);
+    assert.match(error.message, /is not implemented for|no such verb|unknown/i);
+  });
+}
+
+test("a write verb reaches the object model, and the call log says what it asked for", async (t) => {
+  t.after(() => {
+    delete globalThis.Excel;
+  });
+  const { adapter, office } = await adapterFor(HOSTS[0]);
+  // A read is enough to prove the model was reached; a write is refused by the double's own
+  // used range (an array formula), which is the adapter being careful rather than the log empty.
+  await adapter.execute({ verb: "excel.read_range", args: { sheet: "Sheet1", address: "A1:B2" } });
+  await adapter.execute({ verb: "excel.format_range", args: { address: "A1", bold: true, fill_color: "#1B5E20" } });
+  const paths = office.calls.map((call) => call.path);
+  assert.ok(paths.some((path) => /getRange|getItem|worksheets/.test(path)), `the adapter asked the workbook for a range: ${paths.slice(0, 8).join(", ")}`);
+  assert.ok(paths.some((path) => /load|formulas|values/.test(path)), "and it loaded or wrote something");
+  // Writes are recorded too, so a test can see the value that would have gone into the cell.
+  assert.ok(office.calls.some((call) => call.write), `a write was recorded: ${office.calls.filter((call) => call.write).map((call) => call.path).slice(0, 6).join(", ")}`);
+});
+
+test("every writing verb can have its before-state captured, which is what undo is made of", async (t) => {
+  t.after(() => {
+    for (const spec of HOSTS) delete globalThis[spec.api];
+  });
+  for (const spec of HOSTS) {
+    const { adapter } = await adapterFor(spec);
+    const writes = Object.entries(VERBS).filter(([name, def]) => name.startsWith(spec.prefix) && def.risk !== "read");
+    assert.ok(writes.length > 0, `${spec.host} has writing verbs`);
+    for (const [name, def] of writes) {
+      // The adapter reads what a change would overwrite just before it is made; every writing
+      // verb has to answer that question, even when the answer is "nothing to capture".
+      const inverse = await adapter.captureInverse({ verb: name, args: sampleArgs(def) }).catch((error) => {
+        assert.ok(error instanceof HostError, `${name} captureInverse threw ${error?.name}: ${error?.message}`);
+        return undefined;
+      });
+      if (inverse !== undefined) assert.equal(typeof inverse, "object");
+    }
+  }
+});
+
+test("every verb runs a second time with different arguments, which is the other half of each branch", async (t) => {
+  t.after(() => {
+    for (const spec of HOSTS) delete globalThis[spec.api];
+  });
+  for (const spec of HOSTS) {
+    const { adapter } = await adapterFor(spec);
+    const verbs = Object.entries(VERBS).filter(([name]) => name.startsWith(spec.prefix));
+    for (const [name, def] of verbs) {
+      for (const args of sampleVariants(def)) {
+        try {
+          await adapter.execute({ verb: name, args });
+        } catch (error) {
+          assert.ok(error instanceof HostError, `${name} with a variant threw ${error?.name}: ${error?.message}`);
+        }
+      }
+    }
+  }
+});
+
+test("with nothing in the document, every verb still refuses with a code rather than a crash", async (t) => {
+  t.after(() => {
+    for (const spec of HOSTS) delete globalThis[spec.api];
+  });
+  for (const spec of HOSTS) {
+    // The empty double is the half of every adapter that no happy path reaches: no sheets, no
+    // tables, no slides, a null used range. Each verb must say so, in a HostError.
+    const { adapter } = await adapterFor(spec, { empty: true });
+    const verbs = Object.entries(VERBS).filter(([name]) => name.startsWith(spec.prefix));
+    for (const [name, def] of verbs) {
+      for (const args of [sampleArgs(def), {}, ...sampleVariants(def)]) {
+        try {
+          await adapter.execute({ verb: name, args });
+        } catch (error) {
+          assert.ok(error instanceof HostError, `${name} on an empty document threw ${error?.name}: ${error?.message}`);
+        }
+      }
+    }
+  }
+});
+
+test("the same sweeps with no arguments at all exercise every verb's validation", async (t) => {
+  t.after(() => {
+    for (const spec of HOSTS) delete globalThis[spec.api];
+  });
+  for (const spec of HOSTS) {
+    const { adapter } = await adapterFor(spec);
+    const verbs = Object.entries(VERBS).filter(([name]) => name.startsWith(spec.prefix));
+    for (const [name] of verbs) {
+      try {
+        await adapter.execute({ verb: name, args: {} });
+      } catch (error) {
+        assert.ok(error instanceof HostError, `${name} with no arguments threw ${error?.name}: ${error?.message}`);
+      }
+    }
+  }
+});

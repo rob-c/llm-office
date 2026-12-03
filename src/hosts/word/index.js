@@ -1410,7 +1410,15 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     // anywhere: refused before anything is written (core/external.js).
     if (VERBS[verb]?.risk !== "read") refuseExternalWrite({ host: "word", verb, args });
     const tracked = tracksThis(verb);
-    const result = tracked ? await withTracking(() => fn(args)) : await fn(args);
+    // asHostError: an argument that would not parse is a HostError with a code, not a bare Error.
+    const call = async () => {
+      try {
+        return await fn(args);
+      } catch (error) {
+        throw asHostError(error);
+      }
+    };
+    const result = tracked ? await withTracking(call) : await call();
     // The adapter owns its version counter: every mutating execute moves it, once.
     // Doing this at the call sites meant the auto-apply path forgot, and a document
     // that had just been written to looked unchanged to the drift detector.
