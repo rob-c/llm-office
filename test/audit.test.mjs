@@ -313,7 +313,7 @@ test("a browser that never opens its debugging port is an error, and the run cle
 
 test("a browser run that fails leaves no profile behind", async () => {
   let profile = null;
-  const before = (await import("node:fs")).readdirSync(tmpdir()).filter((name) => name.startsWith("llm-office-browser-audit-")).length;
+  const { existsSync } = await import("node:fs");
   const fakeBrowser = {
     pid: 999,
     once: (event, handler) => {
@@ -339,8 +339,10 @@ test("a browser run that fails leaves no profile behind", async () => {
     }),
   );
   assert.ok(profile, "the browser was started with a profile in a temp folder");
-  const after = (await import("node:fs")).readdirSync(tmpdir()).filter((name) => name.startsWith("llm-office-browser-audit-")).length;
-  assert.equal(after, before, "and that folder is gone afterwards");
+  // That folder, specifically: other tests in this file create their own, and a count of the
+  // whole temp directory would race with them.
+  const dir = profile.split("=")[1];
+  assert.equal(existsSync(dir), false, "and that folder is gone afterwards");
 });
 
 test("with no browser at all, the audit says so and touches nothing", async () => {
