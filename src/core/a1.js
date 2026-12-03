@@ -187,14 +187,16 @@ const FORMULA_CALL = /^[A-Za-z_][A-Za-z0-9_.]*\(/;
 const SHEET_REF = /^(?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!\$?[A-Za-z]{1,3}\$?\d{1,7}$/;
 const OPERATORS = "+-*/^&=<>";
 
-/** Where the bracket opened at `open` closes, or -1. Text between double quotes is skipped. */
+/**
+ * Where the bracket opened at `open` closes, or -1. Text between double quotes is skipped.
+ * isOperand() refuses a half-written string before this is called, so every quote here has
+ * its pair and the search always finds it.
+ */
 function closing(text, open) {
   let depth = 0;
   for (let i = open; i < text.length; i++) {
-    if (text[i] === '"') {
-      i = text.indexOf('"', i + 1);
-      if (i < 0) return -1;
-    } else if (text[i] === "(") depth += 1;
+    if (text[i] === '"') i = text.indexOf('"', i + 1);
+    else if (text[i] === "(") depth += 1;
     else if (text[i] === ")" && --depth === 0) return i;
   }
   return -1;
@@ -204,6 +206,9 @@ function closing(text, open) {
 function isOperand(text) {
   const s = text.trim();
   if (LITERAL_NUMBER.test(s) || CELL_REF.test(s) || SHEET_REF.test(s) || /^"[^"]*"$/.test(s)) return true;
+  // A quoted string that is not the whole operand has to be a pair, or what follows cannot be
+  // scanned for brackets: a half-written string is text, whatever it looks like.
+  if ((s.match(/"/g) ?? []).length % 2) return false;
   const open = s.indexOf("(");
   if (open < 0 || closing(s, open) !== s.length - 1) return false;
   if (FORMULA_CALL.test(s)) return true;
