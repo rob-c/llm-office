@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 244 80" width="244" height="80" role="img" aria-labelledby="llm-lockup-title">
+  <title id="llm-lockup-title">llm-office</title>
+  <!-- The lockup for light backgrounds: the mark, then the wordmark in the system UI font, so no font
+       is fetched or embedded. Written by `npm run logo` from the geometry in scripts/icons.mjs: change the numbers there, not this file. -->
+  <defs><linearGradient id="llm-lockup-tile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4F46E5"/><stop offset="0.5" stop-color="#7C3AED"/><stop offset="1" stop-color="#C026D3"/></linearGradient><filter id="llm-lockup-shadow" x="-30%" y="-30%" width="160%" height="170%"><feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="#1E1B4B" flood-opacity="0.26"/></filter></defs>
+  <g transform="scale(0.83)">
+    <rect width="96" height="96" rx="21.12" fill="url(#llm-lockup-tile)"/>
+    <path d="M28 15 H61 L76 30 V60 A8 8 0 0 1 68 68 H43 L30 80 V68 H28 A8 8 0 0 1 20 60 V23 A8 8 0 0 1 28 15 Z" fill="#FFFFFF" filter="url(#llm-lockup-shadow)"/>
+    <path d="M61 15 L76 30 H64 A3 3 0 0 1 61 27 Z" fill="#C4B5FD"/>
+    <circle cx="34" cy="45" r="5.6" fill="#10B981"/>
+    <circle cx="48" cy="45" r="5.6" fill="#3B82F6"/>
+    <circle cx="62" cy="45" r="5.6" fill="#F59E0B"/>
+  </g>
+  <text x="98" y="51" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, Roboto, 'Helvetica Neue', Arial, sans-serif" font-size="31" letter-spacing="-0.4" fill="#0F172A"><tspan font-weight="600">llm</tspan><tspan font-weight="400">-office</tspan></text>
+</svg>

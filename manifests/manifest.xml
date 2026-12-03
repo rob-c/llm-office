@@ -1,0 +1,180 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  llm-office — one task-pane manifest for Excel, Word and PowerPoint.
+
+  One add-in, one Id, one pane, three hosts. `npm run build` writes this template, with the
+  Pages URL filled in, to dist/manifest.xml; scripts/sideload.mjs writes the same bytes where
+  the Office apps on this machine look for a sideloaded add-in.
+
+  The template's single parameter is the Pages URL: the address of the folder holding
+  index.html and the five icons, https, ending in a slash. Every attribute below that needs
+  it carries the placeholder token, and filling that token is the only change either caller
+  makes.
+
+  Office.js is loaded by the page, not by a manifest, from
+  https://appsforoffice.microsoft.com/lib/1.1/hosted/office.js (see src/core/csp.js). Office
+  requires that runtime before any code here runs; naming it in a manifest would be a second
+  copy of an address Microsoft moves.
+
+  The task pane is a static page: everything it needs is index.html and the icons beside this
+  file. It talks to the model server you configure inside the pane, and to nothing else.
+-->
+<!-- PLACEHOLDER -->
+<OfficeApp xmlns="http://schemas.microsoft.com/office/appforoffice/1.1"
+           xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+           xmlns:bt="http://schemas.microsoft.com/office/officeappbasictypes/1.0"
+           xmlns:ov="http://schemas.microsoft.com/office/taskpaneappversionoverrides"
+           xsi:type="TaskPaneApp">
+  <Id>3f0a6e2c-8d51-4b7a-9c14-6ad2f8e05b93</Id>
+  <Version>1.0.0.0</Version>
+  <ProviderName>llm-office</ProviderName>
+  <DefaultLocale>en-US</DefaultLocale>
+  <DisplayName DefaultValue="llm-office" />
+  <Description DefaultValue="Chat with any OpenAI-compatible model about this workbook, document or presentation." />
+  <IconUrl DefaultValue="__PAGES_URL__icon-32.png" />
+  <HighResolutionIconUrl DefaultValue="__PAGES_URL__icon-128.png" />
+  <SupportUrl DefaultValue="__PAGES_URL__index.html" />
+  <!--
+    The three hosts this one manifest is for. Office reads the Hosts element to decide where
+    the add-in may run; VersionOverrides below gives each of them the same ribbon button.
+
+    There is deliberately no Requirements element. Office reads the requirement sets in a
+    manifest as "the add-in needs all of these", so a set named for one host (ExcelApi, say)
+    would keep the add-in from loading in the other two. The pane uses only the requirement
+    sets all three hosts implement — see src/ui/office-host.js — so this manifest asks for
+    none of them and each host refuses nothing.
+  -->
+  <Hosts>
+    <Host Name="Workbook" />
+    <Host Name="Document" />
+    <Host Name="Presentation" />
+  </Hosts>
+  <DefaultSettings>
+    <SourceLocation DefaultValue="__PAGES_URL__index.html" />
+  </DefaultSettings>
+  <Permissions>ReadWriteDocument</Permissions>
+
+  <VersionOverrides xmlns="http://schemas.microsoft.com/office/taskpaneappversionoverrides"
+                    xsi:type="VersionOverridesV1_0">
+    <Hosts>
+      <Host xsi:type="Workbook">
+        <DesktopFormFactor>
+          <ExtensionPoint xsi:type="PrimaryCommandSurface">
+            <OfficeTab id="TabHome">
+              <Group id="LlmOffice.Group.Workbook">
+                <Label resid="LlmOffice.GroupLabel" />
+                <Icon>
+                  <bt:Image size="16" resid="Icon.16" />
+                  <bt:Image size="32" resid="Icon.32" />
+                  <bt:Image size="80" resid="Icon.80" />
+                </Icon>
+                <Control xsi:type="Button" id="LlmOffice.OpenPane.Workbook">
+                  <Label resid="LlmOffice.ButtonLabel" />
+                  <Supertip>
+                    <Title resid="LlmOffice.ButtonLabel" />
+                    <Description resid="LlmOffice.ButtonTip" />
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="Icon.16" />
+                    <bt:Image size="32" resid="Icon.32" />
+                    <bt:Image size="80" resid="Icon.80" />
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>LlmOffice.Taskpane.Workbook</TaskpaneId>
+                    <SourceLocation resid="Taskpane.Url" />
+                  </Action>
+                </Control>
+              </Group>
+            </OfficeTab>
+          </ExtensionPoint>
+        </DesktopFormFactor>
+      </Host>
+      <Host xsi:type="Document">
+        <DesktopFormFactor>
+          <ExtensionPoint xsi:type="PrimaryCommandSurface">
+            <OfficeTab id="TabHome">
+              <Group id="LlmOffice.Group.Document">
+                <Label resid="LlmOffice.GroupLabel" />
+                <Icon>
+                  <bt:Image size="16" resid="Icon.16" />
+                  <bt:Image size="32" resid="Icon.32" />
+                  <bt:Image size="80" resid="Icon.80" />
+                </Icon>
+                <Control xsi:type="Button" id="LlmOffice.OpenPane.Document">
+                  <Label resid="LlmOffice.ButtonLabel" />
+                  <Supertip>
+                    <Title resid="LlmOffice.ButtonLabel" />
+                    <Description resid="LlmOffice.ButtonTip" />
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="Icon.16" />
+                    <bt:Image size="32" resid="Icon.32" />
+                    <bt:Image size="80" resid="Icon.80" />
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>LlmOffice.Taskpane.Document</TaskpaneId>
+                    <SourceLocation resid="Taskpane.Url" />
+                  </Action>
+                </Control>
+              </Group>
+            </OfficeTab>
+          </ExtensionPoint>
+        </DesktopFormFactor>
+      </Host>
+      <Host xsi:type="Presentation">
+        <DesktopFormFactor>
+          <ExtensionPoint xsi:type="PrimaryCommandSurface">
+            <OfficeTab id="TabHome">
+              <Group id="LlmOffice.Group.Presentation">
+                <Label resid="LlmOffice.GroupLabel" />
+                <Icon>
+                  <bt:Image size="16" resid="Icon.16" />
+                  <bt:Image size="32" resid="Icon.32" />
+                  <bt:Image size="80" resid="Icon.80" />
+                </Icon>
+                <Control xsi:type="Button" id="LlmOffice.OpenPane.Presentation">
+                  <Label resid="LlmOffice.ButtonLabel" />
+                  <Supertip>
+                    <Title resid="LlmOffice.ButtonLabel" />
+                    <Description resid="LlmOffice.ButtonTip" />
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="Icon.16" />
+                    <bt:Image size="32" resid="Icon.32" />
+                    <bt:Image size="80" resid="Icon.80" />
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>LlmOffice.Taskpane.Presentation</TaskpaneId>
+                    <SourceLocation resid="Taskpane.Url" />
+                  </Action>
+                </Control>
+              </Group>
+            </OfficeTab>
+          </ExtensionPoint>
+        </DesktopFormFactor>
+      </Host>
+    </Hosts>
+    <Resources>
+      <bt:Images>
+        <!-- Every size the build writes. A ribbon button asks for 16, 32 and 80; 64 and 128 are
+             declared here so the folder the Pages URL points at has no icon the manifest does
+             not name. -->
+        <bt:Image id="Icon.16" DefaultValue="__PAGES_URL__icon-16.png" />
+        <bt:Image id="Icon.32" DefaultValue="__PAGES_URL__icon-32.png" />
+        <bt:Image id="Icon.64" DefaultValue="__PAGES_URL__icon-64.png" />
+        <bt:Image id="Icon.80" DefaultValue="__PAGES_URL__icon-80.png" />
+        <bt:Image id="Icon.128" DefaultValue="__PAGES_URL__icon-128.png" />
+      </bt:Images>
+      <bt:Urls>
+        <bt:Url id="Taskpane.Url" DefaultValue="__PAGES_URL__index.html" />
+      </bt:Urls>
+      <bt:ShortStrings>
+        <bt:String id="LlmOffice.GroupLabel" DefaultValue="llm-office" />
+        <bt:String id="LlmOffice.ButtonLabel" DefaultValue="llm-office" />
+      </bt:ShortStrings>
+      <bt:LongStrings>
+        <bt:String id="LlmOffice.ButtonTip" DefaultValue="Open the llm-office pane and ask a model about this file" />
+      </bt:LongStrings>
+    </Resources>
+  </VersionOverrides>
+</OfficeApp>

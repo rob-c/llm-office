@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" role="img" aria-labelledby="llm-logo-small-title">
+  <title id="llm-logo-small-title">llm-office</title>
+  <!-- The llm-office mark at 16 units, for 16 and 32 px: every edge on a pixel boundary.
+       Written by `npm run logo` from the geometry in scripts/icons.mjs: change the numbers there, not this file. -->
+  <defs><linearGradient id="llm-logo-small-tile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4F46E5"/><stop offset="0.5" stop-color="#7C3AED"/><stop offset="1" stop-color="#C026D3"/></linearGradient><filter id="llm-logo-small-shadow" x="-30%" y="-30%" width="160%" height="170%"><feDropShadow dx="0" dy="0.4" stdDeviation="0.4" flood-color="#1E1B4B" flood-opacity="0.26"/></filter></defs>
+  <rect width="16" height="16" rx="3.5" fill="url(#llm-logo-small-tile)"/>
+  <path d="M4.5 2 H10 L13 5 V9.5 A1.5 1.5 0 0 1 11.5 11 H7.5 L5 13.5 V11 H4.5 A1.5 1.5 0 0 1 3 9.5 V3.5 A1.5 1.5 0 0 1 4.5 2 Z" fill="#FFFFFF" filter="url(#llm-logo-small-shadow)"/>
+  <path d="M10 2 L13 5 H10.5 A0.5 0.5 0 0 1 10 4.5 Z" fill="#C4B5FD"/>
+  <circle cx="5" cy="7" r="1.1" fill="#10B981"/>
+  <circle cx="8" cy="7" r="1.1" fill="#3B82F6"/>
+  <circle cx="11" cy="7" r="1.1" fill="#F59E0B"/>
+</svg>

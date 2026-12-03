@@ -1,0 +1,58 @@
+name: pages
+
+# Build the static bundle, test it, and publish dist/ to GitHub Pages.
+#
+# Everything a person downloads is built here from this repository: dist/ is the whole
+# add-in — index.html, the icons, network-contract.txt and one manifest, manifest.xml, which
+# declares the Workbook, Document and Presentation hosts — and after the page has loaded the
+# only network destination it may contact is the model server that person configured in the
+# pane.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # No dependencies to install: the build and the tests use Node only.
+      - name: Test
+        run: npm test
+      - name: Dist matches the tree
+        run: npm run build -- --check
+      - uses: actions/configure-pages@v5
+        id: pages
+      - name: Build for this Pages URL
+        run: npm run build -- --pages "${{ steps.pages.outputs.base_url }}/"
+      # One manifest for all three hosts, with this workflow's URL already in it: it is what a
+      # person sideloads, and what `npm run sideload -- install --url <this url>` renders again.
+      - name: Exactly one manifest in dist/
+        run: test "$(ls dist/*.xml | wc -l)" -eq 1 && test -f dist/manifest.xml
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

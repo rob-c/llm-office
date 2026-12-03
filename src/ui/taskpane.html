@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- The policy is written here by scripts/build.mjs, first in the head, before
+         anything that could make a request. It is a meta element because GitHub Pages
+         sends no CSP header and a static file cannot. -->
+    <!-- BUILD:META -->
+    <title>llm-office</title>
+    <!-- The favicon is the mark itself, inlined by scripts/build.mjs as a data: URL at 16 and
+         32 px: a file beside the page would be another request for the network contract to
+         explain, and the policy already permits data: images. -->
+    <!-- BUILD:FAVICON -->
+    <!-- BUILD:STYLE -->
+  </head>
+  <body>
+    <div id="app" class="app" data-view="loading"></div>
+    <!-- Office.js is the host runtime, required by every Office add-in, and the only
+         script in this page that we did not build. The build writes the tag from
+         src/core/csp.js so the policy and the address cannot drift apart. -->
+    <!-- BUILD:OFFICEJS -->
+    <!-- BUILD:SCRIPT -->
+  </body>
+</html>
