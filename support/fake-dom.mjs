@@ -220,8 +220,12 @@ class FakeElement extends FakeNodeBase {
   }
 
   set innerHTML(value) {
+    // The pane renders Markdown through innerHTML, so this is a real (small) HTML parser
+    // rather than a place to keep a string: text content, elements and attributes all have to
+    // be there afterwards, or a test could not read what a person reads.
     this._html = String(value);
     this.replaceChildren();
+    parseInto(this, this._html, this._document);
   }
 
   // ── events
@@ -298,6 +302,48 @@ class FakeElement extends FakeNodeBase {
     };
     walk(this);
     return found;
+  }
+}
+
+const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", apos: "'", nbsp: " ", hellip: "…", mdash: "—", ndash: "–", middot: "·" };
+
+/** The text with its entities resolved, as a browser would show it. */
+function decodeEntities(text) {
+  return String(text).replace(/&(#?[a-zA-Z0-9]+);/g, (whole, name) => ENTITIES[name] ?? whole);
+}
+
+/** Parse HTML into fake nodes under `parent`. Enough for what the pane renders, and no more. */
+function parseInto(parent, html, document) {
+  const source = String(html ?? "");
+  const stack = [parent];
+  let at = 0;
+  while (at < source.length) {
+    const open = source.indexOf("<", at);
+    const text = open === -1 ? source.slice(at) : source.slice(at, open);
+    if (text) stack[stack.length - 1].appendChild(document.createTextNode(decodeEntities(text)));
+    if (open === -1) break;
+    const close = source.indexOf(">", open);
+    if (close === -1) {
+      stack[stack.length - 1].appendChild(document.createTextNode(decodeEntities(source.slice(open))));
+      break;
+    }
+    const tag = source.slice(open + 1, close).trim();
+    at = close + 1;
+    if (tag.startsWith("!--") || tag.startsWith("!")) continue;
+    if (tag.startsWith("/")) {
+      if (stack.length > 1) stack.pop();
+      continue;
+    }
+    const selfClosing = tag.endsWith("/");
+    const name = tag.split(/\s+/)[0].replace(/\/$/, "");
+    const element = document.createElement(name);
+    for (const match of tag.matchAll(/([a-zA-Z_:][-\w:.]*)(?:\s*=\s*("([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g)) {
+      const [, attribute, , quoted, single, bare] = match;
+      if (attribute === name || attribute === "/") continue;
+      element.setAttribute(attribute, decodeEntities(quoted ?? single ?? bare ?? ""));
+    }
+    stack[stack.length - 1].appendChild(element);
+    if (!selfClosing && !["br", "img", "input", "hr", "meta", "link"].includes(name.toLowerCase())) stack.push(element);
   }
 }
 

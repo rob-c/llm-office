@@ -875,10 +875,12 @@ function settingsView() {
         document.getElementById("field-model").value = models[0].id;
       }
     } catch (error) {
-      messages.replaceChildren(
-        h("p", { class: "field-error" }, error?.message ?? String(error)),
-        hintFor(error) ? h("p", { class: "field-hint warn" }, hintFor(error)) : null,
-      );
+      // replaceChildren(null) would append the text "null": an error with no hint gets one
+      // paragraph, not a second one saying nothing.
+      const hint = hintFor(error);
+      const lines = [h("p", { class: "field-error" }, error?.message ?? String(error))];
+      if (hint) lines.push(h("p", { class: "field-hint warn" }, hint));
+      messages.replaceChildren(...lines);
     } finally {
       // Restore the guard to the persisted settings until the user presses Save.
       connect();

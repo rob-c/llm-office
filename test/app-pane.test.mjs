@@ -24,15 +24,15 @@ const SCENARIOS = join(HERE, "..", "support", "pane");
 const CASES = [
   {
     file: "settings.mjs",
-    what: "a first run with no Office: the settings screen, listing models, a refused save, clearing, the network panel",
+    what: "a first run with no Office: the settings screen, saved profiles, listing models, a refused save, clearing, the network panel",
   },
   {
     file: "chat.mjs",
-    what: "a configured pane in Excel: thinking, tool calls and their chips, a refusal, a fault, a stop, a tab switch",
+    what: "a configured pane in a plain page: thinking, the answer streamed, a refusal, a stop, a dead server, a new chat",
   },
   {
-    file: "generic.mjs",
-    what: "Office is there but onReady throws: the common document API, and a pane with nothing configured",
+    file: "office-throws.mjs",
+    what: "Office is there but its runtime throws: the pane opens anyway, unconfigured",
   },
   {
     file: "office-ready.mjs",
@@ -40,7 +40,7 @@ const CASES = [
   },
   {
     file: "office-timeout.mjs",
-    what: "onReady never answers: the five-second wait, a URL a browser will not send, a send stopped by the settings check",
+    what: "onReady never answers: the five-second wait, and the pane opens without a host",
   },
 ];
 
