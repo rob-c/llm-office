@@ -183,8 +183,16 @@ test("every verb runs again against a document that has a shape a person would r
   // its style and a slide by its title, so those branches need a document that has them.
   const SHAPED = {
     excel: { name: "Sales", text: "Region", values: [["North", 10], ["South", 20]], numberFormat: "0.0%" },
-    word: { name: "Heading 1", text: "Introduction", style: "Heading 1", title: "Report" },
-    powerpoint: { name: "Title 1", text: "Welcome", title: "Introduction", shapes: 3, size: 2 },
+    word: { name: "Heading 1", text: "Introduction", style: "Heading 1", title: "Report", _items: 3, _names: ["Heading 1", "Body Text", "Caption"] },
+    powerpoint: {
+      name: "Title 1",
+      text: "Welcome",
+      title: "Introduction",
+      shapes: 3,
+      size: 2,
+      _items: 3,
+      _names: ["Title 1", "Content Placeholder 2", "Shape 1"],
+    },
   };
   for (const spec of HOSTS) {
     const { adapter } = await adapterFor(spec, { scalars: SHAPED[spec.host] });

@@ -114,7 +114,17 @@ function proxyFor(path, calls, depth, empty = false, overrides = null) {
 
       // Collections: one element, so a loop over items runs once and terminates — or none at
       // all, which is how the "there is nothing there" half of every adapter branch is reached.
-      if (key === "items") return empty ? [] : [proxyFor([...path, "items[0]"], calls, depth + 1, empty, overrides)];
+      if (key === "items") {
+        if (empty) return [];
+        // A collection can be told how many things it holds, and what each is called: a slide
+        // with three named shapes is how the geometry verbs (align, distribute, reorder,
+        // cover-check) reach the half of their code that needs more than one shape.
+        const howMany = Number(overrides?._items ?? 0) || 1;
+        return Array.from({ length: howMany }, (_, index) => {
+          const perItem = overrides?._names?.[index] === undefined ? null : { ...overrides, name: overrides._names[index] };
+          return proxyFor([...path, `items[${index}]`], calls, depth + 1, empty, perItem ?? overrides);
+        });
+      }
       if (key === "length") return empty ? 0 : 1;
       if (key === "isNullObject" || key === "isNull") return empty;
       if (key === "text") return empty ? "" : SCALARS.text;
@@ -195,17 +205,36 @@ export function sampleArgs(def = {}) {
  * @returns {object[]}
  */
 export function sampleVariants(def = {}) {
+  const parameters = Object.entries(def.parameters ?? {});
+  const sets = [];
+
+  // Every enum value once, with the rest of the arguments as they were: a verb that accepts
+  // "chart_type" or "location" has a branch per value, and only the first and last are useful.
+  for (const [name, spec] of parameters) {
+    if (!Array.isArray(spec.enum)) continue;
+    for (const value of spec.enum) {
+      sets.push({ ...sampleArgs(def), [name]: value });
+    }
+  }
+
+  // One set leaning the other way on every choice at once (the last enum value, the other
+  // boolean, one row rather than two).
   const flipped = {};
-  const minimal = {};
-  for (const [name, spec] of Object.entries(def.parameters ?? {})) {
+  for (const [name, spec] of parameters) {
     if (Array.isArray(spec.enum) && spec.enum.length > 1) flipped[name] = spec.enum[spec.enum.length - 1];
     else if (spec.type === "boolean") flipped[name] = false;
     else if (spec.type === "number" || spec.type === "integer") flipped[name] = 1;
     else if (spec.type === "array") flipped[name] = [[1]];
     else flipped[name] = "B2:C3";
-    if ((def.required ?? []).includes(name)) minimal[name] = sampleValue(name, spec);
   }
-  return [flipped, minimal];
+  sets.push(flipped);
+
+  // Only what the verb requires: the "everything optional was left out" half.
+  const minimal = {};
+  for (const [name, spec] of parameters) if ((def.required ?? []).includes(name)) minimal[name] = sampleValue(name, spec);
+  sets.push(minimal);
+
+  return sets;
 }
 
 function sampleValue(name, spec = {}) {
