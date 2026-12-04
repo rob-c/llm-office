@@ -182,7 +182,16 @@ test("every verb runs again against a document that has a shape a person would r
   // The generic double answers with neutral values on purpose; a Word heading is recognised by
   // its style and a slide by its title, so those branches need a document that has them.
   const SHAPED = {
-    excel: { name: "Sales", text: "Region", values: [["North", 10], ["South", 20]], numberFormat: "0.0%" },
+    excel: {
+      name: "Sales",
+      text: "Region",
+      values: [["North", 10], ["South", 20]],
+      numberFormat: "0.0%",
+      formulas: [["=A1*2"]],
+      // A workbook that calculates: what is read back is a function of what was written, which
+      // is what excel.goal_seek needs in order to converge.
+      _evaluate: (x) => x * x,
+    },
     word: { name: "Heading 1", text: "Introduction", style: "Heading 1", title: "Report", _items: 6, _names: ["Heading 1", "Body Text", "Caption"] },
     powerpoint: {
       name: "Title 1",

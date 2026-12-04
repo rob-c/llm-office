@@ -127,11 +127,17 @@ function proxyFor(path, calls, depth, empty = false, overrides = null) {
       }
       if (key === "length") return empty ? 0 : 1;
       if (key === "isNullObject" || key === "isNull") return empty;
+      // A fixture's own answer comes first: text, values and formulas are the three a shaped
+      // double most often names (a Word heading, a range of numbers, a formula), and answering
+      // them from the generic defaults first made most fixtures silently inert.
+      if (overrides && key === "values" && typeof overrides._evaluate === "function") {
+        return [[overrides._evaluate(overrides._state?.last ?? 0)]];
+      }
+      if (overrides && key in overrides) return overrides[key];
       if (key === "text") return empty ? "" : SCALARS.text;
       if (key === "values") return empty ? [] : SCALARS.values;
       if (key === "formulas") return empty ? [] : SCALARS.formulas;
       if (key === "rowCount" || key === "columnCount") return empty ? 0 : 2;
-      if (overrides && key in overrides) return overrides[key];
       if (key in SCALARS && SCALARS[key] !== null) return SCALARS[key];
 
       // Everything else is another object — which is also callable, so `x.workbook` and
@@ -148,6 +154,12 @@ function proxyFor(path, calls, depth, empty = false, overrides = null) {
     // write and let it happen, or an adapter that sets a property would throw here.
     set(_target, key, value) {
       calls.push({ path: `${at}.${String(key)}`, args: [value], write: true });
+      // A double given _evaluate remembers what was written, so a later read can be a function
+      // of it: that is how a solver such as goal seek reaches its answer here.
+      if (key === "values" && overrides) {
+        overrides._state ??= { last: 0 };
+        overrides._state.last = Number(value?.[0]?.[0] ?? 0);
+      }
       return true;
     },
     has() {
