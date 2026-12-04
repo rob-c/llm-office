@@ -48,6 +48,11 @@ const SCALARS = {
   top: 0,
   title: "",
   isNullObject: false,
+  // A range is not part of a spilled array formula unless a test says so: `hasSpill: false`
+  // is what lets a write go ahead, and it is the answer Office gives for an ordinary range.
+  hasSpill: false,
+  rowIndex: 0,
+  columnIndex: 0,
   valueTypes: [["String"]],
   fontSize: 11,
   currentRegion: null,

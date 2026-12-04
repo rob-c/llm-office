@@ -31,6 +31,10 @@ const CASES = [
     what: "a configured pane in a plain page: thinking, the answer streamed, a refusal, a stop, a dead server, a new chat",
   },
   {
+    file: "office-writes.mjs",
+    what: "a pane allowed to write: an applied change and its undo, a review card applied and discarded, and a refusal in read-only mode",
+  },
+  {
     file: "office-throws.mjs",
     what: "Office is there but its runtime throws: the pane opens anyway, unconfigured",
   },
