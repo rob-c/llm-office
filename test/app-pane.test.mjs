@@ -31,6 +31,10 @@ const CASES = [
     what: "a configured pane in a plain page: thinking, the answer streamed, a refusal, a stop, a dead server, a new chat",
   },
   {
+    file: "office-history.mjs",
+    what: "undo, redo, a restore point, attaching a text file, and starting a new chat",
+  },
+  {
     file: "office-composer.mjs",
     what: "the composer's own machinery: the slash palette, the @mention popup, and the one question a tool call may ask a person",
   },

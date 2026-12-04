@@ -6,7 +6,7 @@
     <!-- The policy is written here by scripts/build.mjs, first in the head, before
          anything that could make a request. It is a meta element because GitHub Pages
          sends no CSP header and a static file cannot. -->
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-QLbE1Bu8FfdvjSfVwrSRKPq7dOyj+swnGAwrZV0kuI8=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-//k2dlgTe0v9xDDh6PUqWBNH6zIdaMcU4NxmmIgplT8=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
   <meta name="referrer" content="no-referrer" />
   <meta http-equiv="X-DNS-Prefetch-Control" content="off" />
     <!--
@@ -16124,7 +16124,7 @@ const { AUTH_KINDS, DEFAULTS, applyProfile, clearSettings, deleteProfile, loadSe
 const { createSkillTools } = await __llmRequire("src/core/skillTools.js");
 const { appendToJournal, describeUndo, markRedone, markReverted, planRedo, planUndo } = await __llmRequire("src/core/undo.js");
 const { VERBS, readsDocumentContent, toolDefinitions } = await __llmRequire("src/core/verbs.js");
-const { attachmentMessage, imageMessage, resolveAttachment } = await __llmRequire("src/core/vision.js");
+const { attachedText, attachmentMessage, imageMessage, resolveAttachment } = await __llmRequire("src/core/vision.js");
 const { armYolo, endedBecause, formatRemaining, tickYolo } = await __llmRequire("src/core/yolo.js");
 const { createAdapterFor, detectHost, gateVerbs, hostLabel } = await __llmRequire("src/hosts/registry.js");
 const { LOGO_MARK_SVG } = await __llmRequire("src/ui/logo.js");
@@ -18498,7 +18498,10 @@ async function send() {
 
   let userMsg = { role: "user", content: text };
   if (textAttachments.length) {
-    const blocks = textAttachments.map((a) => attachmentMessage(a.name, a.text)).join("\n\n");
+    // attachedText, not attachmentMessage: a text file goes in as a named, fenced block. The
+    // message helper is for images, and passing a file's contents as its image list threw on
+    // every send with a file attached (found by support/pane/office-history.mjs).
+    const blocks = textAttachments.map((a) => attachedText(a.name, a.text)).join("\n\n");
     userMsg = { role: "user", content: `${text}\n\n${blocks}` };
   }
   if (imageAttachments.length) {

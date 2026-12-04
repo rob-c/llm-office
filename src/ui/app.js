@@ -55,7 +55,7 @@ import {
 import { createSkillTools } from "../core/skillTools.js";
 import { appendToJournal, describeUndo, markRedone, markReverted, planRedo, planUndo } from "../core/undo.js";
 import { VERBS, readsDocumentContent, toolDefinitions } from "../core/verbs.js";
-import { attachmentMessage, imageMessage, resolveAttachment } from "../core/vision.js";
+import { attachedText, attachmentMessage, imageMessage, resolveAttachment } from "../core/vision.js";
 import { armYolo, endedBecause, formatRemaining, tickYolo } from "../core/yolo.js";
 import { createAdapterFor, detectHost, gateVerbs, hostLabel } from "../hosts/registry.js";
 import { LOGO_MARK_SVG } from "./logo.js";
@@ -2429,7 +2429,10 @@ async function send() {
 
   let userMsg = { role: "user", content: text };
   if (textAttachments.length) {
-    const blocks = textAttachments.map((a) => attachmentMessage(a.name, a.text)).join("\n\n");
+    // attachedText, not attachmentMessage: a text file goes in as a named, fenced block. The
+    // message helper is for images, and passing a file's contents as its image list threw on
+    // every send with a file attached (found by support/pane/office-history.mjs).
+    const blocks = textAttachments.map((a) => attachedText(a.name, a.text)).join("\n\n");
     userMsg = { role: "user", content: `${text}\n\n${blocks}` };
   }
   if (imageAttachments.length) {
