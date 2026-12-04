@@ -191,7 +191,7 @@ test("every verb runs again against a document that has a shape a person would r
       shapes: 3,
       size: 2,
       _items: 3,
-      _names: ["Title 1", "Content Placeholder 2", "Shape 1"],
+      _names: ["Title 1", "Content Placeholder 2", "Shape 1", "a", "b", "c"],
     },
   };
   for (const spec of HOSTS) {

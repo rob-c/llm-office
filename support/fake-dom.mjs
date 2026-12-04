@@ -402,6 +402,7 @@ function canvasContext(canvas) {
 
 function matchesSimple(node, step) {
   if (!step) return false;
+  if (step === "*") return true;
   if (step.startsWith("#")) return node.id === step.slice(1);
   if (step.startsWith(".")) return node.classList.contains(step.slice(1));
   return node.localName === step.toLowerCase();

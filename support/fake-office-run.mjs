@@ -246,7 +246,9 @@ function sampleValue(name, spec = {}) {
     case "boolean":
       return true;
     case "array":
-      return spec.items?.type === "array" ? [["a", "b"], ["c", "d"]] : ["a", "b"];
+      // A list argument is usually a list of names (shapes, paragraphs, sheets), and an
+      // array-typed list is a grid of values.
+      return spec.items?.type === "array" ? [["a", "b"], ["c", "d"]] : ["a", "b", "c"];
     case "object":
       return {};
     default:
