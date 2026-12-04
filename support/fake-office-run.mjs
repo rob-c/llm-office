@@ -260,6 +260,9 @@ function sampleString(name) {
   if (/address|range|cell|target|area|source/i.test(name)) return "A1:B2";
   if (/sheet|worksheet/i.test(name)) return "Sheet1";
   if (/table/i.test(name)) return "Table1";
+  // A chart's *type* is an enum-ish word, while a chart's *name* is a label: the arguments
+  // generated here are meant to be accepted, so the type has to be one Excel knows.
+  if (/chart_?type|^type$/i.test(name)) return "column";
   if (/chart/i.test(name)) return "Chart 1";
   if (/pivot/i.test(name)) return "Pivot1";
   if (/shape|name|id/i.test(name)) return "Shape 1";
