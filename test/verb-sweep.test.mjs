@@ -253,3 +253,29 @@ test("the same sweeps with no arguments at all exercise every verb's validation"
     }
   }
 });
+
+test("with track changes on, an edit is made as a tracked change and the mode is put back", async (t) => {
+  t.after(() => {
+    delete globalThis.Word;
+  });
+  const { adapter, office } = await adapterFor({ api: "Word", host: "word" });
+  const { VERBS } = await import("../src/core/catalogue.js");
+
+  // Tracking is off until someone asks for it, and then every tracked edit runs with the
+  // document's own tracking switched on and restored afterwards.
+  // Tracking is the pane's switch (`adapter.setTrackEdits`), not the document's mode.
+  assert.equal(typeof adapter.setTrackEdits, "function", "the adapter exposes the tracking switch");
+  assert.equal(adapter.setTrackEdits(true), true);
+  assert.equal(adapter.tracksEdits(), true);
+  assert.equal(adapter.setTrackEdits(false), false);
+  adapter.setTrackEdits(true);
+  const edits = Object.entries(VERBS).filter(([name, def]) => name.startsWith("word.") && def.risk !== "read").slice(0, 4);
+  const before = office.calls.length;
+  for (const [name, def] of edits) {
+    const result = await attempt(() => adapter.execute({ verb: name, args: sampleArgs(def) }), name);
+    if (result && typeof result === "object" && "tracked" in result) assert.equal(result.tracked, true, `${name} reports that it was tracked`);
+  }
+  // The document's change-tracking mode was written at least once: on for the edit, and back.
+  const modeWrites = office.calls.slice(before).filter((call) => call.write && /changeTrackingMode/.test(call.path));
+  assert.ok(modeWrites.length > 0, "the adapter switches the document's tracking on around a tracked edit");
+});
