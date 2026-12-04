@@ -78,11 +78,11 @@ const SCALARS = {
  * @param {Array} [o.calls]     the call log
  * @param {number} [o.depth]    how deep the proxy chain may go before it stops recursing
  */
-export function permissive(path = ["context"], calls = [], depth = 0, empty = false) {
-  return proxyFor(path, calls, depth, empty);
+export function permissive(path = ["context"], calls = [], depth = 0, empty = false, overrides = null) {
+  return proxyFor(path, calls, depth, empty, overrides);
 }
 
-function proxyFor(path, calls, depth, empty = false) {
+function proxyFor(path, calls, depth, empty = false, overrides = null) {
   const target = function officeObject() {};
   const at = path.join(".");
 
@@ -114,24 +114,25 @@ function proxyFor(path, calls, depth, empty = false) {
 
       // Collections: one element, so a loop over items runs once and terminates — or none at
       // all, which is how the "there is nothing there" half of every adapter branch is reached.
-      if (key === "items") return empty ? [] : [proxyFor([...path, "items[0]"], calls, depth + 1, empty)];
+      if (key === "items") return empty ? [] : [proxyFor([...path, "items[0]"], calls, depth + 1, empty, overrides)];
       if (key === "length") return empty ? 0 : 1;
       if (key === "isNullObject" || key === "isNull") return empty;
       if (key === "text") return empty ? "" : SCALARS.text;
       if (key === "values") return empty ? [] : SCALARS.values;
       if (key === "formulas") return empty ? [] : SCALARS.formulas;
       if (key === "rowCount" || key === "columnCount") return empty ? 0 : 2;
+      if (overrides && key in overrides) return overrides[key];
       if (key in SCALARS && SCALARS[key] !== null) return SCALARS[key];
 
       // Everything else is another object — which is also callable, so `x.workbook` and
       // `x.getRange("A1")` are the same shape here — and the chain may go no deeper than this.
       if (depth > 12) return undefined;
-      return proxyFor([...path, key], calls, depth + 1, empty);
+      return proxyFor([...path, key], calls, depth + 1, empty, overrides);
     },
     apply(_target, _thisArg, args) {
       calls.push({ path: at, args });
       if (depth > 12) return undefined;
-      return proxyFor([...path, "()"], calls, depth + 1, empty);
+      return proxyFor([...path, "()"], calls, depth + 1, empty, overrides);
     },
     // Office objects are written to (`table.name = "…"`, `range.formulas = [...]`): record the
     // write and let it happen, or an adapter that sets a property would throw here.
@@ -151,10 +152,14 @@ function proxyFor(path, calls, depth, empty = false) {
  * context, plus the call log.
  *
  * @param {string} [name] the global's name, for the log paths
+ * @param {object} [o]
+ * @param {boolean} [o.empty]   no sheets, no slides, a null used range: the "nothing there" half
+ * @param {object} [o.scalars]  properties to answer with, for host-shaped fixtures (a Word style,
+ *                              a slide title) — the generic defaults are deliberately neutral
  */
-export function officeGlobal(name = "Excel", { empty = false } = {}) {
+export function officeGlobal(name = "Excel", { empty = false, scalars = null } = {}) {
   const calls = [];
-  const context = permissive([`${name}.context`], calls, 0, empty);
+  const context = permissive([`${name}.context`], calls, 0, empty, scalars);
   return {
     calls,
     context,

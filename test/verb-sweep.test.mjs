@@ -26,6 +26,16 @@ const HOSTS = [
 
 const CODES_SET = new Set(Object.values(CODES));
 
+/** Run an adapter call, insisting that a failure is a coded refusal and not a crash. */
+async function attempt(run, what) {
+  try {
+    return await run();
+  } catch (error) {
+    assert.ok(error instanceof HostError, `${what} threw ${error?.name}: ${error?.message}`);
+    return undefined;
+  }
+}
+
 /** Build a host adapter against a fresh double, and hand back both. */
 async function adapterFor({ api, host }, options = {}) {
   const office = officeGlobal(api, options);
@@ -129,6 +139,63 @@ test("every verb runs a second time with different arguments, which is the other
           assert.ok(error instanceof HostError, `${name} with a variant threw ${error?.name}: ${error?.message}`);
         }
       }
+    }
+  }
+});
+
+test("the adapter's own surface — facts, snapshot, selection, capabilities — answers too", async (t) => {
+  t.after(() => {
+    for (const spec of HOSTS) delete globalThis[spec.api];
+  });
+  for (const spec of HOSTS) {
+    for (const options of [{}, { empty: true }]) {
+      const { adapter } = await adapterFor(spec, options);
+      // These are what the pane and the prompt builder ask for before any verb is called: the
+      // map of the document, and what the person has selected.
+      for (const name of ["capabilities", "facts", "snapshot", "selection", "mentionables", "probeAdditive"]) {
+        if (typeof adapter[name] !== "function") continue;
+        const args = name === "probeAdditive" ? { verb: `${spec.prefix}write_range`, args: { address: "A1", values: [[1]] } } : {};
+        const value = await attempt(() => adapter[name](args), `${spec.host}.${name}`);
+        // Null is a legitimate answer here — no selection, nothing to snapshot — so the claim
+        // is only that the call completes or refuses with a code.
+        void value;
+      }
+      // A change's before-state can be completed as well as captured.
+      if (typeof adapter.completeInverse === "function") {
+        await attempt(() => adapter.completeInverse({ verb: `${spec.prefix}write_range`, args: { address: "A1", values: [[1]] } }, { ok: true }), `${spec.host}.completeInverse`);
+      }
+      if (typeof adapter.navigate === "function") {
+        await attempt(() => adapter.navigate(`${spec.prefix === "ppt." ? "ppt" : spec.host}:1`), `${spec.host}.navigate`);
+      }
+      // Version and the lock are how the drift detector and the serialised runner see the file.
+      if (typeof adapter.version === "function") assert.equal(typeof adapter.version(), "number");
+      if (typeof adapter.bumpVersion === "function") adapter.bumpVersion();
+      if (typeof adapter.withLock === "function") await adapter.withLock(async () => "ran");
+    }
+  }
+});
+
+test("every verb runs again against a document that has a shape a person would recognise", async (t) => {
+  t.after(() => {
+    for (const spec of HOSTS) delete globalThis[spec.api];
+  });
+  // The generic double answers with neutral values on purpose; a Word heading is recognised by
+  // its style and a slide by its title, so those branches need a document that has them.
+  const SHAPED = {
+    excel: { name: "Sales", text: "Region", values: [["North", 10], ["South", 20]], numberFormat: "0.0%" },
+    word: { name: "Heading 1", text: "Introduction", style: "Heading 1", title: "Report" },
+    powerpoint: { name: "Title 1", text: "Welcome", title: "Introduction", shapes: 3, size: 2 },
+  };
+  for (const spec of HOSTS) {
+    const { adapter } = await adapterFor(spec, { scalars: SHAPED[spec.host] });
+    const verbs = Object.entries(VERBS).filter(([name]) => name.startsWith(spec.prefix));
+    for (const [name, def] of verbs) {
+      for (const args of [sampleArgs(def), ...sampleVariants(def)]) {
+        await attempt(() => adapter.execute({ verb: name, args }), `${spec.host}.${name} (shaped)`);
+      }
+    }
+    for (const name of ["facts", "snapshot", "selection", "mentionables"]) {
+      if (typeof adapter[name] === "function") await attempt(() => adapter[name](), `${spec.host}.${name} (shaped)`);
     }
   }
 });
