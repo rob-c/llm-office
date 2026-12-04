@@ -862,7 +862,14 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
   async function captureInverse(change) {
     await loadExtra(); // what was there before is read with the verbs themselves
     inverse ??= (await import("./inverse.js")).inverseFor({ ...helpers(), CREATED, AGGREGATIONS });
-    return inverse(change);
+    // asHostError: reading the before-state parses the same arguments the verb did, so an
+    // argument that would not parse is a coded HostError here too — a bare Error out of the
+    // undo path is what the pane shows when it has no idea what to say.
+    try {
+      return await inverse(change);
+    } catch (error) {
+      throw asHostError(error);
+    }
   }
 
   /** Is an "additive" verb really additive here? */

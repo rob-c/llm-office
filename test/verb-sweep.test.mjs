@@ -306,3 +306,29 @@ test("add_slide places a title and bullets, and adds a text box where the layout
     "the slide was written through the office double",
   );
 });
+
+test("every excel write has an undo, or says plainly that it has none", async (t) => {
+  t.after(() => {
+    delete globalThis.Excel;
+  });
+  const { adapter } = await adapterFor({ api: "Excel", host: "excel" });
+  const { VERBS } = await import("../src/core/catalogue.js");
+
+  let withUndo = 0;
+  for (const [name, def] of Object.entries(VERBS)) {
+    if (!name.startsWith("excel.") || def.risk === "read") continue;
+    const args = sampleArgs(def);
+    const result = await adapter.execute({ verb: name, args }).catch((error) => error);
+    const change = { verb: name, args, result: result instanceof Error ? null : result };
+    // The pane asks for the undo of everything it applies. A nil answer (nothing to undo) and a
+    // coded refusal are both answers; a bare Error would reach the pane with no code to show.
+    const undo = await adapter.captureInverse(change).catch((error) => error);
+    if (undo instanceof Error) assert.equal(undo.name, "HostError", `${name}: captureInverse threw a bare ${undo.name}`);
+    if (undo instanceof Error) continue;
+    if (undo && typeof undo === "object") {
+      assert.ok(typeof undo.verb === "string", `${name}: the undo names a verb`);
+      withUndo += 1;
+    }
+  }
+  assert.ok(withUndo > 0, "some excel writes can be undone");
+});

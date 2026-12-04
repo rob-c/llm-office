@@ -6,7 +6,7 @@
     <!-- The policy is written here by scripts/build.mjs, first in the head, before
          anything that could make a request. It is a meta element because GitHub Pages
          sends no CSP header and a static file cannot. -->
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-//k2dlgTe0v9xDDh6PUqWBNH6zIdaMcU4NxmmIgplT8=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-z4EhykR5wEYXv6DEIEHZOGrywzffmBNi+xFwLQJWXE8=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
   <meta name="referrer" content="no-referrer" />
   <meta http-equiv="X-DNS-Prefetch-Control" content="off" />
     <!--
@@ -10906,7 +10906,14 @@ function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, recalcT
   async function captureInverse(change) {
     await loadExtra(); // what was there before is read with the verbs themselves
     inverse ??= (await __llmRequire("src/hosts/excel/inverse.js")).inverseFor({ ...helpers(), CREATED, AGGREGATIONS });
-    return inverse(change);
+    // asHostError: reading the before-state parses the same arguments the verb did, so an
+    // argument that would not parse is a coded HostError here too — a bare Error out of the
+    // undo path is what the pane shows when it has no idea what to say.
+    try {
+      return await inverse(change);
+    } catch (error) {
+      throw asHostError(error);
+    }
   }
 
   /** Is an "additive" verb really additive here? */
