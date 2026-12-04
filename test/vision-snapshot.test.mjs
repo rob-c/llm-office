@@ -280,3 +280,60 @@ test("a snapshot for any host, including the one that is not a document", () => 
   assert.equal(snapshotText("unknown", { a: 1 }), '{"a":1}', "anything else is JSON, so nothing is lost");
   assert.equal(snapshotText("unknown", undefined), "{}");
 });
+
+// ─────────────────────────────────────────────── the Office.js reference index
+
+test("the index is read once from disk, and the pane's fetch path is exercised too", async () => {
+  const { fetchApiIndex, formatMatches, loadApiIndex, searchApi } = await import("../src/core/apiIndex.js");
+
+  // A reset clears the cache, so the next call has to go and get it.
+  const fromDisk = await fetchApiIndex(undefined, { reset: true });
+  assert.ok(Array.isArray(fromDisk.entries) && fromDisk.entries.length > 10, "the index has entries");
+  const cached = await fetchApiIndex();
+  assert.equal(cached, fromDisk, "the second call is served from memory");
+
+  // The pane has no filesystem: it reads the file from the add-in's own origin (or from the
+  // inlined copy in a direct build), which is the branch a browser takes.
+  const fetched = await fetchApiIndex(new URL("https://pages.example/llm-office/references/officejs.json"), {
+    reset: true,
+    platform: null,
+    fetchImpl: async (url) => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ entries: [{ host: "Excel", name: "Range.getImage", signature: "range.getImage()", note: "png" }] }),
+    }),
+  });
+  assert.equal(fetched.entries.length, 1);
+  // And a platform whose getBuiltinModule is missing takes the same road.
+  const noBuiltins = await fetchApiIndex(undefined, {
+    reset: true,
+    platform: {},
+    fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ entries: [] }) }),
+  });
+  assert.deepEqual(noBuiltins.entries, []);
+
+  // loadApiIndex itself is the synchronous, Node-side reader.
+  await fetchApiIndex(undefined, { reset: true });
+  assert.ok(loadApiIndex().entries.length > 10);
+
+  // Search reads a given index or the loaded one, and an empty query says what to give it.
+  assert.match(searchApi("").note, /give an API name/);
+  const found = searchApi("getImage", { index: { entries: [{ host: "Excel", name: "Range.getImage", signature: "r.getImage()", note: "png" }] } });
+  assert.equal(found.matches.length, 1);
+
+  // A word that appears only in the note still finds the entry, at the lowest score; a host
+  // filter keeps another host's entry out; and a query that matches nothing says so.
+  const index = {
+    entries: [
+      { host: "Excel", name: "Range.getImage", signature: "r.getImage()", note: "renders the range as a png", since: "1.7" },
+      { host: "Word", name: "Body.getOoxml", signature: "b.getOoxml()", note: "the document as a package", since: "1.1" },
+    ],
+  };
+  assert.deepEqual(searchApi("png", { index }).matches.map((m) => m.name), ["Range.getImage"], "a note word is enough");
+  assert.deepEqual(searchApi("getOoxml", { index, host: "Excel" }).matches, [], "the host filter keeps the other host out");
+  assert.deepEqual(searchApi("nothing like this", { index }).matches, []);
+  assert.match(formatMatches(searchApi("nothing like this", { index })), /^No API matched “nothing like this”\./);
+
+  const formatted = formatMatches(searchApi("getImage", { index }));
+  assert.match(formatted, /^Excel · Range\.getImage \(1\.7\)\n  r\.getImage\(\)\n  renders the range as a png$/);
+});
