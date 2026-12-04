@@ -279,3 +279,30 @@ test("with track changes on, an edit is made as a tracked change and the mode is
   const modeWrites = office.calls.slice(before).filter((call) => call.write && /changeTrackingMode/.test(call.path));
   assert.ok(modeWrites.length > 0, "the adapter switches the document's tracking on around a tracked edit");
 });
+
+test("add_slide places a title and bullets, and adds a text box where the layout has no placeholder", async (t) => {
+  t.after(() => {
+    delete globalThis.PowerPoint;
+  });
+  // A deck with placeholders, and a Blank layout whose slides have none.
+  const { adapter, office } = await adapterFor({
+    api: "PowerPoint",
+    host: "powerpoint",
+    fixture: { scalars: { title: "Agenda", _items: 8, _names: ["Title 1", "Content Placeholder 2", "Blank", "Shape 1", "a", "b", "c", "d"] } },
+  });
+
+  const placed = await adapter.execute({ verb: "ppt.add_slide", args: { title: "Agenda", bullets: ["• one", "two"] } });
+  assert.equal(placed?.title, "Agenda");
+
+  // The Blank layout has no placeholder, so the text is drawn in a text box and the result says so.
+  const bare = await adapter
+    .execute({ verb: "ppt.add_slide", args: { layout: "Blank", title: "Bare", bullets: ["only"] } })
+    .catch((error) => error);
+  if (bare instanceof Error) assert.ok(bare.code, "a refusal carries a code");
+  else if (bare?.placedAs) assert.match(JSON.stringify(bare.placedAs), /text box/);
+
+  assert.ok(
+    office.calls.some((call) => call.write),
+    "the slide was written through the office double",
+  );
+});

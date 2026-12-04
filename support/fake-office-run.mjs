@@ -58,7 +58,6 @@ const SCALARS = {
   currentRegion: null,
   href: "",
   slideNumber: 1,
-  layout: null,
   type: "bar",
   source: null,
   isNull: false,
@@ -254,15 +253,25 @@ function sampleValue(name, spec = {}) {
   switch (spec.type) {
     case "number":
     case "integer":
-      return /rows|count|max|limit|size|index|width|height|font/i.test(name) ? 2 : 1;
+      // A chart is sized in points (160–960 wide, 120–540 high), so a width of 2 is refused;
+      // anything that names a size gets a plausible one.
+      if (/width|height/i.test(name)) return /height/i.test(name) ? 300 : 480;
+      return /rows|count|max|limit|size|index|font/i.test(name) ? 2 : 1;
     case "boolean":
       return true;
     case "array":
       // A list argument is usually a list of names (shapes, paragraphs, sheets), and an
       // array-typed list is a grid of values.
+      // A chart's series is a list of objects whose values must outnumber nothing: as many as
+      // there are categories, or the verb refuses before it draws anything.
+      if (/series/i.test(name) || spec.items?.type === "object") return [{ name: "Series 1", values: [1, 2, 3] }];
+      // A list of colours is a list of colours: names there are refused one by one.
+      if (/colou?rs?|fills?|palette/i.test(name)) return ["#1B5E20", "#0D47A1", "#B71C1C"];
       return spec.items?.type === "array" ? [["a", "b"], ["c", "d"]] : ["a", "b", "c"];
     case "object":
-      return {};
+      // A chart series is the one object argument with a shape the host checks: a name and
+      // the same number of values as there are categories, or the verb refuses.
+      return /series|dataset/i.test(name) ? { name: "Series 1", values: [1, 2, 3] } : {};
     default:
       return sampleString(name);
   }
@@ -278,11 +287,12 @@ function sampleString(name) {
   if (/chart/i.test(name)) return "Chart 1";
   if (/pivot/i.test(name)) return "Pivot1";
   if (/shape|name|id/i.test(name)) return "Shape 1";
-  if (/color|colour|fill|font/i.test(name)) return "#1B5E20";
+  if (/color|colour|fill|font|outline|accent|border|background/i.test(name)) return "#1B5E20";
   if (/formula/i.test(name)) return "=SUM(A1:A2)";
   if (/text|body|content|html|markdown|value/i.test(name)) return "hello";
   if (/style/i.test(name)) return "TableStyleMedium2";
   if (/path|file|url/i.test(name)) return "https://example.test/x.png";
+  if (/layout/i.test(name)) return "Title 1";
   if (/slide/i.test(name)) return "1";
   return "x";
 }
