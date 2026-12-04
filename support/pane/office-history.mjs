@@ -79,19 +79,23 @@ assert.match(app().textContent, /done\.|Put it back|redo/i);
 
 // ── the timeline drawer lists what was applied, with a restore point to go back to
 
-const timeline = buttonIn(document.querySelector("#undo-bar")?.parentElement ?? app(), /Timeline|▾/);
-if (timeline) {
-  timeline.click();
-  const drawer = document.getElementById("timeline-drawer");
-  assert.ok(drawer, "the drawer opens");
-  assert.match(textOf(drawer), /Applied changes/);
-  const restore = buttonIn(drawer, /Restore/);
-  if (restore) {
-    const beforeRestore = writes();
-    restore.click();
-    await waitFor(() => writes() >= beforeRestore, "the restore to run through the adapter");
-  }
-}
+// The timeline toggle is the "N applied ▾" button on the undo bar.
+const timeline = document.querySelector("#undo-bar .timeline-toggle");
+assert.ok(timeline, "the undo bar has a timeline toggle");
+assert.match(textOf(timeline), /applied|undone/);
+timeline.click();
+const drawer = document.getElementById("timeline-drawer");
+assert.ok(drawer, "the drawer opens");
+assert.match(textOf(drawer), /Applied changes/, "and lists what was applied");
+const restore = buttonIn(drawer, /Restore/);
+assert.ok(restore, "a restore point is offered once something has been applied");
+const beforeRestore = writes();
+restore.click();
+await waitFor(() => writes() >= beforeRestore, "the restore to run through the adapter");
+await waitFor(() => /Rewound|Already at that point|Nothing can be rewound/.test(app().textContent), "the rewind to report itself");
+
+// And it closes again.
+document.querySelector("#undo-bar .timeline-toggle")?.click();
 
 // ── a text file can be attached, and the composer says so
 
