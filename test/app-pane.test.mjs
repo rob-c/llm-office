@@ -31,6 +31,10 @@ const CASES = [
     what: "a configured pane in a plain page: thinking, the answer streamed, a refusal, a stop, a dead server, a new chat",
   },
   {
+    file: "office-word.mjs",
+    what: "the pane in Word: the live selection pill, the Word tool set, the skills palette and its own quick prompts",
+  },
+  {
     file: "office-history.mjs",
     what: "undo, redo, a restore point, attaching a text file, and starting a new chat",
   },
