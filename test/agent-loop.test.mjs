@@ -178,3 +178,94 @@ test("a tool that runs is dispatched, its result goes back, and the next round a
   // The tool result is in the conversation the next round saw.
   assert.match(JSON.stringify(script.calls[1]), /Sheet1, Sheet2, Sheet3/);
 });
+
+test("a streamed status that is worth retrying waits on its own clock, and a Stop interrupts the wait", async () => {
+  // No `sleep` injected: this is the real one, and the point of the test is that it answers.
+  const abort = new AbortController();
+  const responses = [new Response("{}", { status: 503 }), sseResponse([textChunk("done", { finish_reason: "stop" }), DONE])];
+  let call = 0;
+  const chat = async () => {
+    const answer = responses[Math.min(call, responses.length - 1)];
+    call += 1;
+    return answer;
+  };
+  const events = await collect(runAgent({ messages: [{ role: "user", content: "hi" }], chat, retryBaseMs: 1, retryMaxMs: 2, signal: abort.signal, runTool: async () => ({}) }));
+  assert.ok(types(events).includes("retry"), "the refusal is announced");
+  assert.equal(events.at(-1).type, "done");
+
+  // The same, with the person pressing Stop while the retry is waiting: it stops there.
+  const stopped = new AbortController();
+  let calls = 0;
+  const chatStopped = async () => {
+    calls += 1;
+    if (calls === 1) {
+      setTimeout(() => stopped.abort(), 1);
+      return new Response("{}", { status: 503 });
+    }
+    return sseResponse([textChunk("too late", { finish_reason: "stop" }), DONE]);
+  };
+  const interruptEvents = await collect(runAgent({ messages: [{ role: "user", content: "hi" }], chat: chatStopped, retryBaseMs: 20, retryMaxMs: 20, signal: stopped.signal, runTool: async () => ({}) }));
+  const interrupt = interruptEvents.find((event) => event.type === "interrupted");
+  assert.ok(interrupt, `the turn reports being interrupted: ${JSON.stringify(interruptEvents.map((e) => e.type))}`);
+  assert.equal(interrupt.stage, "before-round");
+});
+
+test("a history too long for the window is trimmed before the round, and the trim is announced", async () => {
+  // Ten tool results in one history: more than KEEP_TOOL_RESULTS, so the token-poor trim that
+  // keeps every tool_calls/tool pairing intact has something to shorten.
+  const big = "y".repeat(3000);
+  const messages = [{ role: "user", content: "first" }];
+  for (let index = 0; index < 10; index += 1) {
+    messages.push({ role: "assistant", content: "", tool_calls: [{ id: `c${index}`, type: "function", function: { name: "excel.read_range", arguments: "{}" } }] });
+    messages.push({ role: "tool", tool_call_id: `c${index}`, content: big });
+  }
+  messages.push({ role: "user", content: "and now?" });
+
+  const events = await collect(
+    runAgent({
+      messages,
+      chat: async () => sseResponse([textChunk("short answer", { finish_reason: "stop" }), DONE]),
+      runTool: async () => ({ ok: true }),
+      contextTokens: 2_000,
+      sleep: async () => {},
+    }),
+  );
+  const context = events.find((event) => event.type === "context");
+  assert.ok(context, `the trim is announced: ${JSON.stringify(types(events))}`);
+  assert.equal(context.round, 1);
+  assert.ok(context.tokensAfter < context.tokensBefore, "and it made the history smaller");
+  assert.ok(context.note, "with a note saying what went");
+});
+
+test("an action block with no id of its own is given one, and still runs", async () => {
+  const run = [];
+  // The block is in the first answer only: an extractor that keeps finding it asks for the same
+  // action for ever, and the loop is exactly what it looks like.
+  let blocksSeen = 0;
+  const events = await collect(
+    runAgent({
+      messages: [{ role: "user", content: "write it" }],
+      chat: scripted(
+        () => sseResponse([textChunk("Here is what I would write:\n```action\n{}\n```", { finish_reason: "stop" }), DONE]),
+        () => sseResponse([textChunk("all done", { finish_reason: "stop" }), DONE]),
+      ).chat,
+      extractActions: () => {
+        blocksSeen += 1;
+        return blocksSeen === 1 ? { actions: [{ verb: "word.insert_text", args: { text: "hello" } }], text: "writing it" } : { actions: [], text: "" };
+      },
+      runTool: async (name, args) => {
+        run.push({ name, args });
+        return { ok: true };
+      },
+      sleep: async () => {},
+    }),
+  );
+  assert.equal(run.length, 1, "the action was dispatched");
+  // runTool is handed the name and arguments; the id belongs to the message the agent built.
+  assert.equal(run[0].name, "word.insert_text");
+  assert.deepEqual(run[0].args, { text: "hello" });
+  const message = events.find((event) => event.type === "assistant" && event.message?.tool_calls?.length)?.message;
+  assert.match(message.tool_calls[0].id, /^shim_/, "with an id the agent made up for it");
+  assert.equal(message.tool_calls[0].function.name, "word.insert_text");
+  assert.ok(types(events).includes("tool_result"));
+});
