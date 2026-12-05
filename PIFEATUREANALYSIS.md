@@ -247,3 +247,65 @@ third-party that server is — that is the single destination the design reserve
 
 Both are limits of the policy rather than bugs, and both belong in the landing page's install
 section, because the first thing a person tries is the provider they already pay for.
+
+---
+
+## 8. What is buildable inside the contract — the whole compliant set
+
+The complement of §7: everything here needs **no new origin**. Each line names the mechanism it
+would use, so "compliant" is not an opinion about the policy but a statement about where the bytes
+go — nowhere but the model server the person configured.
+
+### 8.1 Already shipped and compliant (the baseline)
+
+| Capability | Where it lives |
+| --- | --- |
+| 221 verbs across Excel, Word, PowerPoint, Outlook, meta | `src/core/catalogue.js` |
+| Cell-level citations that click through to the cell | `src/core/citations.js` + the `button.cite[data-anchor]` wiring in `src/ui/app.js` |
+| Preview of every change before it lands | the review card, `src/core/changeset.js` previews |
+| Per-change risk classes and a typed-DELETE gate for the 19 destructive verbs | `verbs.js` risk table, `changeset.js`, the review card |
+| Preflight and stale detection before apply | `src/core/preflight.js`, `applyChangeset`'s `stale` answer |
+| Undo / redo / restore points / a journal with inverses | `src/core/undo.js`, `restore.js`, `restore-flow.js` |
+| A readable thinking trace and a live activity drawer | `src/ui/app.js` live bubble |
+| 32 reusable skill playbooks, `/` commands, `@` mentions, ghost-text completion | `skills/`, `src/core/skills.js`, `next-query.js` |
+| Encrypted on-device history and hidden in-file metadata | `src/core/history.js` |
+| A network guard, a Network panel, and a written contract beside the page | `src/core/guard.js`, `contract.js`, `dist/network-contract.txt` |
+| Any OpenAI-compatible model, local or hosted | `src/core/client.js`, the Settings screen |
+
+### 8.2 The §4.1 gaps, scored against the contract
+
+| Gap | Compliant? | How it stays compliant |
+| --- | --- | --- |
+| **One-click "explain this selection"** in every host | **yes, fully** | `get_selection` / `read_selection` + `insightsFor` + the existing cite renderer. It is a button over verbs that already exist |
+| **Follow the document's own conventions** | **yes, fully** | `excel.read_format` and `word.list_styles` already return the facts; a local "style profile" built from them, then passed into the write path. No new origin |
+| **A visible plan before the first tool call** | **yes, fully** | a first round that emits a plan and no tool calls; the changeset already has the shape to render it |
+| **Onboarding inside the pane** | **yes, fully** | static content in the page; no fetch, and it also gives the landing page somewhere to point |
+| **Multi-document context** | **no as described** — but a compliant variant exists: a document the person *pastes or imports*, or comparing two ranges/tables in the one open file (`compare_ranges`, `read_range` against a second sheet). What cannot happen is the pane reaching into OneDrive | the file arrives through the person, not through Graph |
+| **Sensitivity labels** | **partly** — the Office API can expose the label on some hosts; reading it through the adapter is compliant, asking a service what it means is not | show the label, refuse when unsure, never call MIP |
+
+### 8.3 Capabilities the competitors have that are compliant to match
+
+- **Cell/slide-anchored explanations with click-through** — shipped; the gap is that it is typed,
+  not clicked.
+- **Preview before apply** — shipped.
+- **Reading reasoning** — shipped, and ours is uncollapsed.
+- **Reusable playbooks** — shipped as skills; the competitors have no in-app equivalent.
+- **Deck building from a brief, notes, rehearsal script** — shipped as verbs.
+- **Explaining a formula and its dependencies** — `inspect_formulas`, `dependency_map`, `trace`.
+
+### 8.4 What a landing page can do and stay inside the policy
+
+Static HTML, self-hosted CSS and images, system fonts, no analytics, no CDN, no `fetch` of remote
+JSON, no embedded video from a third party, no Google Fonts. A page that loads nothing else is the
+honest demonstration of the claim the page is making — which is why the landing page in
+`LANDINGPAGE.md` is specified with an external stylesheet and no inline script hash to maintain.
+
+### 8.5 The build order this implies
+
+1. **Explain-this-selection**, all four hosts — highest recognition, lowest cost, zero policy risk.
+2. **Convention learning** — the thing that makes a second turn feel like the same person wrote it.
+3. **Plan before the first change** — closes the trust gap that the risk gates already half-close.
+4. **Onboarding** — lands with the landing page, not after it.
+
+Everything else in §7 is a decision about whether to become a cloud product. This document's advice
+is not to.
