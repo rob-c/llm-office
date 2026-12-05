@@ -37,7 +37,9 @@ export const CODES = {
 /** Normalise anything thrown by an adapter into a HostError-shaped value. */
 export function asHostError(err) {
   if (err instanceof HostError) return err;
-  const message = String(err?.message || err);
+  const base = String(err?.message || err);
+  const loc = err?.debugInfo?.errorLocation ? ` (${err.debugInfo.errorLocation})` : "";
+  const message = `${base}${loc}`;
   const code = err?.code || CODES.API;
   // Office.js surfaces busy/blocked work with these fragments.
   const retryable = /busy|another action|blocked|still running/i.test(message);

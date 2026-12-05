@@ -548,6 +548,90 @@ test("outlineOf skips textless shapes, survives batch shapes.load failure, falls
   const imgSnap = await imageOnly.execute({ verb: "ppt.snapshot", args: {} });
   assert.equal(imgSnap.outline[0].title, "(untitled)");
   assert.equal(imgSnap.outline[0].shapes, 1);
+
+  // Fresh-context fallback edge cases: unloaded shape.type/shape.name getters throwing PropertyNotLoaded,
+  // slide disappearing between count and readOutlineSlide, and shape disappearing between shape list and text load.
+  const unloadedPropsShape = makeShape("Title 1", "Recovered");
+  Object.defineProperty(unloadedPropsShape, "type", {
+    get() {
+      throw new Error("PropertyNotLoaded: type");
+    },
+  });
+  Object.defineProperty(unloadedPropsShape, "name", {
+    get() {
+      throw new Error("PropertyNotLoaded: name");
+    },
+  });
+  let chunkFailed = false;
+  let vanishShapeRead = 0;
+  const vanishingShapeSlide = {
+    load() {},
+    get items() {
+      vanishShapeRead += 1;
+      // 1st read in readOutlineChunk fails via onSync; 2nd read in readOutlineSlide returns 1 shape;
+      // 3rd read in readOutlineSlide text pass returns [] so !shape is hit.
+      return vanishShapeRead === 2 ? [unloadedPropsShape] : [];
+    },
+  };
+  let slideCountCall = 0;
+  const liveSlides = [
+    { id: "s0", shapes: { load() {}, items: [unloadedPropsShape] } },
+    { id: "s1", shapes: vanishingShapeSlide },
+  ];
+  const dynamicPpt = {
+    run: async (fn) => {
+      slideCountCall += 1;
+      const slidesArr = slideCountCall === 5 ? [liveSlides[0]] : liveSlides; // slide 1 vanished on call 5
+      const ctx = {
+        presentation: {
+          slides: {
+            load() {},
+            items: slidesArr,
+          },
+        },
+        sync: async () => {
+          if (!chunkFailed && slideCountCall === 2) {
+            chunkFailed = true;
+            throw new Error("batch GeneralException");
+          }
+        },
+      };
+      return fn(ctx);
+    },
+  };
+  const dynAdapter = createPptAdapter({ PowerPoint: dynamicPpt });
+  const dynSnap = await dynAdapter.execute({ verb: "ppt.snapshot", args: {} });
+  assert.equal(dynSnap.count, 2);
+  assert.equal(dynSnap.outline[0].title, "Recovered");
+  assert.equal(dynSnap.outline[1].title, "(untitled)");
+
+  // Also cover !shape in readOutlineSlide when slide exists on shape-list pass and shape disappears on text pass
+  let callNum = 0;
+  let readIdx = 0;
+  const vanishOnlyPpt = {
+    run: async (fn) => {
+      callNum += 1;
+      const s0 = {
+        id: "s0",
+        shapes: {
+          load() {},
+          get items() {
+            readIdx += 1;
+            return readIdx === 1 ? [makeShape("Title 1", "Gone")] : [];
+          },
+        },
+      };
+      return fn({
+        presentation: { slides: { load() {}, items: [s0] } },
+        sync: async () => {
+          if (callNum === 2) throw new Error("fail chunk");
+        },
+      });
+    },
+  };
+  const vanishAdapter = createPptAdapter({ PowerPoint: vanishOnlyPpt });
+  const vanishSnap = await vanishAdapter.execute({ verb: "ppt.snapshot", args: {} });
+  assert.equal(vanishSnap.outline[0].title, "(untitled)");
 });
 
 test("capabilities, snapshot, and read_document_stats report warn and refuse thresholds for large decks", async () => {

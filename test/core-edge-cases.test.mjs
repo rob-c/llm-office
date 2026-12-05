@@ -222,7 +222,17 @@ test("client: aborting during retry backoff rejects immediately and pre-aborted 
 });
 
 // ── verbs.js
-test("verbs: shape handles non-array rows and asBoolean handles yes/1/0", () => {
+test("verbs: shape handles non-array rows and asBoolean handles yes/1/0", async () => {
+  const { asHostError } = await import("../src/core/errors.js");
+  assert.match(asHostError({ message: "GeneralException", debugInfo: { errorLocation: "Shape.textFrame" } }).message, /Shape\.textFrame/);
+  const { suggestNextQueries } = await import("../src/core/next-query.js");
+  assert.ok(
+    suggestNextQueries({
+      host: "excel",
+      actions: [{ name: "excel.write_range", args: { sheet: "Data", source: "A1:C5" } }],
+      turnCount: 1,
+    }).length > 0,
+  );
   assert.match(VERBS["excel.write_range"].preview({ address: "A1", values: ["scalar", ["a", "b"]] }), /2×2/);
   assert.equal(asBoolean("yes", "flag"), true);
   assert.equal(asBoolean("1", "flag"), true);

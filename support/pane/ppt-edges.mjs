@@ -6,7 +6,7 @@ import { DONE, startStub, textChunk, toolChunk } from "../stub-server.mjs";
 import { openPage, startPane, settled, textOf, typeInto, waitFor } from "./harness.mjs";
 
 let selMode = 0; // 0: 1 slide + 0 shapes, 1: 1 slide + 1 shape, 2: 1 slide + 2 shapes, 3: empty slides
-let failSnapshotCountdown = 4; // 1: facts(), 2: capabilities(), 3: mentionables(), 4: ppt.snapshot() in refreshDocumentHints()
+let failSnapshotCountdown = 6; // 1-2: facts(), 3: capabilities(), 4-5: mentionables(), 6: ppt.snapshot() in refreshDocumentHints()
 
 const makeSlide = (id) => ({
   id,

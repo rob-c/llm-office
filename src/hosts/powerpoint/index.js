@@ -12,9 +12,9 @@ import "./verbs.js"; // this host's part of the catalogue
 import { pptAnchor, parseAnchor } from "../../core/citations.js";
 import { fitToBudget, snapshotText, clip } from "../../core/snapshot.js";
 
-// How many slides to load per ctx.sync() batch in outlineOf: avoids PowerPoint RichApi
-// payload/COM failures on real multi-slide decks while keeping round trips low.
-const OUTLINE_CHUNK = 12;
+// How many slides to load per PowerPoint.run() chunk in outlineOf: avoids PowerPoint RichApi
+// payload/COM failures on real multi-slide decks, and isolates any failure to a fresh context.
+const OUTLINE_CHUNK = 8;
 
 export const LIMITS = { slides: 5, chars: 4000, shapes: 40 };
 // How big a deck gets before it is handled differently (docs/09 §4.6): past `warn` the
@@ -249,42 +249,118 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
     }
   };
 
-  /**
-   * Load each slide's shapes (name + type) in small batches, falling back per slide and
-   * then to name-only so one unreadable slide or a large deck never breaks ppt.snapshot.
-   */
-  async function loadSlideShapes(ctx, slides) {
-    const readItems = (s) => {
-      try {
-        return s.shapes?.items ?? [];
-      } catch {
-        return [];
-      }
-    };
-    const perSlide = new Array(slides.length).fill(null);
-    for (let start = 0; start < slides.length; start += OUTLINE_CHUNK) {
-      const batch = slides.slice(start, start + OUTLINE_CHUNK);
-      try {
-        for (const s of batch) s.shapes.load("items/name,items/type");
-        await ctx.sync();
-        for (let i = 0; i < batch.length; i += 1) perSlide[start + i] = readItems(batch[i]);
-      } catch {
-        for (let i = 0; i < batch.length; i += 1) {
-          const s = batch[i];
-          let items = [];
-          for (const props of ["items/name,items/type", "items/name"]) {
-            try {
-              s.shapes.load(props);
-              await ctx.sync();
-              items = readItems(s);
-              break;
-            } catch { /* try narrower load or treat this slide as unreadable */ }
-          }
-          perSlide[start + i] = items;
-        }
-      }
+  const readItems = (slide) => {
+    try {
+      return slide.shapes?.items ?? [];
+    } catch {
+      return [];
     }
-    return perSlide;
+  };
+
+  const shapeName = (shape) => {
+    try {
+      return String(shape?.name ?? "");
+    } catch {
+      return "";
+    }
+  };
+
+  const textOf = (shape) => {
+    try {
+      return String(shape?.textFrame?.textRange?.text ?? "").trim();
+    } catch {
+      return "";
+    }
+  };
+
+  const titleCandidates = (shapes) => {
+    const indexes = [];
+    for (let i = 0; i < shapes.length; i += 1) {
+      if (!textless(shapes[i])) indexes.push(i);
+    }
+    const named = indexes.filter((i) => /^title/i.test(shapeName(shapes[i])));
+    const rest = indexes.filter((i) => !named.includes(i));
+    return [...named, ...rest];
+  };
+
+  /**
+   * Read one chunk of slides in a single fresh PowerPoint.run(). If anything in this batch
+   * throws (e.g. a shape without a textFrame or an unreadable slide), this context is
+   * discarded and the caller falls back to fresh per-slide PowerPoint.run() calls.
+   */
+  async function readOutlineChunk(from, to) {
+    return run(async (ctx) => {
+      const slides = ctx.presentation.slides;
+      slides.load("items/id");
+      await ctx.sync();
+      const batch = slides.items.slice(from, to + 1);
+      for (const s of batch) s.shapes.load("items/name,items/type");
+      await ctx.sync();
+      const slideShapes = batch.map(readItems);
+      const titleShapes = slideShapes.map((shapes) => {
+        const candidates = titleCandidates(shapes);
+        return candidates.length ? shapes[candidates[0]] : null;
+      });
+      const toLoad = titleShapes.filter(Boolean);
+      if (toLoad.length) {
+        for (const shape of toLoad) shape.load?.("textFrame/textRange/text");
+        await ctx.sync();
+      }
+      return batch.map((_, n) => ({
+        index: from + n,
+        title: textOf(titleShapes[n]) || "(untitled)",
+        shapes: slideShapes[n].length,
+      }));
+    });
+  }
+
+  /**
+   * Resilient single-slide reader: each Office.js sync runs in its own fresh PowerPoint.run()
+   * so a failed sync never poisons subsequent slides or shapes.
+   */
+  async function readOutlineSlide(index) {
+    let shapeInfo = null;
+    for (const props of ["items/name,items/type", "items/name"]) {
+      try {
+        shapeInfo = await run(async (ctx) => {
+          const slides = ctx.presentation.slides;
+          slides.load("items/id");
+          await ctx.sync();
+          const slide = slides.items[index];
+          if (!slide) return { count: 0, candidates: [] };
+          slide.shapes.load(props);
+          await ctx.sync();
+          const shapes = readItems(slide);
+          return { count: shapes.length, candidates: titleCandidates(shapes).slice(0, 3) };
+        });
+        break;
+      } catch { /* try narrower shape load in a fresh context */ }
+    }
+    if (!shapeInfo) return { index, title: "(untitled)", shapes: 0 };
+
+    let title = "";
+    for (const shapeIdx of shapeInfo.candidates) {
+      try {
+        const text = await run(async (ctx) => {
+          const slides = ctx.presentation.slides;
+          slides.load("items/id");
+          await ctx.sync();
+          const slide = slides.items[index];
+          slide.shapes.load("items/name");
+          await ctx.sync();
+          const shape = readItems(slide)[shapeIdx];
+          if (!shape) return "";
+          shape.load?.("textFrame/textRange/text");
+          await ctx.sync();
+          return textOf(shape);
+        });
+        if (text) {
+          title = text;
+          break;
+        }
+      } catch { /* this shape has no readable textFrame; try the next candidate in a fresh context */ }
+    }
+    return { index, title: title || "(untitled)", shapes: shapeInfo.count };
   }
 
   /**
@@ -294,53 +370,25 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
    * @param {{clamp?: number}} [o]  take at most this many from the start instead of refusing
    */
   async function outlineOf(args = {}, { clamp = 0 } = {}) {
-    return run(async (ctx) => {
-      // Real PowerPoint hands back only what was loaded, and reading anything else
-      // throws: slide ids first, then each slide's shape names & types in small chunks,
-      // then the text of the one text-capable title shape per slide.
+    const total = await run(async (ctx) => {
       const slides = ctx.presentation.slides;
       slides.load("items/id");
       await ctx.sync();
-      const total = slides.items.length;
-      // The pane's own look at the deck (clamp) never refuses: it takes the first
-      // slides and says so. A verb the model called is held to the limit.
-      const span = clamp ? { from: 0, to: Math.min(total, clamp) - 1, whole: true } : deckSpan(total, args, "the outline");
-      const wanted = slides.items.slice(span.from, span.to + 1);
-      const slideShapes = await loadSlideShapes(ctx, wanted);
-      const titleShapes = slideShapes.map((shapes) => {
-        const readable = shapes.filter((x) => !textless(x));
-        return readable.find((x) => /^title/i.test(x.name ?? "")) ?? readable[0] ?? null;
-      });
-      const textOf = (shape) => {
-        try {
-          return String(shape?.textFrame?.textRange?.text ?? "").trim();
-        } catch {
-          return ""; // not loaded: a picture or a table has no text frame
-        }
-      };
-      for (let start = 0; start < titleShapes.length; start += OUTLINE_CHUNK) {
-        const batch = titleShapes.slice(start, start + OUTLINE_CHUNK).filter(Boolean);
-        if (!batch.length) continue;
-        for (const shape of batch) shape.load?.("textFrame/textRange/text");
-        try {
-          await ctx.sync();
-        } catch {
-          // One shape without a text frame fails the batch: ask shape by shape.
-          for (const shape of batch) {
-            try {
-              shape.load?.("textFrame/textRange/text");
-              await ctx.sync();
-            } catch { /* this slide has no readable title */ }
-          }
+      return slides.items.length;
+    });
+    const span = clamp ? { from: 0, to: Math.min(total, clamp) - 1, whole: true } : deckSpan(total, args, "the outline");
+    const outline = [];
+    for (let start = span.from; start <= span.to; start += OUTLINE_CHUNK) {
+      const end = Math.min(span.to, start + OUTLINE_CHUNK - 1);
+      try {
+        outline.push(...(await readOutlineChunk(start, end)));
+      } catch {
+        for (let i = start; i <= end; i += 1) {
+          outline.push(await readOutlineSlide(i));
         }
       }
-      const outline = wanted.map((_, n) => ({
-        index: span.from + n,
-        title: textOf(titleShapes[n]) || "(untitled)",
-        shapes: slideShapes[n].length,
-      }));
-      return { count: total, outline, ...(span.whole && outline.length === total ? {} : { from: span.from, to: span.to }) };
-    });
+    }
+    return { count: total, outline, ...(span.whole && outline.length === total ? {} : { from: span.from, to: span.to }) };
   }
 
   const impl = {
@@ -1859,7 +1907,13 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
     return slide.shapes.items ?? [];
   }
 
-  const kindOf = (shape) => String(shape.type ?? "shape").toLowerCase();
+  const kindOf = (shape) => {
+    try {
+      return String(shape.type ?? "shape").toLowerCase();
+    } catch {
+      return "shape";
+    }
+  };
   // These have no text frame at all; asking for one fails the whole request.
   const textless = (shape) => /^(image|table|group|line|unsupported)$/.test(kindOf(shape));
 

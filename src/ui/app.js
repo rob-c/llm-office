@@ -2816,6 +2816,7 @@ function activityDrawerEl(steps = [], durationMs = 0) {
               : h("span", { class: "muted mono" }, target)
             : null,
           s.ms ? h("span", { class: "act-ms muted" }, formatMs(s.ms)) : null,
+          s.ok === false && s.error ? h("span", { class: "muted small" }, s.error) : null,
         );
       }),
     ),
@@ -3673,6 +3674,7 @@ async function send() {
           name: event.name,
           args: meta?.args ?? {},
           ok: event.ok,
+          error: event.ok ? "" : String(event.summary ?? ""),
           ms: meta ? Date.now() - meta.start : 0,
         });
         bubble.afterTool(event.name, event.ok, entry.steps.length);
