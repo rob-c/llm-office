@@ -28,6 +28,18 @@ const SCENARIOS = join(HERE, "..", "support", "pane");
 
 const CASES = [
   {
+    name: "a change that cannot be taken back, and the word that unlocks it",
+    file: "destructive.mjs",
+    covers: "src/ui/app.js: the destructive review card, the DELETE gate, the unlock, and the apply",
+  },
+
+  {
+    name: "the pane noticing an error before anyone asks",
+    file: "insights.mjs",
+    covers: "src/ui/app.js: the document hints read on boot, the insight chip strip, and a chip's own question",
+  },
+
+  {
     name: "watching an answer arrive, after a refused attempt",
     file: "streaming.mjs",
     covers: "src/ui/app.js: the live bubble's timer and phase labels, a retry, the trace drawer, the finished bubble's Copy/Retry",
