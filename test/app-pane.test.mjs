@@ -28,6 +28,12 @@ const SCENARIOS = join(HERE, "..", "support", "pane");
 
 const CASES = [
   {
+    name: "the history view, and opening a saved conversation from it",
+    file: "history-load.mjs",
+    covers: "src/ui/app.js: refreshSavedHistory, the history rows, loadConversationIntoState, and deleting one",
+  },
+
+  {
     name: "the review card: a diff, the Track switch, and unticking a change",
     file: "review.mjs",
     covers: "src/ui/app.js: the review mode, the word diff, the Track Changes pill, and a change's box",
