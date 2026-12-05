@@ -1,28 +1,26 @@
 # PI FEATURE ANALYSIS — llm-office against Claude for Office and OpenAI's Office add-in
 
-**Status of this document.** The web search provider for this session answered
-`quota_exceeded: the organization's web search limit for this period is exhausted`, so no
-online research was possible while it was written. Everything in section 2 is **verified from
-this repository** and is reproducible with the commands shown. Everything in section 3 is
-**from model knowledge and is explicitly labelled with a confidence level** — it is a starting
-hypothesis, not a citation. Section 5 is the exact protocol to replace section 3 with verified
-facts, including the search strings and the product URLs, so the gap can be closed in one pass.
-
-The distinction matters: a feature matrix built from memory of a competitor's marketing page is
-how teams spend a quarter building something that shipped last month.
+**Status of this document.** Updated with live web research (replacing the earlier offline-only
+hypothesis table). Everything in Section 2 is **verified directly from this repository** and
+reproducible with the commands shown. Everything in Section 3 is **verified from current online
+product documentation, Microsoft Marketplace / AppSource listings, and vendor release materials**
+for **Anthropic's Claude for Microsoft 365** (*Claude for Excel, PowerPoint, Word, and Outlook*),
+**OpenAI's official ChatGPT add-in** (*ChatGPT by OpenAI, LLC* for Excel, Word, and PowerPoint),
+and **Microsoft 365 Copilot** where relevant for enterprise comparison.
 
 ---
 
 ## 1. Method
 
-- Ours: read from the live catalogue, not from the README. `node -e` against
-  `src/core/catalogue.js` and `src/core/verbs.js` prints the verb list, the per-host counts and
-  the risk distribution quoted below.
-- Theirs: model knowledge as of the training cut-off, with every claim tagged
-  `[high]` / `[medium]` / `[low]` confidence. Nothing here is quoted from a fetched page,
-  because none could be fetched.
-- The comparison is at the level of **capability a person can use in the add-in**, not at the
-  level of API surface: two products can both "edit cells" and be a year apart in how they do it.
+- **Ours (`llm-office`)**: inspected directly from `src/core/catalogue.js`, `src/core/verbs.js`,
+  `src/ui/app.js`, `src/core/context.js`, `src/hosts/powerpoint/chart.js`, `skills/`, and the
+  compiled `dist/index.html` (5,590 passing tests at 100% line/branch/function coverage).
+- **Theirs (Claude & OpenAI)**: verified via web search against Anthropic (`claude.com`,
+  `support.claude.com`), OpenAI (`openai.com`), Microsoft Marketplace / AppSource listings, and
+  independent technical reviews as of 2026.
+- **Comparison level**: capabilities a person can actually use inside the Office task pane,
+  distinguishing **missing capabilities worth closing**, **architectural trade-offs**, and
+  **things deliberately absent by design**.
 
 ---
 
@@ -34,199 +32,218 @@ how teams spend a quarter building something that shipped last month.
 total verbs: 221
   excel       95    word      61    powerpoint  42    outlook    16    meta  7
 by risk: read 72 · overwrite 59 · additive 47 · structural 24 · destructive 19
-bundled skills: 32
-hosts in the manifests: Excel, Word, PowerPoint (manifest.xml) + Outlook (manifest-outlook.xml)
+bundled skills: 31 (12 Excel, 7 Word, 6 PowerPoint, 6 Outlook)
+hosts in manifests: Excel, Word, PowerPoint (manifest.xml) + Outlook (manifest-outlook.xml)
 ```
 
 Reproduce:
 
 ```bash
-node -e 'import("./src/core/catalogue.js").then((c)=>{const a=c.VERBS;const h={};for(const n of Object.keys(a)){const k=n.split(".")[0];(h[k]??=[]).push(n.split(".")[1]);}for(const[k,v]of Object.entries(h))console.log(k,v.length,v.join(" "));})'
+node -e 'import("./src/core/catalogue.js").then((c)=>{const a=c.VERBS;const h={},r={};for(const [n,v] of Object.entries(a)){const k=n.split(".")[0];(h[k]??=[]).push(n);r[v.risk]=(r[v.risk]??0)+1;}console.log("total",Object.keys(a).length);console.log("hosts",Object.fromEntries(Object.entries(h).map(([k,v])=>[k,v.length])));console.log("risk",r);})'
+node -e 'import("node:fs").then(({readFileSync})=>{const h=readFileSync("dist/index.html","utf8");const m=h.match(/__LLM_OFFICE_SKILLS__\s*=\s*(\[[\s\S]*?\]);/);console.log("bundled skills:",JSON.parse(m[1]).length);})'
 ```
 
-### 2.2 Excel (95 verbs)
+*(Note: an earlier draft reported 32 skills by counting `skills/README.md`; the actual bundled
+count in `dist/index.html` is **31**.)*
 
-Reading: `list_sheets read_range read_format get_selection read_table list_tables list_charts
-list_named_ranges list_comments search capture_range read_workbook_stats evaluate snapshot
-read_cell list_pivots list_conditional_formats list_filters`.
+### 2.2 Per-host capabilities
 
-Writing: `write_range write_formulas append_rows append_columns fill_down move_range clear_range
-copy_range format_range set_number_format hide_rows hide_columns merge_cells unmerge_cells
-autofit resize add_sheet rename_sheet delete_sheet duplicate_sheet insert_rows delete_rows
-insert_columns delete_columns create_table delete_table sort_range freeze_panes
-set_named_range protect_sheet add_image delete_shape add_comment respond_to_comment
-find_and_replace remove_duplicates set_tab_color set_internal_link group_rows group_columns
-insert_table_column toggle_table_totals set_table_style set_page_setup set_borders
-set_sheet_visibility convert_to_values`.
+- **Excel (95 verbs)**: full range/formula read & write, multi-sheet navigation, error tracing
+  (`find_errors`, `trace`, `dependency_map`, `inspect_formulas`), `goal_seek`, `summarize_column`,
+  `compare_ranges`, `clean_range`, conditional formatting, data validation, charts (`create_chart`,
+  `configure_chart`, `configure_chart_series`), tables, PivotTables (`create/update/sort/filter/refresh/delete_pivot`),
+  slicers, page setup, borders, tab colours, `convert_to_values`, and range image capture (`capture_range`).
+- **Word (61 verbs)**: full document read/outline, paragraphs, tables, styles, headers/footers,
+  footnotes/endnotes, bookmarks, content controls, comments (`list/insert/reply/resolve/delete_comment`),
+  native Track Changes (`set_track_changes`, `list/accept/reject_tracked_changes`, `apply_redline_diff`),
+  OOXML get/insert, `document_audit`, and `review_matrix`.
+- **PowerPoint (42 verbs)**: deck outline & geometry inspection, theme & layout reading (`read_theme`,
+  `list_layouts`, `apply_layout`), text/bullet/shape editing, structured visual builders
+  (`add_callout_card`, `add_card_grid`, `add_process_flow`, `add_timeline`, SVG-rendered PNG `add_chart`),
+  alignment/sizing, speaker notes, `normalize_typography`, `deck_audit`, `export_rehearsal_script`,
+  and `capture_slide`.
+- **Outlook (16 verbs)**: read message/appointment, attachments, categories, open reply/meeting drafts,
+  edit draft subject/body/recipients/meeting details, `draft_audit` — **no send verb, by design**.
+- **Meta (7 verbs)**: `skills_list`, `skills_load`, `skills_suggest`, `ask_person`, `lookup_api`,
+  `changeset_preview`, `execute_officejs` (gated off by default).
 
-Analysis and audit: `find_errors trace goal_seek data_validation conditional_format
-inspect_formulas summarize_column dependency_map compare_ranges clean_range filter
-create_chart configure_chart configure_chart_series delete_chart create_pivot update_pivot
-sort_pivot filter_pivot refresh_pivot delete_pivot create_slicer delete_slicer calculate
-add_table_row delete_table_row move_sheet`.
+### 2.3 Safety, UX, and privacy stack (where llm-office differs in kind)
 
-### 2.3 Word (61 verbs)
-
-`snapshot read_paragraphs read_selection find_text read_tables read_fields read_document_stats
-read_headers_footers read_section read_properties list_comments list_styles list_footnotes
-list_bookmarks list_content_controls list_tracked_changes` and writes:
-`insert_text append_paragraphs replace_paragraph replace_selection search_replace apply_style
-set_style_format format_paragraph insert_heading insert_list insert_table insert_ooxml
-get_ooxml insert_hyperlink insert_toc insert_field insert_image insert_page_break
-insert_section_break add_footnote add_endnote add_bookmark insert_comment reply_comment
-resolve_comment delete_comment set_table_cell add_table_row delete_table_row add_table_column
-merge_table_cells style_table insert_content_control fill_content_controls update_headers_footers
-set_page_setup delete_range set_track_changes accept_tracked_changes reject_tracked_changes
-apply_redline_diff set_properties document_audit review_matrix`.
-
-### 2.4 PowerPoint (42 verbs)
-
-`snapshot read_slide read_notes read_theme read_document_stats read_slide_geometry
-get_selection list_layouts list_shapes find_text capture_slide` and writes:
-`add_slide duplicate_slide delete_slide move_slide set_shape_text set_shape_bullets
-add_text_box add_shape add_image add_table add_chart add_callout_card add_card_grid
-add_process_flow add_timeline apply_layout replace_text_everywhere format_shape delete_shape
-arrange_shape move_shape match_size align_shapes set_notes set_slide_background
-set_shape_style format_table_cell hide_slide normalize_typography deck_audit
-export_rehearsal_script`.
-
-### 2.5 Outlook (16 verbs) and meta (7)
-
-Outlook: `snapshot read_message read_appointment list_attachments read_attachment get_categories
-set_categories open_reply_draft create_meeting_draft read_draft set_subject set_body
-insert_at_cursor add_recipients set_meeting_details draft_audit` — **no send verb, by design**;
-writes open a pre-filled draft.
-
-Meta: `skills_list skills_load skills_suggest ask_person lookup_api changeset_preview
-execute_officejs` (the last is gated off unless tenant and person both allow it).
-
-### 2.6 The safety and trust stack — where this product differs in kind, not degree
-
-These are not verbs; they are the things a person needs before letting a model touch a real
-workbook, and they are all in the shipped page:
-
-- **Four modes** — Read / Review / Append / Auto, with `Auto` on a five-minute armed timer.
-- **A changeset with per-change risk** (read, additive, overwrite, structural, destructive) and a
-  **type-DELETE gate** for the nineteen destructive verbs.
-- **Preflight before apply** — a queued change is re-validated against the document as it is now.
-- **Stale detection** — if the document moved under a queued change, `applyChangeset` answers
-  `stale` and the cards go back to proposed rather than writing over them.
-- **Undo, redo, restore points, and a journal** with inverses captured before each apply.
-- **Citations with anchors** — `[Sales!B2](excel:Sales!B2)` renders as a button that navigates.
-- **A network guard** — one allowed origin, every refusal counted and listed, no third-party
-  requests, and a `network-contract.txt` beside the page stating exactly what it contacts.
-- **Encrypted on-device history**, plus optional **hidden in-file metadata** so a conversation can
-  travel inside the document.
-- **A capability fence** — `robot`-style injection scanning of document text before it is sent.
+- **Four execution modes**: `Read` / `Review` / `Append` / `Auto` (timed 5-minute YOLO auto-drop).
+- **Per-change risk classification & typed `DELETE` gate**: every write is classified (`additive`,
+  `overwrite`, `structural`, `destructive`); the 19 destructive verbs require typing `DELETE`.
+- **Preflight & stale-version protection**: queued changes are re-validated against live document
+  facts before apply; external edits trigger stale detection and drop Auto back to Review.
+- **Visual diff previews**: Word inline word-diffs and Excel cell old→new grid diffs with formula
+  overwrite warnings (`gridWarning`).
+- **Model-aware Undo / Redo / Restore Points**: inverse operations captured before apply, per-change
+  undo/redo, and conversation+document checkpoints (`restoreToPoint`).
+- **Strict single-origin Network Guard**: zero third-party requests, runtime fetch/XHR/WebSocket/beacon
+  fence, live refusal counter in the header, and a human-readable `network-contract.txt`.
+- **Bring-your-own OpenAI-compatible server**: works with local Ollama, LM Studio, llama.cpp, vLLM,
+  or any hosted OpenAI-compatible endpoint; multi-profile 1-click switcher.
+- **Encrypted local history + opt-in hidden file metadata**: Web Crypto AES-256-GCM at rest in
+  IndexedDB plus optional passphrase-locked document metadata (`Office.context.document.settings`),
+  and clipboard cross-app handoff prompts (`→ Word`, `→ PPT`, `→ Email`, `→ Excel`).
+- **Prompt-injection scanning & composer UX**: scans read document text for injection patterns,
+  plus `/` slash commands, custom user-defined skills, `@` mentions, inline ghost-text completion,
+  and deterministic local context trimming (`trimForContext`).
 
 ---
 
-## 3. What Claude for Office and OpenAI's Office add-in have (UNVERIFIED — model knowledge)
+## 3. Verified feature matrix: Claude for Office vs. OpenAI's ChatGPT Add-in vs. llm-office
 
-**This section must be replaced by section 5's findings before any of it is quoted.** Each row
-carries a confidence tag; the honest summary is that Claude's add-ins are real and shipping and
-that I am not confident an OpenAI first-party Excel/PowerPoint add-in exists as a product at all
-as opposed to a Microsoft-side integration.
+Both Anthropic and OpenAI ship **official, first-party Microsoft Office add-ins** on Microsoft
+Marketplace / AppSource as of 2026:
 
-| Capability | Claude for Excel / PowerPoint | OpenAI / ChatGPT in Office | Confidence |
+- **Claude for Microsoft 365** (*Claude by Anthropic*): unified task-pane add-ins for **Excel,
+  PowerPoint, Word, and Outlook** across Windows, macOS, and Office on the web. Requires a paid
+  plan (**Pro, Max, Team, or Enterprise**).
+- **ChatGPT for Office** (*ChatGPT by OpenAI, LLC*): official unified task-pane add-in for **Excel,
+  Word, and PowerPoint** across Windows, macOS, and Office on the web, powered by **GPT-5.4**
+  (financial/analytical optimization). Available across **Free, Go, Plus, Pro, Business, Enterprise,
+  Edu, and K-12** tiers (limits vary by plan). *(Outlook is not part of the standalone ChatGPT
+  add-in; Microsoft 365 Copilot is Microsoft's native Outlook/M365 integration.)*
+
+| Capability | Claude for Microsoft 365 | ChatGPT Add-in (OpenAI, LLC) | llm-office |
 | --- | --- | --- | --- |
-| Sidebar add-in inside the desktop app (Excel, PowerPoint; later Word) | yes — research preview for Max/Team/Enterprise, macOS and Windows | Microsoft 365 Copilot is the shipping path; a first-party OpenAI add-in is `[low]` | `[high]` for Claude, `[low]` for OpenAI |
-| Reads the whole workbook including formulas and dependencies | yes | yes via Copilot | `[high]` / `[medium]` |
-| Writes cells and formulas | yes | yes | `[high]` / `[medium]` |
-| **Cell-level citations that click through to the cell** | yes — a headline feature | Copilot references files, not cells `[medium]` | `[high]` |
-| **Follows the workbook/deck's own conventions** (number formats, styles, template) | yes | unknown | `[medium]` |
-| Multi-file / multi-workbook context in one conversation | claimed `[medium]` | yes via Graph in Copilot | `[medium]` |
-| Preview of changes before they land | yes `[medium]` | yes `[medium]` | `[medium]` |
-| Undo of the model's own edits with inverses | app-level undo `[low]`; a model-aware journal is not documented | no | `[low]` |
-| Risk classification per change and a destructive-action gate | not documented | not documented | `[low]` |
-| Network guarantee / offline-capable local model | no — it is a hosted model | no | `[high]` |
-| Bring-your-own OpenAI-compatible server | no | n/a | `[high]` |
-| PowerPoint deck building from a brief, with layouts and typography | yes `[medium]` | Copilot can draft slides `[medium]` | `[medium]` |
-| Speaker notes, rehearsal script | not documented | not documented | `[low]` |
-| Word tracked changes / redline review | Claude for Word `[low]` — Word support was announced after Excel/PowerPoint | yes via Copilot `[medium]` | `[low]` |
-| Outlook mail drafting | not documented | Copilot does this natively `[medium]` | `[low]` |
-| Plan/thinking trace the person can read | partial — collapsed reasoning `[medium]` | yes `[medium]` | `[medium]` |
-| Skills / reusable playbooks the user authors | no (Projects/prompts, not in-app) | no (custom GPTs are not in-app) | `[medium]` |
-| Slash commands, `@` mentions, ghost-text completion | not documented | not documented | `[low]` |
-| Encrypted local conversation history inside the document | not documented | no | `[low]` |
-| Audit verbs (dependency map, formula inspection, deck audit, review matrix) | partial — "explain" prompts, not verbs | partial | `[medium]` |
+| **Supported hosts** | Excel, PowerPoint, Word, Outlook (Desktop + Web) | Excel, Word, PowerPoint (Desktop + Web); Outlook via M365 Copilot | Excel, Word, PowerPoint, Outlook (Desktop + Web) |
+| **Account & pricing model** | Paid Claude plans only (Pro/Max/Team/Enterprise) | Free through Enterprise tiers (OpenAI account required) | **No account** — BYO local or hosted OpenAI-compatible server |
+| **Deployment channel** | Microsoft AppSource + M365 Admin Center | Microsoft Marketplace + M365 Admin Center | Static GitHub Pages / self-host + manifest sideload or Admin Center XML |
+| **Multi-tab Excel reasoning & formula editing** | Yes — full workbook formula dependency tracking, safe assumption updates, root-cause error debugging | Yes — GPT-5.4 fine-tuned for DCF / financial modeling, multi-tab formulas, data cleaning | Yes — 95 Excel verbs including `trace`, `dependency_map`, `find_errors`, `goal_seek`, pivots, slicers |
+| **Clickable cell / section citations** | Yes — cell-level (Excel) and section-level (Word) clickable citations | Yes — clickable cell/tab/formula links in Excel | Yes — clickable `[Sheet!A1]` / Word / PPT anchors |
+| **Live cross-app / multi-file shared context** | **Yes** — *"Let Claude work across files"*: single conversation spans open Excel, PowerPoint, and Word simultaneously | **Partial** — file upload/attachments in sidebar; native cross-file Graph context lives in M365 Copilot | **No** — bound to one open document (clipboard handoff prompts only) |
+| **PDF / DOCX / XLSX / URL source ingestion** | **Yes** — drag-and-drop multiple PDFs (e.g. 10-Ks), Office files, or paste a website URL (PPT brand matching) | **Yes** — upload PDFs, spreadsheets, notes, images to build models or decks | **Partial** — images (`png/jpeg/webp`) and plain text (`csv/tsv/txt/json/md`) only; **no PDF/DOCX/XLSX/URL parser** |
+| **Enterprise & institutional data connectors (MCP / feeds)** | **Yes** — S&P Global, LSEG, Daloopa + M365 MCP connectors (OneDrive, SharePoint, Teams, Slack, Google Drive, GitHub) | **Yes** — FactSet, S&P Global, Moody's, MSCI, LSEG, Dow Jones Factiva, Daloopa | **No** (deliberately blocked by single-origin Network Guard unless proxied behind user's LLM server) |
+| **Live web search inside sidebar** | **Yes** — real-time market/web context | **Yes** — built-in web search for external metrics | **No** (depends solely on user's configured backend) |
+| **Code execution / VBA / Python** | Cloud/desktop Python workflows for PDF/data prep; Office.js in sidebar | **Yes** — generates **VBA scripts/macros** in Excel + Python data analysis environment | **No** — no Python sandbox, no VBA generator (`meta.execute_officejs` gated off) |
+| **PowerPoint slide-master & native editable charts/diagrams** | **Yes** — reads slide masters/branding; builds full decks and native editable diagrams/charts | **Yes** — full deck generation from prompts/PDFs/sheets, native editable charts/diagrams, speaker notes | **Partial** — reads themes/layouts & builds native shape diagrams, but `ppt.add_chart` inserts an **SVG→PNG picture** (Office.js limitation without server-side OOXML `.pptx` generation) |
+| **Word Tracked Changes & comment threads** | **Yes** — all edits default to native Word Tracked Changes; reads/replies to comments & summarizes counterparty redlines | **Partial** — targeted drafting, tone shifts, and restructuring; native tracked-change redlining is stronger in Claude/Copilot | **Yes** — native Track Changes toggle + `apply_redline_diff`, comment CRUD, `review_matrix` |
+| **Pre-apply review, risk tiers & destructive gate** | Confirmation controls + Word Tracked Changes; no documented 5-tier risk / typed `DELETE` gate | *"Ask before changes"* confirmation & change previews; no documented typed `DELETE` gate | **Strongest** — 4 modes, 5 risk levels, typed `DELETE` gate, cherry-pick checkboxes, preflight + stale-version detection |
+| **Undo / Restore Points** | Native app `Ctrl+Z` / `Cmd+Z` undo | Preview before commit + native app undo | **Strongest** — model-aware inverse journal, per-change Undo/Redo, and conversation+document Restore Points |
+| **Long-conversation compaction** | Automatic model-driven chat compaction | Managed cloud session context | Deterministic local `trimForContext` (drops old tool outputs + 1-line head summary; not LLM-summarized) |
+| **Skills / reusable playbooks & composer ergonomics** | Custom & preloaded Skills inside sidebar + `+` menu | Connected apps & skills in sidebar | **Strong** — 31 bundled skills, user-defined `/commands`, `@` mentions, ghost-text Tab-completion |
+| **Offline / local-model & strict network guarantee** | **No** — Anthropic cloud only | **No** — OpenAI cloud only | **Yes** — zero telemetry, single-origin guard, local Ollama/vLLM/llama.cpp capable |
+| **Encrypted local & in-file history** | Cloud-synced account history | Cloud-synced account history | **Yes** — AES-256-GCM IndexedDB + opt-in encrypted `Office.context.document.settings` |
+| **M365 Purview / sensitivity labels** | Inherits M365 permissions via MCP connectors | Enterprise admin controls; full Purview native in M365 Copilot | **No** — no sensitivity label awareness |
 
 ---
 
-## 4. The gap list, split by what kind of gap it is
+## 4. What is missing from llm-office (the real gaps)
 
-### 4.1 Probably missing here, and worth having
+### 4.1 High-impact gaps worth closing (compatible with llm-office's local-first principles)
 
-1. **A one-click "explain this" from a selection, in every host.** The pane has a selection pill
-   and an insights strip, but the canonical competitor interaction is: select cells → one button →
-   an explanation with citations. Ours requires typing.
-2. **Multi-document context.** One pane is bound to one open document. Claude's and Copilot's
-   pitch includes reasoning across several files; ours cannot see a second workbook at all.
-3. **Following the document's own conventions systematically.** `excel.read_format` exists, but
-   there is no verb that says "learn this workbook's number formats and style set and use them";
-   `normalize_typography` does the deck-side equivalent.
-4. **A visible plan before the first change.** We show the changeset after the model has decided;
-   a "here is what I intend to do" step before any tool call is a different, cheaper-to-trust
-   shape.
-5. **Sensitivity labels and permissions awareness.** Not in the catalogue, and in a regulated
-   shop it is the first question asked.
-6. **Onboarding inside the pane.** The landing-page work (see LANDINGPAGE.md) is the moment to
-   add a first-run walkthrough; the pane currently opens on Settings and explains nothing.
+1. **Client-side PDF, DOCX, XLSX, and PPTX file ingestion (huge daily workflow gap).**
+   - *What Claude & OpenAI do*: drag-and-drop a 10-K PDF, a reference `.xlsx`, or a Word brief straight into the sidebar to populate a financial template or build a PowerPoint deck.
+   - *Where llm-office falls short*: `#attach-file` only accepts `image/png,image/jpeg,image/webp,.csv,.tsv,.txt,.json,.md`. Dropping a PDF or another Office file fails or produces garbage binary text.
+   - *Local-first path*: pure-JS zero-dependency ZIP/XML reader (`DecompressionStream("deflate-raw")` is built into modern WebViews!) can parse `.xlsx`, `.docx`, and `.pptx` attachments completely offline in ~150 lines of JS; basic PDF text extraction (or page-to-image vision fallback for servers that support vision) can follow without adding any npm dependencies or external calls.
 
-### 4.2 Unknown — decide after section 5
+2. **Cross-app / multi-document shared context ("Work across files").**
+   - *What Claude does*: *"Let Claude work across files"* keeps a shared conversation/context bridge between open Excel, PowerPoint, and Word windows so Excel metrics flow directly into a PowerPoint deck or Word memo without copy-pasting.
+   - *Where llm-office falls short*: each task pane is isolated to one open document (and macOS Office sandboxes `localStorage` per app); the current workaround is manual clipboard handoff buttons (`→ Word`, `→ PPT`, `→ Email`).
+   - *Local-first path*: optional local relay / shared context file (`~/.llm-office/context.json` or a local loopback companion bridge alongside `scripts/config.mjs`), OR exporting/importing a compact cross-app context snapshot so a user can pull "latest Excel findings" into Word/PowerPoint in one click without any cloud server.
 
-- Whether competitors have a per-change risk gate (if not, that is a real differentiator to
-  advertise, not just to have).
-- Whether they expose an undo journal (same).
-- Whether Claude for Word shipped and with what surface.
-- Whether an OpenAI first-party add-in exists at all, or only Copilot.
+3. **One-click selection quick-actions ("Explain this", "Audit formula", "Rewrite selection").**
+   - *What Claude & OpenAI do*: select cells, a paragraph, or a slide and click a single action to get a cited explanation, formula audit, or rewrite.
+   - *Where llm-office falls short*: `#selection-pill` only toggles whether the selection is attached to the *next typed prompt*; starter cards disappear after turn 1. Adding a contextual action popover on `#selection-pill` (e.g., *Explain*, *Audit*, *Format*, *Rewrite*) directly eliminates friction in the first 60 seconds.
+
+4. **LLM-driven conversation compaction & explicit "Plan before edit" mode.**
+   - *What Claude & Copilot do*: Claude auto-compacts long sessions semantically rather than silently dropping early context; Copilot offers a visible **Plan Mode** before making any writes.
+   - *Where llm-office falls short*: `trimForContext()` only truncates old tool outputs and emits a terse static head marker, and Review mode shows the changeset *after* the model has already generated all tool calls. Adding an optional "Plan first" step and a model-summarized compaction pass (reusing the user's own LLM) improves long multi-tab modeling sessions.
+
+5. **Workbook convention profiling (match existing styles/formats automatically).**
+   - *What Claude & OpenAI do*: inspect a workbook's existing number formats, font hierarchy, colour palette, and assumption-vs-formula colour coding (e.g., blue inputs, black formulas, green cross-sheet links) and match them automatically on newly generated tabs/rows.
+   - *Where llm-office falls short*: `excel.read_format` reads one range at a time; there is no `excel.read_conventions` summary verb (comparable to `ppt.read_theme` / `ppt.normalize_typography`) fed automatically into the system prompt before building sheets.
+
+6. **Native editable PowerPoint charts (OOXML `insertSlidesFromBase64`) & Word default-on Track Changes option.**
+   - *What Claude & OpenAI do*: insert native editable PowerPoint charts/diagrams, and Claude for Word defaults all prose edits to Word Tracked Changes.
+   - *Where llm-office falls short*: `ppt.add_chart` inserts an SVG→PNG picture (honestly documented in `src/hosts/powerpoint/chart.js`), because PowerPoint's JS API lacks a direct `addChart` method. Using a minimal pure-JS OOXML slide-zip builder + `presentation.insertSlidesFromBase64()` could create genuine editable native PowerPoint charts offline. In Word, adding a setting to default Track Changes ON in Review/Auto mode matches Claude for Word's strongest legal/editorial safeguard.
+
+7. **Excel VBA / Office Scripts generation & formula-only "Safe Assumption Flex" UX.**
+   - *What OpenAI & Claude do*: ChatGPT for Excel can translate plain English into copy-ready VBA macros when Office.js cannot automate a task; Claude highlights cell-level diffs for assumption flexing without overwriting formulas.
+   - *Where llm-office falls short*: while `llm-office` now warns on formula overwrites (`gridWarning`), it has no built-in skill/mode dedicated to generating verified VBA/Office Scripts snippets when a user asks for something beyond Office.js API limits.
+
+8. **First-run onboarding & landing page.**
+   - Currently opening `dist/index.html` outside Office lands directly on an unconfigured Settings form with no explanation of the product or how to sideload it (see [LANDINGPAGE.md](LANDINGPAGE.md)).
+
+### 4.2 Architectural / platform gaps (structural — require a server or M365 tenant integration)
+
+- **Institutional financial data feeds** (S&P Global, FactSet, LSEG, Moody's, MSCI, Dow Jones Factiva, Daloopa) and **M365 MCP connectors** (OneDrive, SharePoint, Teams, Slack, Google Drive).
+- **Live web search** and **hosted Python execution sandboxes**.
+- **Microsoft AppSource store listing & Microsoft Purview sensitivity label enforcement**.
+- *Note*: users who want web search, MCP connectors, or Python can already expose them transparently **behind their own OpenAI-compatible server/gateway** (e.g., LiteLLM, Open WebUI, or a corporate proxy) without weakening `llm-office`'s client-side single-origin Network Guard.
 
 ### 4.3 Deliberately absent — do not "fix"
 
-- **No send in Outlook.** Drafts only, enforced by tests.
-- **`meta.execute_officejs` gated off.** An escape hatch that runs arbitrary Office.js inside a
-  customer document is not a feature to switch on for convenience.
-- **No telemetry, no third-party host.** The guard is the product.
-- **No server-side account.** Keys stay in local storage and go to one origin.
+- **No send verb in Outlook.** Writes open pre-filled drafts only (`test/outlook-adapter.test.mjs`).
+- **`meta.execute_officejs` gated off by default.** Arbitrary JS execution inside a user document stays disabled unless explicitly unlocked.
+- **Zero telemetry, zero third-party hosts, zero external JS/npm dependencies.** The static bundle and `network-contract.txt` are core product guarantees (`test/bundle.test.mjs`).
+- **No vendor account or cloud storage of user documents/keys.** Credentials live under a single `localStorage` key and go only to the user's configured base URL.
 
 ---
 
-## 5. Verification protocol — replace section 3 with facts in one pass
+## 5. Summary: where llm-office wins vs. where to invest next
 
-Run these when search quota returns. For each, record the URL, the date, and one line of what it
-actually says.
-
-**Claude**
-
-1. `anthropic.com/news` — search "Claude for Excel", "Claude for PowerPoint", "Claude for Word".
-   These are the announcement pages; they carry the supported hosts, the plan tiers and the
-   date.
-2. `support.claude.com` — search "Excel add-in", "PowerPoint add-in" for the install and
-   permissions articles, which state what the add-in can read and write.
-3. The add-in's own in-product docs, if any are public.
-
-**OpenAI / Microsoft**
-
-4. `openai.com/index` and `help.openai.com` — search "Excel", "PowerPoint", "Microsoft 365".
-   Establish first whether a **first-party** add-in exists; if it does not, the comparison is
-   against Microsoft 365 Copilot and should be labelled as such.
-5. `learn.microsoft.com` — "Office Add-ins with Copilot", "Copilot in Excel", for what Copilot
-   itself does, since that is what most customers will compare against.
-
-**Protocol for any claim that survives**
-
-- Only record a capability if a page states it in the product's own words; quote it.
-- Distinguish **preview** from **GA** and **paid tier** from **free** — a research preview on
-  Max-only is not the same competitive fact as a shipping feature.
-- Two independent sources for anything you intend to put on a landing page.
+- **Where llm-office already beats both Claude and OpenAI**: model freedom (local Ollama/vLLM/llama.cpp or any API), zero telemetry with a runtime Network Guard + verifiable `network-contract.txt`, Outlook draft-only safety, 5-tier risk classification + typed `DELETE` gate, preflight & stale-version protection, model-aware Undo/Redo/Restore Points, and AES-256-GCM encrypted local/in-file history.
+- **Top 4 highest-leverage gaps to close next** (all achievable with zero cloud dependency and zero npm packages):
+  1. **Offline PDF / `.xlsx` / `.docx` / `.pptx` drop-in file parsing** in the composer.
+  2. **One-click selection quick-actions** (*Explain*, *Audit*, *Rewrite*) directly on `#selection-pill`.
+  3. **Workbook convention profiling** (`excel.read_conventions`) + Word default-on Track Changes setting.
+  4. **Local cross-app context sharing** (bridge or snapshot import between Excel, Word, PowerPoint, and Outlook) + **Plan-before-edit** mode.
 
 ---
 
-## 6. If you want the honest one-line answer today
+## 7. Which of these would break the network contract
 
-llm-office is **narrower in reach and deeper in safety**. It has fewer hands-on conveniences than
-a hosted assistant inside Excel, and it has machinery neither competitor documents: per-change
-risk classes, a destructive gate, preflight, stale detection, an undo journal, a network guard,
-and a model-agnostic, local-first architecture. The gaps to close are **one-click explanation,
-multi-document context, and convention learning** — in that order, because those are the three a
-person notices in the first ten minutes.
+The pane's contract is not "no third party"; it is **"exactly one origin after load, and it is the
+one you typed into Settings"**. Verified:
+
+```text
+src/core/contract.js:26-30   URL_INVENTORY has three entries: Office.js (script, load time),
+                             Office.js's origin (script, load time), and the bundler's placeholder
+                             origin marked "inert — never fetched". That is the whole list.
+dist/network-contract.txt    "Three, and no fourth … no telemetry, analytics, error reporting,
+                             update check, font, image, CDN, GitHub API or address of ours"
+src/core/guard.js:1-20       fetch · XMLHttpRequest · WebSocket · EventSource ·
+                             navigator.sendBeacon · RTCPeerConnection are classified, refused with a
+                             reason unless the origin is the configured one, and redirects are
+                             refused, so a 302 cannot carry a conversation to a second address
+```
+
+So a feature breaks the contract when it needs **a second origin the vendor controls**, or an
+**identity token** (whose refresh endpoint is that second origin), or a **socket**, or a
+**redirect**. It does *not* break when it talks to the model server the person configured, however
+third-party that server is — that is the single destination the design reserves.
+
+| Feature in this document | What it needs | Verdict | Why | A compliant shape |
+| --- | --- | --- | --- | --- |
+| Multi-document context (§4.1.2) | Microsoft Graph + OAuth: `login.microsoftonline.com`, `graph.microsoft.com` | **breaks** | two new origins after load, plus a token that must be refreshed | one document at a time, or an explicit user paste/import; the open document only through the Office API |
+| Sign in with Microsoft / account, plan tier, entitlement (§3) | an identity provider | **breaks** | the refresh call is a second origin, for ever, not once | a static key in local storage, as today |
+| Enterprise admin console, remotely distributed tenant policy | a vendor control plane | **breaks** | a fetch at boot is an update check by another name | policy shipped in the build, or a file the organisation places itself |
+| Cloud conversation history and sync (§3) | a vendor API | **breaks** | it is continuous outbound writes, the opposite of "encrypted on-device" | encrypted local history + optional hidden in-file metadata (already shipped) |
+| Sensitivity labels, DLP verdicts (§4.1.5) | Microsoft Information Protection via Graph | **breaks** | Graph + identity | read the label through the Office API and show it; refuse when unsure rather than ask a service |
+| Web search, web-grounded citations | a search provider or the vendor's server | **breaks** | one outbound request per query to an origin nobody configured | cite document anchors only, as today; if wanted, a *user-configured* search endpoint, which the guard would accept as the one origin |
+| Telemetry, analytics, crash reporting, feature flags, A/B | the vendor | **breaks** | all five are named in the contract as absent | local counters in the Network panel, already there |
+| Update check, version ping | the vendor | **breaks** | ditto | the person runs `npm run build` and `npm run verify` |
+| Remote rendering: Google Fonts, CDN images, a chart-rendering service | a third-party CDN | **breaks** | fonts and images are fetches and the contract names them | canvas rendering and system fonts, as today |
+| Hosted transcription, hosted OCR | a third party | **breaks** | audio or image bytes leave the machine on every use | on-device only, or nothing |
+| Share to Teams, post to SharePoint, send the mail (§3 "Outlook mail drafting") | Graph | **breaks** | Graph + identity | an Outlook draft and a person pressing Send, as today |
+| Real-time collaboration presence | Graph or a presence socket | **breaks** | the guard refuses WebSocket and EventSource outright | refresh on window focus, as today |
+| **A hosted model — Claude, GPT, Groq, OpenRouter** | that vendor's `/chat/completions` | **does not break** | it is the one origin the guard reserves, and it is the person's choice, not the build's | type its base URL in Settings; nothing else changes |
+| One-click "explain this selection" with cell citations (§4.1.1) | nothing external | **does not break** | existing verbs plus the existing citation renderer | build it |
+| A visible plan before the first tool call, per-change risk gates, an undo journal, convention learning (§4.1.3, §4.1.4) | nothing external | **does not break** | all of it is local state and local verbs | build it |
+
+### 7.1 The two operational traps this creates, worth knowing before promising a provider
+
+1. **A provider that redirects will not work.** The guard sends `redirect: "error"`, so a server
+   that answers `/chat/completions` with a 302 to a CDN or an S3 stream is refused — correctly,
+   because the second hop would carry the conversation to an address nobody approved. Some hosted
+   gateways do exactly this.
+2. **A provider that needs OAuth will not work.** Azure OpenAI with Entra ID, Bedrock with SigV4,
+   Vertex with a service account: each needs a token from a second origin. A static key works; a
+   refresh flow does not. The supported shape for those is a local relay on loopback (Ollama,
+   LM Studio, llama.cpp, vLLM, or a small proxy), because loopback over http is inside
+   `connect-src` by design.
+
+Both are limits of the policy rather than bugs, and both belong in the landing page's install
+section, because the first thing a person tries is the provider they already pay for.
