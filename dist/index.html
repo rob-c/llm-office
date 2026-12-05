@@ -6,7 +6,7 @@
     <!-- The policy is written here by scripts/build.mjs, first in the head, before
          anything that could make a request. It is a meta element because GitHub Pages
          sends no CSP header and a static file cannot. -->
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-vBXxQLFsIjJxReJUNMv5E8xwKmHMPOOdFVRPsaRDaLM=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-Hjhqkkxr7vxyqFZffu/oFezjKmgidm1vQ9pumvN2uQo=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
   <meta name="referrer" content="no-referrer" />
   <meta http-equiv="X-DNS-Prefetch-Control" content="off" />
     <!--
@@ -21430,10 +21430,10 @@ function settingsView() {
         if (fieldModel) fieldModel.value = models[0].id;
       }
     } catch (error) {
-      messages.replaceChildren(
-        h("p", { class: "field-error" }, error?.message ?? String(error)),
-        hintFor(error) ? h("p", { class: "field-hint warn" }, hintFor(error)) : null,
-      );
+      // Spread, not a null child: replaceChildren renders null as the word "null", so a server
+      // error with no remedy printed "The server answered 500 when asked for its models.null".
+      const hint = hintFor(error);
+      messages.replaceChildren(...[h("p", { class: "field-error" }, error?.message ?? String(error)), hint ? h("p", { class: "field-hint warn" }, hint) : null].filter(Boolean));
     } finally {
       // Restore the guard to the persisted settings until the user presses Save.
       connect();

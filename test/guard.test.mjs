@@ -236,12 +236,12 @@ test("a refusal of an unknown kind is still given a reason: the one every reques
   assert.equal(guard.report().refused, 1);
 });
 
-test("the guard keeps the last fifty refusals and no more", () => {
+test("the guard counts every refusal and keeps the last twenty to show", () => {
   const { win } = fakeWindow();
   const guard = createNetworkGuard({ origin: ALLOWED, window: win, fetchImpl: win.fetch, install: true });
   for (let index = 0; index < 60; index += 1) guard.refuse("fetch", `${OTHER}/${index}`);
   const report = guard.report();
-  assert.equal(report.refused, 50, "the count is what is remembered, not what happened");
+  assert.equal(report.refused, 60, "the count is what happened, however many are kept to show");
   assert.equal(report.refusals.length, 20, "and the panel shows the last twenty");
   assert.match(report.refusals.at(-1).address, /\/59$/);
 });

@@ -192,7 +192,7 @@ test("rasterizing what is not a chart, or without a canvas to draw on, says so",
   const { installBrowser } = await import("../support/fake-dom.mjs");
   const { document } = installBrowser();
   globalThis.document = document;
-  await assert.rejects(() => rasterize("an SVG string"), /rasterize expects a chartSpec object/);
-  await assert.rejects(() => rasterize(null), /rasterize expects a chartSpec object/);
+  await assert.rejects(() => rasterize("an SVG string"), /rasterize expects a valid chartSpec object/);
+  await assert.rejects(() => rasterize(null), /rasterize expects a valid chartSpec object/);
   delete globalThis.document;
 });

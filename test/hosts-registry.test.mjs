@@ -48,10 +48,12 @@ test("when Office names no host, the page's own APIs are the answer", (t) => {
   assert.equal(detectHost({ context: {} }), null);
 });
 
-test("Outlook is not a host here: a mailbox gets no adapter and no verbs", (t) => {
+test("Outlook is a host, and a page with no mailbox API is not", (t) => {
   t.after(clear);
-  assert.equal(detectHost({ context: { host: "Outlook" } }), null, "no mailbox verbs, no Graph, no send path");
-  assert.equal(hostLabel("outlook"), "outlook", "an unknown host is named as it came");
+  assert.equal(detectHost({ context: { host: "Outlook" } }), "outlook", "a mailbox is a host this pane drives");
+  assert.equal(detectHost({ context: {} }), null, "no host at all is no host");
+  assert.equal(hostLabel("outlook"), "Outlook", "and it has a label like the others");
+  assert.equal(hostLabel("thing"), "thing", "an unknown host is named as it came");
   assert.equal(hostLabel("excel"), "Excel");
   assert.equal(hostLabel(undefined), undefined);
 });
@@ -87,7 +89,7 @@ test("an adapter is imported only when it is asked for, and not at all without i
   clear();
   await assert.rejects(() => createAdapterFor("excel"), /Office\.js is not loaded/);
   await assert.rejects(() => createAdapterFor("word"), /Office\.js is not loaded|Word/);
-  await assert.rejects(() => createAdapterFor("outlook"), /no adapter for host outlook/);
+  await assert.rejects(() => createAdapterFor("outlook"), /Mailbox API is not loaded/);
   await assert.rejects(() => createAdapterFor(undefined), /no adapter for host undefined/);
 
   // With each host API present, its adapter is built — and only then.

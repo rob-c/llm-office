@@ -1360,10 +1360,10 @@ function settingsView() {
         if (fieldModel) fieldModel.value = models[0].id;
       }
     } catch (error) {
-      messages.replaceChildren(
-        h("p", { class: "field-error" }, error?.message ?? String(error)),
-        hintFor(error) ? h("p", { class: "field-hint warn" }, hintFor(error)) : null,
-      );
+      // Spread, not a null child: replaceChildren renders null as the word "null", so a server
+      // error with no remedy printed "The server answered 500 when asked for its models.null".
+      const hint = hintFor(error);
+      messages.replaceChildren(...[h("p", { class: "field-error" }, error?.message ?? String(error)), hint ? h("p", { class: "field-hint warn" }, hint) : null].filter(Boolean));
     } finally {
       // Restore the guard to the persisted settings until the user presses Save.
       connect();

@@ -115,7 +115,9 @@ document.querySelector("form").dispatchEvent({ type: "submit" });
 typeInto(composer(), "is anyone there?");
 pressKey(composer(), "Enter");
 await settled(document);
-assert.match(lastBubble().textContent, /Could not reach the model server/);
+// A browser cannot tell a refused key from a refused preflight from a dead port, and the pane
+// says all three rather than guessing.
+assert.match(lastBubble().textContent, /could not be reached|could not be reached\. A browser cannot tell/);
 
 // ── the settings screen and the network panel are reachable, and Back returns
 
