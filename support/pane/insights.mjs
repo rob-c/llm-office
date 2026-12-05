@@ -15,7 +15,11 @@ globalThis.Excel = officeGlobal("Excel", {
   scalars: { name: "Sales", text: "Region", title: "Book", address: "A1:B2", values: [["#REF!"], [7]], formulas: [["=Missing!A1"], [7]], rowCount: 2, columnCount: 1, _items: 2, _names: ["Sales", "Notes"] },
 });
 
-const stub = await startStub({ chat: () => ({ frames: [textChunk("It points at a deleted sheet.", { finish_reason: "stop" }), DONE] }) });
+const stub = await startStub({
+  chat: () => ({
+    frames: [textChunk("The error is in [Sales!A1](excel:Sales!A1) — that formula names a sheet that is gone.", { finish_reason: "stop" }), DONE],
+  }),
+});
 
 const page = openPage({
   settings: { baseUrl: stub.url, model: "stub-small", authKind: "bearer", apiKey: "sk-canary", toolsEnabled: true, allowWrites: false },
@@ -42,7 +46,15 @@ assert.match(textOf(chip), /error/i, "the chip says what it noticed");
 
 chip.click();
 await settled(document);
-await waitFor(() => /It points at a deleted sheet\./.test(textOf(app())), "the answer to the chip's question");
+await waitFor(() => /names a sheet that is gone/.test(textOf(app())), "the answer to the chip's question");
+
+// ── the answer cites a cell, and the citation is a button that goes there
+
+const cite = document.querySelectorAll("button").find((button) => /cite|citation/.test(button.className ?? ""));
+assert.ok(cite, `a citation button in the answer: ${textOf(app()).slice(-300)}`);
+cite.click();
+await settled(document);
+assert.ok(true, "following a citation does not throw");
 assert.match(textOf(app()), /#REF!|error/i, "the question carried the cell it was about");
 
 // ── a chip with a warning tone is drawn differently, and still sends

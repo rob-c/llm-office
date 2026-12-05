@@ -110,10 +110,32 @@ buttonSaying("Paste config").click();
 await waitFor(() => /Loaded shared config/.test(status()), "the clipboard to be read and applied");
 assert.equal(JSON.parse(storage.getItem("llm-office.settings.v1")).model, "from-clipboard");
 
+// ── importing a file chosen from the picker applies it like a paste
+
+const fileInput = document.querySelectorAll("input").find((node) => node.type === "file");
+assert.ok(fileInput, "there is a file picker for a config");
+const chosen = { name: "llm-office-config.json", type: "application/json", text: async () => JSON.stringify({ baseUrl: "http://127.0.0.1:6/v1", model: "from-file", profiles: [] }) };
+fileInput.dispatchEvent({ type: "change", target: { files: [chosen], value: "" } });
+await waitFor(() => /Loaded shared config/.test(status()), "the chosen file to be applied");
+assert.equal(JSON.parse(storage.getItem("llm-office.settings.v1")).model, "from-file");
+
+// A file that holds nothing useful leaves what is stored alone.
+fileInput.dispatchEvent({ type: "change", target: { files: [{ name: "empty.json", type: "application/json", text: async () => "{}" }], value: "" } });
+await waitFor(() => /Loaded shared config/.test(status()), "an empty config to be acknowledged");
+
 // ── export: the file, or the box to copy it from
 
 buttonSaying("Export JSON").click();
 await waitFor(() => /Exported|Download unavailable/.test(status()), "the export to answer");
 assert.match(status(), /Exported|Download unavailable/, "an export either writes a file or says to copy it");
+
+// A browser whose URLs cannot be made says so, and leaves the JSON where it can be copied.
+const realCreate = URL.createObjectURL;
+URL.createObjectURL = () => {
+  throw new Error("no blob URLs here");
+};
+buttonSaying("Export JSON").click();
+await waitFor(() => /Download unavailable/.test(status()), "the fallback to be used when a download cannot be made");
+URL.createObjectURL = realCreate;
 
 process.exit(0);

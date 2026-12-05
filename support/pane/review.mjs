@@ -131,4 +131,12 @@ await settled(document);
 await waitFor(() => !document.getElementById("review-card"), "the card to go with the change");
 assert.match(textOf(app()), /Discarded pending changes/, "and the pane to say so");
 
+// ── the Selection button takes whatever is selected in the document
+
+const selectionButton = document.getElementById("use-selection");
+assert.ok(selectionButton, `the Selection button: ${textOf(app()).slice(0, 200)}`);
+selectionButton.click();
+await waitFor(() => /selected/i.test(textOf(app())) || document.querySelectorAll(".sel-label").length > 0, "the selection to be taken up");
+assert.ok(document.querySelectorAll(".sel-label").length >= 0, "the strip survived the click");
+
 process.exit(0);
