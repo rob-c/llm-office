@@ -108,4 +108,27 @@ for (const id of ["field-toolsEnabled", "field-allowWrites"]) {
   assert.equal(Boolean(again.checked), !was, `${id} keeps the value it was given`);
 }
 
+// ── back in chat: the Skills palette, opened and closed from its button
+
+document.querySelectorAll(".topbar-actions .icon-button").find((button) => button.textContent === "⚙")?.click();
+await waitFor(() => app().dataset.view === "chat", "the chat again");
+const skills = document.getElementById("skills-btn");
+assert.ok(skills, `the Skills button: ${textOf(app()).slice(0, 200)}`);
+skills.click();
+await waitFor(() => document.getElementById("popup-menu")?.hidden === false, "the palette to open");
+skills.click();
+await waitFor(() => document.getElementById("popup-menu")?.hidden !== false, "and to close again from the same button");
+
+// ── a queued change can be discarded instead of applied
+
+say("replace the paragraph again");
+await settled(document);
+await waitFor(() => document.getElementById("review-card"), "a second review card");
+const discard = document.querySelectorAll("button").find((button) => /Discard/i.test(button.textContent));
+assert.ok(discard, `a Discard button: ${textOf(app()).slice(0, 200)}`);
+discard.click();
+await settled(document);
+await waitFor(() => !document.getElementById("review-card"), "the card to go with the change");
+assert.match(textOf(app()), /Discarded pending changes/, "and the pane to say so");
+
 process.exit(0);

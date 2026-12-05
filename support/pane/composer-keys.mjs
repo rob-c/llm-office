@@ -11,7 +11,9 @@ import { DONE, startStub, textChunk } from "../stub-server.mjs";
 import { officeGlobal } from "../fake-office-run.mjs";
 import { openPage, pressKey, startPane, settled, textOf, typeInto, waitFor } from "./harness.mjs";
 
-globalThis.__LLM_OFFICE_SKILLS__ = [{ name: "excel-data-cleanup", description: "Find and fix the usual messes in a sheet", hosts: ["excel"] }];
+globalThis.__LLM_OFFICE_SKILLS__ = [
+  { name: "excel-data-cleanup", description: "Find and fix the usual messes in a sheet", hosts: ["excel"], body: "Step 1: find errors. Step 2: fix them.", keywords: ["clean up", "messes"] },
+];
 globalThis.Excel = officeGlobal("Excel", { scalars: { name: "Sales", text: "Region", title: "Book", _items: 3, _names: ["Sales", "Notes", "Targets"] } });
 
 const stub = await startStub({ chat: () => ({ frames: [textChunk("Done.", { finish_reason: "stop" }), DONE] }) });
@@ -126,5 +128,19 @@ const listButton = document.querySelectorAll("button").find((button) => /List mo
 assert.ok(listButton, "the settings screen offers List models");
 listButton.click();
 await waitFor(() => /models|models offered|no models|server/i.test(textOf(document.getElementById("form-status") ?? app())), "the list to answer");
+
+// ── back in chat: a slash command is expanded into its skill, and a request routes to one on its own
+
+document.querySelectorAll(".topbar-actions .icon-button").find((button) => button.textContent === "⚙")?.click();
+await waitFor(() => document.getElementById("app").dataset.view === "chat", "the chat again");
+typeInto(composer(), "/excel-data-cleanup tidy this sheet");
+pressKey(composer(), "Enter");
+await settled(document);
+await waitFor(() => /Done\.|tidy/.test(textOf(app())), "the slash-command turn");
+
+typeInto(composer(), "clean up the messes in this sheet");
+pressKey(composer(), "Enter");
+await settled(document);
+assert.ok(true, "a request that names a skill's keywords does not throw");
 
 process.exit(0);
