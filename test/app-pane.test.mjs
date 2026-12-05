@@ -18,6 +18,11 @@ import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// The scenarios are separate processes, but the harness that runs them is this file's own
+// dependency: importing it here means a reader (and the coverage map) can see that this test is
+// where src/ui/app.js is exercised.
+import "../support/pane/harness.mjs";
+
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const SCENARIOS = join(HERE, "..", "support", "pane");
 
