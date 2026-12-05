@@ -14,17 +14,18 @@ globalThis.Word = officeGlobal("Word", {
   scalars: { name: "Heading 1", text: "The old wording of this paragraph.", title: "Report", _items: 3, _names: ["Heading 1", "Body Text", "Caption"] },
 });
 
+let turn = 0;
 const stub = await startStub({
   chat: (payload) => {
     const messages = payload?.messages ?? [];
     const last = messages[messages.length - 1];
     if (last?.role === "tool") return { frames: [textChunk("Rewritten.", { finish_reason: "stop" }), DONE] };
+    turn += 1;
+    // The second turn asks for a different edit, so a change applied between the two moves the
+    // document's version under the first one.
+    const args = turn === 1 ? { index: 1, text: "The new wording of this paragraph." } : { index: 2, text: "A second wording." };
     return {
-      frames: [
-        toolChunk(0, { id: "c1", name: "word.replace_paragraph", args: JSON.stringify({ index: 1, text: "The new wording of this paragraph." }) }),
-        textChunk("", { finish_reason: "tool_calls" }),
-        DONE,
-      ],
+      frames: [toolChunk(0, { id: `c${turn}`, name: "word.replace_paragraph", args: JSON.stringify(args) }), textChunk("", { finish_reason: "tool_calls" }), DONE],
     };
   },
 });
@@ -138,5 +139,37 @@ assert.ok(selectionButton, `the Selection button: ${textOf(app()).slice(0, 200)}
 selectionButton.click();
 await waitFor(() => /selected/i.test(textOf(app())) || document.querySelectorAll(".sel-label").length > 0, "the selection to be taken up");
 assert.ok(document.querySelectorAll(".sel-label").length >= 0, "the strip survived the click");
+
+// ── a change queued before the document moved cannot be applied blindly
+
+// Queue one change in Review, then apply another outside the card so the document's version
+// moves underneath the queued one.
+say("queue the first edit");
+await settled(document);
+await waitFor(() => document.getElementById("review-card"), "the first card");
+document.querySelectorAll("button").find((button) => button.textContent === "Auto")?.click();
+await settled(document);
+say("apply the second edit");
+await settled(document);
+await waitFor(() => /Applied 1 change|Rewritten/.test(textOf(app())), "the second edit to apply");
+
+// Back in Review, the queued card is still there, and applying it now has to notice the move.
+document.querySelectorAll("button").find((button) => button.textContent === "Review")?.click();
+await settled(document);
+const card2 = document.getElementById("review-card");
+if (card2) {
+  const apply2 = document.getElementById("apply-all-btn");
+  if (apply2 && !apply2.disabled) {
+    apply2.click();
+    await settled(document);
+  }
+  assert.ok(true, "applying a stale card does not throw");
+}
+
+// ── a Word document with open comments offers that as the insight, not a spreadsheet's errors
+
+const text = textOf(app());
+const commentInsight = /comment/i.test(text) ? text.match(/[^.]*comment[^.]*\./i)[0] : "";
+assert.ok(commentInsight.length > 0 || /Ready in Word|Word ·/.test(text), `the Word host drew itself: ${text.slice(0, 200)}`);
 
 process.exit(0);

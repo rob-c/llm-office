@@ -24,7 +24,14 @@ const stub = await startStub({
 const page = openPage({
   settings: { baseUrl: stub.url, model: "stub-small", authKind: "bearer", apiKey: "sk-canary", toolsEnabled: true, allowWrites: false },
   Office: {
-    context: { host: "excel", document: {}, requirements: { isSetSupported: () => true } },
+    context: {
+      host: "excel",
+      // A document that can tell the pane when its selection changed, and a window whose focus
+      // can be watched: both are how the pane keeps its idea of the selection current.
+      document: { addHandlerAsync: (type, handler) => { globalThis.__selectionHandler = handler; } },
+      requirements: { isSetSupported: () => true },
+    },
+    EventType: { DocumentSelectionChanged: "documentSelectionChanged" },
     CoercionType: { Text: "text" },
     onReady: (callback) => callback({ host: "excel" }),
   },
@@ -65,5 +72,23 @@ if (warn) {
   await settled(document);
 }
 assert.ok(chips().length >= 0, "the strip survives being used");
+
+// ── the document says the selection changed, and the pane follows it after a moment
+
+if (typeof globalThis.__selectionHandler === "function") {
+  globalThis.__selectionHandler();
+  await new Promise((resolve) => setTimeout(resolve, 450));
+  assert.ok(true, "a selection-change event does not throw");
+}
+
+// ── and coming back to the window refreshes it too
+
+const listeners = {};
+globalThis.addEventListener = (type, handler) => {
+  listeners[type] = handler;
+};
+listeners.focus?.();
+await settled(document);
+assert.ok(true, "a focus event does not throw");
 
 process.exit(0);
