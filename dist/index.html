@@ -6,7 +6,7 @@
     <!-- The policy is written here by scripts/build.mjs, first in the head, before
          anything that could make a request. It is a meta element because GitHub Pages
          sends no CSP header and a static file cannot. -->
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-uePGyPp/VlPJiXooDLdkpsXypH7GBS6GX8TI+TF5x2Y=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-vBXxQLFsIjJxReJUNMv5E8xwKmHMPOOdFVRPsaRDaLM=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
   <meta name="referrer" content="no-referrer" />
   <meta http-equiv="X-DNS-Prefetch-Control" content="off" />
     <!--
@@ -1967,14 +1967,16 @@ const FORMULA_CALL = /^[A-Za-z_][A-Za-z0-9_.]*\(/;
 const SHEET_REF = /^(?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!\$?[A-Za-z]{1,3}\$?\d{1,7}$/;
 const OPERATORS = "+-*/^&=<>";
 
-/** Where the bracket opened at `open` closes, or -1. Text between double quotes is skipped. */
+/**
+ * Where the bracket opened at `open` closes, or -1. Text between double quotes is skipped.
+ * isOperand() refuses a half-written string before this is called, so every quote here has
+ * its pair and the search always finds it.
+ */
 function closing(text, open) {
   let depth = 0;
   for (let i = open; i < text.length; i++) {
-    if (text[i] === '"') {
-      i = text.indexOf('"', i + 1);
-      if (i < 0) return -1;
-    } else if (text[i] === "(") depth += 1;
+    if (text[i] === '"') i = text.indexOf('"', i + 1);
+    else if (text[i] === "(") depth += 1;
     else if (text[i] === ")" && --depth === 0) return i;
   }
   return -1;
@@ -1984,6 +1986,9 @@ function closing(text, open) {
 function isOperand(text) {
   const s = text.trim();
   if (LITERAL_NUMBER.test(s) || CELL_REF.test(s) || SHEET_REF.test(s) || /^"[^"]*"$/.test(s)) return true;
+  // A quoted string that is not the whole operand has to be a pair, or what follows cannot be
+  // scanned for brackets: a half-written string is text, whatever it looks like.
+  if ((s.match(/"/g) ?? []).length % 2) return false;
   const open = s.indexOf("(");
   if (open < 0 || closing(s, open) !== s.length - 1) return false;
   if (FORMULA_CALL.test(s)) return true;
@@ -2237,7 +2242,8 @@ async function* streamEvents(response) {
     // Frames end at a blank line; \r\n tolerated. The tail is a partial frame and stays
     // in the buffer until the next read completes it.
     const frames = buffer.split(/\r?\n\r?\n/);
-    buffer = frames.pop() ?? "";
+    // split() always yields at least one element, so the tail is always a string.
+    buffer = frames.pop();
     for (const frame of frames) {
       const ended = yield* parseFrame(frame);
       if (ended) {
@@ -12756,6 +12762,11 @@ function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, recalcT
     let result;
     try {
       result = await fn(args);
+    } catch (error) {
+      // Anything that reaches here is a HostError: an argument that would not parse, a range
+      // that is not there, or a host that refused. A bare Error would give the model no code to
+      // repair against and the pane no sentence to show.
+      throw asHostError(error);
     } finally {
       // Even a change that failed half-way may have written something.
       if (!reads) unsettled = true;
@@ -12782,7 +12793,14 @@ function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, recalcT
   async function captureInverse(change) {
     await loadExtra(); // what was there before is read with the verbs themselves
     inverse ??= (await __llmRequire("src/hosts/excel/inverse.js")).inverseFor({ ...helpers(), CREATED, AGGREGATIONS });
-    return inverse(change);
+    // asHostError: reading the before-state parses the same arguments the verb did, so an
+    // argument that would not parse is a coded HostError here too — a bare Error out of the
+    // undo path is what the pane shows when it has no idea what to say.
+    try {
+      return await inverse(change);
+    } catch (error) {
+      throw asHostError(error);
+    }
   }
 
   /** Is an "additive" verb really additive here? */
@@ -13763,6 +13781,29 @@ function ooxmlPackage(fragment) {
 // One XML tag: a name, its attributes (quotes respected) and whether it closes itself.
 const XML_TAG = /<(\/?)([^\s/>]+)([^>]*?)(\/?)>/g;
 
+/**
+ * The first tag that is left open, or opened and never closed in the right order, as a sentence.
+ * Comments and CDATA are skipped: their contents are not tags, and a `<!-- -->` around a fragment
+ * would otherwise read as a tag called `!--`.
+ */
+function unbalancedTag(text) {
+  const bare = text.replace(/<!--[\s\S]*?-->/g, "").replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, "");
+  const stack = [];
+  for (const m of bare.matchAll(XML_TAG)) {
+    const closing = m[1] === "/";
+    const name = elementName(m[2]);
+    if (m[4] === "/" || /\?$/.test(name)) continue; // self-closing, or a processing instruction
+    if (!closing) {
+      stack.push(name);
+      continue;
+    }
+    if (stack.length === 0) return `</${m[2]}> closes nothing`;
+    const opened = stack.pop();
+    if (opened !== name) return `</${m[2]}> closes <${opened}>, which is still open`;
+  }
+  return stack.length ? `<${stack[stack.length - 1]}> is never closed` : "";
+}
+
 /** A tag's name without its namespace prefix: `w:pStyle` and `pStyle` are the same element here. */
 const elementName = (name) => (name.includes(":") ? name.slice(name.indexOf(":") + 1) : name);
 
@@ -13866,6 +13907,10 @@ function asOoxmlPackage(xml) {
       `ooxml must be XML: a WordprocessingML fragment such as <w:p>…</w:p>, <w:tbl>…</w:tbl> or <w:sdt>…</w:sdt>, or a whole <pkg:package>. This is not XML: “${clip(text, 40)}”`,
     );
   }
+  // Well-formed, or refused here: an unclosed tag reads as XML to a person and as a corrupt
+  // part to Word, whose error arrives as "the OOXML is not valid" with nothing to act on.
+  const unclosed = unbalancedTag(text);
+  if (unclosed) throw new HostError(CODES.INVALID, `ooxml must be well-formed XML: ${unclosed}`);
   // A package is the author's own document part: nothing in it is rewritten.
   if (root === "pkg:package") return { xml: text, wrapped: false, paragraphs: 0, styled: 0 };
   const styled = explicitParagraphStyles(text);
@@ -15516,7 +15561,15 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
     // anywhere: refused before anything is written (core/external.js).
     if (VERBS[verb]?.risk !== "read") refuseExternalWrite({ host: "word", verb, args });
     const tracked = tracksThis(verb);
-    const result = tracked ? await withTracking(() => fn(args)) : await fn(args);
+    // asHostError: an argument that would not parse is a HostError with a code, not a bare Error.
+    const call = async () => {
+      try {
+        return await fn(args);
+      } catch (error) {
+        throw asHostError(error);
+      }
+    };
+    const result = tracked ? await withTracking(call) : await call();
     // The adapter owns its version counter: every mutating execute moves it, once.
     // Doing this at the call sites meant the auto-apply path forgot, and a document
     // that had just been written to looked unchanged to the drift detector.
@@ -18917,7 +18970,10 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
     // An OOXML fragment or a linked part could point at a web address: refused before
     // anything is written (core/external.js).
     if (VERBS[verb]?.risk !== "read") refuseExternalWrite({ host: "powerpoint", verb, args });
-    const result = await fn(args);
+    // asHostError: an argument that would not parse is a HostError with a code, not a bare Error.
+    const result = await fn(args).catch((error) => {
+      throw asHostError(error);
+    });
     // The adapter owns its version counter: every mutating execute moves it, once.
     // Doing this at the call sites meant the auto-apply path forgot, and a document
     // that had just been written to looked unchanged to the drift detector.

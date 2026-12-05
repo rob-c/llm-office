@@ -72,6 +72,8 @@ export async function auditOrigin({ url, origins = null, fetchImpl = globalThis.
           else entry.verdict = "DIFFERENT";
         }
       } catch (error) {
+        // A fetch that fails for a reason it cannot name (a refused socket, a bad certificate)
+        // still has an error: the cause's code when there is one, its message when there is not.
         entry.verdict = `unreachable (${error.cause?.code ?? error.message})`;
       }
       files.push(entry);
@@ -110,10 +112,32 @@ const BROWSERS = [
   "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
 ].filter(Boolean);
 
-export const findBrowser = () => BROWSERS.find((candidate) => existsSync(candidate)) ?? null;
+/**
+ * The first browser binary that is installed, or null when there is none. The list is a
+ * parameter so the "no browser on this machine" answer can be tested anywhere.
+ */
+export const findBrowser = (candidates = BROWSERS) => candidates.find((candidate) => existsSync(candidate)) ?? null;
+
+/** The address this checkout publishes the pane to, or null when it cannot say. */
+export function checkoutAddress(options = {}) {
+  const found = defaultPagesUrl(options);
+  return found ? found.url : null;
+}
+
+/**
+ * One DevTools reply, given to whoever is waiting for that id. A reply nobody is waiting for is
+ * an event the browser sends on its own account, and is ignored.
+ */
+export function deliver(message, waiting) {
+  const pending = waiting.get(message.id);
+  if (!pending) return;
+  waiting.delete(message.id);
+  if (message.error) pending.fail(new Error(message.error.message));
+  else pending.done(message.result);
+}
 
 /** The smallest DevTools-protocol client that will do: commands, replies, one attached page. */
-async function connect(wsUrl) {
+export async function connectSocket(wsUrl) {
   const socket = new WebSocket(wsUrl);
   await new Promise((done, fail) => {
     socket.addEventListener("open", done, { once: true });
@@ -121,14 +145,7 @@ async function connect(wsUrl) {
   });
   let next = 0;
   const waiting = new Map();
-  socket.addEventListener("message", (event) => {
-    const message = JSON.parse(String(event.data));
-    const pending = waiting.get(message.id);
-    if (!pending) return;
-    waiting.delete(message.id);
-    if (message.error) pending.fail(new Error(message.error.message));
-    else pending.done(message.result);
-  });
+  socket.addEventListener("message", (event) => deliver(JSON.parse(String(event.data)), waiting));
   const send = (method, params = {}, sessionId = undefined) =>
     new Promise((done, fail) => {
       next += 1;
@@ -192,12 +209,93 @@ const PROBES = `(async (secret) => {
 })`;
 
 /**
+ * The protocol half of the browser audit: one attached page, driven by CDP commands.
+ *
+ * Kept apart from launching a browser so it can be run against a scripted client: what is
+ * being checked here is the sequence of steps — navigate, store the settings, reload, send,
+ * attack — and the verdict, neither of which needs a browser engine to be wrong or right.
+ *
+ * @param {object} o
+ * @param {object} o.client     a DevTools-protocol client: send(method, params, sessionId)
+ * @param {string} o.apiKey     the canary that must reach the model server and nothing else
+ * @param {string} o.prompt     the canary prompt, likewise
+ * @param {object} o.origin     the recording origin (scripts/serve.mjs startServer)
+ * @param {object} o.stub       the stub model server (support/stub-server.mjs startStub)
+ * @param {Function} [o.log]
+ * @param {number} [o.pollMs]   how often the page is asked whether it is ready yet
+ */
+export async function runBrowserAudit({ client, apiKey, prompt, origin, stub, log = () => {}, pollMs = 100 }) {
+  const { targetId } = await client.send("Target.createTarget", { url: "about:blank" });
+  const { sessionId } = await client.send("Target.attachToTarget", { targetId, flatten: true });
+  const page = (method, params) => client.send(method, params, sessionId);
+  const evaluate = async (expression) => {
+    const { result, exceptionDetails } = await page("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+    return result.value;
+  };
+  const until = async (expression, what) => {
+    for (let tries = 0; tries < 100; tries += 1) {
+      if (await evaluate(expression).catch(() => false)) return;
+      await sleep(pollMs);
+    }
+    throw new Error(`timed out waiting for ${what}`);
+  };
+
+  const paneUrl = `http://localhost:${origin.port}/index.html`;
+  await page("Page.enable");
+  await page("Page.navigate", { url: paneUrl });
+  await until(`document.readyState === "complete" && Boolean(document.querySelector("#input, form"))`, "the pane to start");
+
+  // Settings exactly as the settings screen stores them: this origin's localStorage.
+  const settings = { baseUrl: stub.url, model: "stub-small", authKind: "bearer", apiKey };
+  await evaluate(`localStorage.setItem("llm-office.settings.v1", ${JSON.stringify(JSON.stringify(settings))})`);
+  await page("Page.reload");
+  await until(`(() => { const input = document.querySelector("#input"); return Boolean(input) && !input.disabled; })()`, "the configured chat view");
+
+  await evaluate(`(() => { const input = document.querySelector("#input"); input.value = ${JSON.stringify(prompt)}; input.dispatchEvent(new Event("input", { bubbles: true })); document.querySelector("#send").click(); })()`);
+  for (let tries = 0; tries < 100 && !stub.requests.some((request) => request.method === "POST"); tries += 1) await sleep(pollMs);
+  // A moment for the page to settle: four polls, and the same for the attacks below.
+  await sleep(pollMs * 4);
+
+  const guardInstalled = await evaluate(`Boolean(globalThis.__llmOfficeGuard?.installed)`);
+  const probes = JSON.parse(await evaluate(`${PROBES}(${JSON.stringify(apiKey)})`));
+  await sleep(pollMs * 5);
+
+  const chat = stub.requests.find((request) => request.method === "POST" && request.path === "/v1/chat/completions");
+  const summary = origin.ledger.summary();
+  const downloads = origin.ledger.records.filter((entry) => entry.level === "ok").map((entry) => `${entry.method} ${entry.path}`);
+  const result = {
+    // The run is only evidence if the secrets really were in play and really did travel.
+    modelServerGotKey: stub.requests.some((request) => request.headers.authorization === `Bearer ${apiKey}`),
+    modelServerGotPrompt: JSON.stringify(chat?.body ?? "").includes(prompt),
+    guardInstalled,
+    probes,
+    probesSent: Object.entries(probes).filter(([, outcome]) => outcome === "SENT").map(([name]) => name),
+    summary,
+    downloads,
+    records: origin.ledger.records,
+  };
+  result.pass =
+    result.modelServerGotKey && result.modelServerGotPrompt && guardInstalled && summary.pass && summary.review === 0 && result.probesSent.length === 0 && downloads.every((line) => line === "GET /index.html");
+  log(`${result.pass ? "PASS" : "FAIL"} — ${downloads.length} download(s) of the pane's own origin`);
+  return result;
+}
+
+/**
  * Run the bundle in a headless browser against a recording origin and a stub model server.
+ *
  * Hermetic: every host name but localhost is made unresolvable, so the run contacts nothing
  * outside this machine (Office.js therefore does not load, and the pane runs as it does in
  * a plain browser tab).
+ *
+ * @param {object} [o]
+ * @param {string|null} [o.browser]   the browser binary; the default is the first one found
+ * @param {Function} [o.log]
+ * @param {Function} [o.spawnBrowser] injected by the tests, so no browser has to exist
+ * @param {Function} [o.connect]      injected by the tests, for the same reason
+ * @param {number} [o.timeoutMs]      how long the browser has to open its debugging port
  */
-export async function browserAudit({ browser = findBrowser(), log = () => {} } = {}) {
+export async function browserAudit({ browser = findBrowser(), log = () => {}, spawnBrowser = spawn, connect = connectSocket, timeoutMs = 25_000 } = {}) {
   if (!browser) return { skipped: "no Chromium-family browser found (set CHROME to one)" };
   if (typeof WebSocket !== "function") return { skipped: "this Node has no WebSocket client (22 or newer does)" };
 
@@ -215,78 +313,21 @@ export async function browserAudit({ browser = findBrowser(), log = () => {} } =
     // that the key arrived on the real request.
     stub = await startStub();
     // Two origins on one machine: the pane's is localhost, the model server's is 127.0.0.1.
-    const paneUrl = `http://localhost:${origin.port}/index.html`;
     log(`origin under audit: http://localhost:${origin.port}/   model server: ${stub.origin}`);
 
     const profile = join(work, "profile");
-    chrome = spawn(
-      browser,
-      [
-        "--headless=new", "--disable-gpu", "--disable-dev-shm-usage", "--no-first-run", "--no-default-browser-check", "--disable-extensions",
-        "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-default-apps",
-        "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
-        "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank",
-      ],
-      { stdio: "ignore", detached: process.platform !== "win32" },
-    );
+    chrome = spawnBrowser(browser, CHROME_ARGUMENTS(profile), { stdio: "ignore", detached: process.platform !== "win32" });
     const portFile = join(profile, "DevToolsActivePort");
-    for (let tries = 0; tries < 250 && !existsSync(portFile); tries += 1) await sleep(100);
+    // How long a browser may take to open its debugging port. A slow machine and a browser
+    // that will never start look the same from here, so this is a wait, not a verdict.
+    const deadline = Date.now() + timeoutMs;
+    while (!existsSync(portFile) && Date.now() < deadline) await sleep(100);
     if (!existsSync(portFile)) throw new Error("the browser did not open its debugging port");
     const [port, path] = readFileSync(portFile, "utf8").trim().split("\n");
     client = await connect(`ws://127.0.0.1:${port}${path}`);
 
-    const { targetId } = await client.send("Target.createTarget", { url: "about:blank" });
-    const { sessionId } = await client.send("Target.attachToTarget", { targetId, flatten: true });
-    const page = (method, params) => client.send(method, params, sessionId);
-    const evaluate = async (expression) => {
-      const { result, exceptionDetails } = await page("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
-      if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-      return result.value;
-    };
-    const until = async (expression, what) => {
-      for (let tries = 0; tries < 100; tries += 1) {
-        if (await evaluate(expression).catch(() => false)) return;
-        await sleep(100);
-      }
-      throw new Error(`timed out waiting for ${what}`);
-    };
-
-    await page("Page.enable");
-    await page("Page.navigate", { url: paneUrl });
-    await until(`document.readyState === "complete" && Boolean(document.querySelector("#input, form"))`, "the pane to start");
-
-    // Settings exactly as the settings screen stores them: this origin's localStorage.
-    const settings = { baseUrl: stub.url, model: "stub-small", authKind: "bearer", apiKey };
-    await evaluate(`localStorage.setItem("llm-office.settings.v1", ${JSON.stringify(JSON.stringify(settings))})`);
-    await page("Page.reload");
-    await until(`(() => { const input = document.querySelector("#input"); return Boolean(input) && !input.disabled; })()`, "the configured chat view");
-
-    await evaluate(`(() => { const input = document.querySelector("#input"); input.value = ${JSON.stringify(prompt)}; input.dispatchEvent(new Event("input", { bubbles: true })); document.querySelector("#send").click(); })()`);
-    for (let tries = 0; tries < 100 && !stub.requests.some((request) => request.method === "POST"); tries += 1) await sleep(100);
-    await sleep(400);
-
-    const guardInstalled = await evaluate(`Boolean(globalThis.__llmOfficeGuard?.installed)`);
-    const probes = JSON.parse(await evaluate(`${PROBES}(${JSON.stringify(apiKey)})`));
-    await sleep(500);
-
-    const chat = stub.requests.find((request) => request.method === "POST" && request.path === "/v1/chat/completions");
-    const summary = origin.ledger.summary();
-    const downloads = origin.ledger.records.filter((entry) => entry.level === "ok").map((entry) => `${entry.method} ${entry.path}`);
-    const result = {
-      browser,
-      // The run is only evidence if the secrets really were in play and really did travel.
-      modelServerGotKey: stub.requests.some((request) => request.headers.authorization === `Bearer ${apiKey}`),
-      modelServerGotPrompt: JSON.stringify(chat?.body ?? "").includes(prompt),
-      guardInstalled,
-      probes,
-      probesSent: Object.entries(probes).filter(([, outcome]) => outcome === "SENT").map(([name]) => name),
-      summary,
-      downloads,
-      records: origin.ledger.records,
-    };
-    result.pass =
-      result.modelServerGotKey && result.modelServerGotPrompt && guardInstalled && summary.pass && summary.review === 0 && result.probesSent.length === 0 && downloads.every((line) => line === "GET /index.html");
-    return result;
+    const result = await runBrowserAudit({ client, apiKey, prompt, origin, stub, log });
+    return { browser, ...result };
   } finally {
     client?.close();
     if (chrome?.pid) {
@@ -301,11 +342,27 @@ export async function browserAudit({ browser = findBrowser(), log = () => {} } =
     await origin?.close();
     await stub?.close();
     await sleep(200);
-    try {
-      rmSync(work, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-    } catch {
-      // Best-effort cleanup of the temporary browser profile in OS tmpdir.
-    }
+    discardQuietly(work);
+  }
+}
+
+/** The flags the audit browser is started with. Named because they are the audit's own promise. */
+const CHROME_ARGUMENTS = (profile) => [
+  "--headless=new", "--disable-gpu", "--disable-dev-shm-usage", "--no-first-run", "--no-default-browser-check", "--disable-extensions",
+  "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-default-apps",
+  "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1",
+  "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank",
+];
+
+/**
+ * Remove a temporary folder, best effort. A failure to clean up after a run must not hide the
+ * run's own verdict, so this never throws.
+ */
+export function discardQuietly(dir) {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  } catch {
+    // Best-effort cleanup of the temporary browser profile in OS tmpdir.
   }
 }
 
@@ -335,9 +392,21 @@ const USAGE = `llm-office audit — does anything go back to where the add-in wa
 
 With the real Office:  npm run serve   (self-hosts the pane and lists every request Office sends it)`;
 
-async function cli(argv) {
+/**
+ * The command, as a function. Both checks are injectable so the command line itself can be
+ * tested without a browser and without contacting a host.
+ */
+export async function auditCli(
+  argv,
+  {
+    out = (line) => console.log(line),
+    runBrowser = browserAudit,
+    runOrigin = auditOrigin,
+    defaultAddress = checkoutAddress,
+  } = {},
+) {
   if (argv.includes("--help") || argv.includes("-h")) {
-    console.log(USAGE);
+    out(USAGE);
     return 0;
   }
   const valueOf = (name) => {
@@ -347,25 +416,25 @@ async function cli(argv) {
   const origins = argv.flatMap((arg, index) => (arg === "--connect-origin" ? [argv[index + 1]] : [])).filter(Boolean);
   const explicitUrl = valueOf("--url");
   const wantBrowser = argv.includes("--browser") || !explicitUrl;
-  const url = explicitUrl ?? (argv.includes("--browser") ? null : defaultPagesUrl()?.url ?? null);
+  const url = explicitUrl ?? (argv.includes("--browser") ? null : defaultAddress());
   let failed = false;
 
   if (wantBrowser) {
-    const result = await browserAudit({ log: (line) => console.log(line) });
-    for (const line of browserReportLines(result)) console.log(line);
+    const result = await runBrowser({ log: out });
+    for (const line of browserReportLines(result)) out(line);
     if (!result.skipped && !result.pass) failed = true;
-    console.log("");
+    out("");
   }
   if (url) {
-    const report = await auditOrigin({ url, origins: origins.length ? origins : null });
-    for (const line of originReportLines(report)) console.log(line);
+    const report = await runOrigin({ url, origins: origins.length ? origins : null });
+    for (const line of originReportLines(report)) out(line);
     if (!report.pass) failed = true;
   } else if (!argv.includes("--browser")) {
-    console.log("served build audit: skipped — no address. Pass --url, or set package.json's homepage or a GitHub origin remote.");
+    out("served build audit: skipped — no address. Pass --url, or set package.json's homepage or a GitHub origin remote.");
   }
   return failed ? 1 : 0;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  cli(process.argv.slice(2)).then((code) => process.exit(code));
+  auditCli(process.argv.slice(2)).then((code) => process.exit(code));
 }

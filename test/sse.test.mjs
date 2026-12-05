@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { classifyChunk, streamEvents } from "../src/core/sse.js";
+import { classifyChunk, retryAfterMs, streamEvents } from "../src/core/sse.js";
 import { DONE, textChunk } from "../support/stub-server.mjs";
 
 /** A Response whose body arrives in the pieces given, so frame boundaries are tested. */
@@ -16,6 +16,11 @@ function streamResponse(pieces, headers = { "content-type": "text/event-stream" 
     },
   });
   return new Response(body, { status: 200, headers });
+}
+
+/** A Response that is not a stream: a status, some headers, and a body as one piece of text. */
+function fakeResponse({ ok = true, status = 200, headers = new Headers(), text = async () => "", body = null } = {}) {
+  return { ok, status, headers, text, body };
 }
 
 async function collect(response) {
@@ -88,4 +93,83 @@ test("a frame that is not JSON is skipped rather than thrown away with the strea
     events.map((event) => event.type),
     ["text"],
   );
+});
+
+// ─────────────────────────────────────────── the Retry-After on a failed stream
+
+test("a failure carries the wait the server asked for, in whichever form it said it", async () => {
+  const asSeconds = await collect(fakeResponse({ ok: false, status: 429, headers: new Headers({ "retry-after": "3" }), text: async () => "slow down" }));
+  assert.equal(asSeconds[0].type, "error");
+  assert.equal(asSeconds[0].status, 429);
+  assert.equal(asSeconds[0].retryAfterMs, 3000);
+  assert.match(asSeconds[0].message, /HTTP 429 slow down/);
+
+  // An HTTP-date, as a date in the future and as one already past.
+  const soon = new Date(Date.now() + 2000).toUTCString();
+  const asDate = await collect((fakeResponse({ ok: false, status: 503, headers: new Headers({ "retry-after": soon }), text: async () => "" })));
+  assert.ok(asDate[0].retryAfterMs >= 0 && asDate[0].retryAfterMs <= 2100, `a date becomes a delay — got ${asDate[0].retryAfterMs}`);
+  const past = new Date(Date.now() - 10_000).toUTCString();
+  assert.equal(retryAfterMs(new Headers({ "retry-after": past })), 0, "a date gone by means go now");
+
+  // Nothing usable: no wait is claimed rather than a made-up one.
+  assert.equal(retryAfterMs(new Headers()), null);
+  assert.equal(retryAfterMs(undefined), null, "a response with no headers at all has no wait");
+  assert.equal(retryAfterMs({ get: () => "not a date" }), null);
+  const noWait = await collect((fakeResponse({ ok: false, status: 500, headers: new Headers(), text: async () => "broken" })));
+  assert.equal("retryAfterMs" in noWait[0], false);
+});
+
+test("a body that cannot be read is still an error event, not a second failure", async () => {
+  const events = await collect(
+    fakeResponse({
+      ok: false,
+      status: 502,
+      text: async () => {
+        throw new Error("connection reset");
+      },
+    }),
+  );
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, "error");
+  assert.match(events[0].message, /HTTP 502/);
+});
+
+test("an answer that is neither a stream nor JSON says so, with the start of what it got", async () => {
+  const events = await collect(fakeResponse({ ok: true, status: 200, headers: new Headers({ "content-type": "text/html" }), text: async () => "<html>a proxy's error page</html>" }));
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, "error");
+  assert.match(events[0].message, /Could not read the response: <html>/);
+});
+
+test("every shape of chunk a server can send becomes events, and nothing else does", () => {
+  // An error as a string, as an object with a message, and as an object with neither.
+  assert.deepEqual(classifyChunk({ error: "a plain sentence" }), [{ type: "error", message: "a plain sentence" }]);
+  assert.deepEqual(classifyChunk({ error: { message: "nested" } }), [{ type: "error", message: "nested" }]);
+  assert.deepEqual(classifyChunk({ error: {} }), [{ type: "error", message: "upstream error" }]);
+  assert.deepEqual(classifyChunk({ error: { code: 429 } }), [{ type: "error", message: "upstream error", status: 429 }], "a status is carried when there is one");
+
+  // A choice with no delta at all (an Ollama-shaped `message`), and one with neither.
+  assert.deepEqual(classifyChunk({ choices: [{ delta: {} }] }), []);
+  assert.deepEqual(classifyChunk({ choices: [{ message: { content: "a whole message" } }] }), [{ type: "text", text: "a whole message" }]);
+  assert.deepEqual(classifyChunk({ choices: [{}] }), []);
+  assert.deepEqual(classifyChunk({}), [], "a chunk with no choices says nothing");
+  assert.deepEqual(classifyChunk(null), []);
+
+  // A tool call that names nothing yet: the index and the arguments are still filled in, because
+  // the assembly that follows matches on the index.
+  assert.deepEqual(classifyChunk({ choices: [{ delta: { tool_calls: [{ function: {} }] } }] }), [
+    { type: "tool_call_delta", index: 0, id: undefined, name: undefined, args: "" },
+  ]);
+  assert.deepEqual(classifyChunk({ choices: [{ delta: { tool_calls: [{ id: "call_9", function: { name: "read_selection" } }] } }] }), [
+    { type: "tool_call_delta", index: 0, id: "call_9", name: "read_selection", args: "" },
+  ]);
+  // A finish with no reason is not a finish.
+  assert.deepEqual(classifyChunk({ choices: [{ delta: { content: "x" }, finish_reason: null }] }), [{ type: "text", text: "x" }]);
+});
+
+test("a buffered answer that arrives already written as SSE is unwrapped first", async () => {
+  // Some proxies pass the frames through with a plain content-type: the `data:` prefix is not
+  // JSON, so it is removed before the answer is parsed.
+  const events = await collect(fakeResponse({ ok: true, headers: new Headers({ "content-type": "application/json" }), text: async () => 'data: {"choices":[{"delta":{"content":"unwrapped"}}]}' }));
+  assert.deepEqual(events, [{ type: "text", text: "unwrapped" }]);
 });

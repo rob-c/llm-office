@@ -15,8 +15,8 @@ const MAX_WORD_CHARS = 8000;
 function call(fn) {
   return new Promise((resolve, reject) => {
     let done = false;
+    // The timer is cleared on every settle below, so it cannot fire after an answer has arrived.
     const timer = setTimeout(() => {
-      if (done) return;
       done = true;
       reject(new Error("the document did not answer in time"));
     }, TIMEOUT_MS);
@@ -127,6 +127,15 @@ function detectHostKind(office, hostInfo, globals) {
   return office?.context?.document ? "generic" : "none";
 }
 
+/**
+ * The name of the sheet a range is on, as a person would read it: the host's own answer, or the
+ * sheet the caller asked for when the host did not say (a range in a workbook with no worksheet
+ * name is a host quirk, not a reason to fail).
+ */
+function sheetNameOf(range, asked = "") {
+  return range.worksheet?.name || asked;
+}
+
 function worksheetFor(workbook, sheetName) {
   return sheetName ? workbook.worksheets.getItem(sheetName) : workbook.worksheets.getActiveWorksheet();
 }
@@ -145,7 +154,10 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
   const Common = office?.CoercionType?.Text ? office.CoercionType : null;
   const ExcelApi = options.Excel ?? globalThis.Excel ?? null;
   const WordApi = options.Word ?? globalThis.Word ?? null;
-  const kind = detectHostKind(office, options.hostInfo, { Excel: ExcelApi, Word: WordApi });
+  // PowerPoint's API is only used to recognise the host: there are no slide tools here, but a
+  // pane that says "none" because it is in PowerPoint would be wrong about where it is.
+  const PowerPointApi = options.PowerPoint ?? globalThis.PowerPoint ?? null;
+  const kind = detectHostKind(office, options.hostInfo, { Excel: ExcelApi, Word: WordApi, PowerPoint: PowerPointApi });
   const hasExcel = kind === "excel" && typeof ExcelApi?.run === "function";
   const hasWord = kind === "word" && typeof WordApi?.run === "function";
   const available = Boolean((document && Common) || hasExcel || hasWord);
@@ -218,7 +230,7 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
       await context.sync();
 
       return {
-        sheet: target.worksheet?.name ?? parsed.sheet ?? "",
+        sheet: sheetNameOf(target, parsed.sheet),
         address: slice.address,
         fullAddress: target.address,
         rowCount: target.rowCount,
@@ -251,7 +263,7 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
       const previewLimit = 30;
       return {
         ok: true,
-        sheet: target.worksheet?.name ?? parsed.sheet ?? "",
+        sheet: sheetNameOf(target, parsed.sheet),
         address: target.address,
         rows,
         cols,
@@ -314,7 +326,7 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
       }
 
       await context.sync();
-      return { ok: true, sheet: target.worksheet?.name ?? parsed.sheet ?? "", address: target.address };
+      return { ok: true, sheet: sheetNameOf(target, parsed.sheet), address: target.address };
     });
   }
 
@@ -349,7 +361,7 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
       target.load("address");
       target.worksheet.load("name");
       await context.sync();
-      return { ok: true, sheet: target.worksheet?.name ?? parsed.sheet ?? "", address: target.address, applyTo: mode };
+      return { ok: true, sheet: sheetNameOf(target, parsed.sheet), address: target.address, applyTo: mode };
     });
   }
 
@@ -417,7 +429,7 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
   async function wordInsertTable({ rows, location = "Selection" } = {}) {
     if (!hasWord) throw new Error("Word host API is not available");
     const { matrix, rows: rowCount, cols: colCount } = normalizeMatrix(rows);
-    const strMatrix = matrix.map((row) => row.map((cell) => String(cell ?? "")));
+    const strMatrix = matrix.map((row) => row.map((cell) => String(cell)));
     return WordApi.run(async (context) => {
       if (location === "Start" || location === "End") {
         context.document.body.insertTable(rowCount, colCount, location, strMatrix);

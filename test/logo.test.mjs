@@ -347,3 +347,44 @@ test("the page's copy of the mark is the small drawing, not a fourth version of 
   assert.ok(paneMarkSvg().includes('viewBox="0 0 16 16"'));
   assert.ok(!/<svg[^>]*xmlns/.test(paneMarkSvg()), "an inline <svg> in HTML takes the namespace from the parser, not from an address");
 });
+
+// ──────────────────────────── the parts of the drawing engine no icon reaches
+
+test("an empty payload still makes a valid zlib stream", async () => {
+  const { zlibStore } = await import("../scripts/icons.mjs");
+  const stream = zlibStore(Buffer.alloc(0));
+  // A zlib header, one final stored block with no data, and the ADLER32 of nothing.
+  assert.deepEqual([...stream.subarray(0, 2)], [0x78, 0x01]);
+  assert.equal(stream.length, 11);
+  assert.equal(stream[2], 0x01, "the one block is also the last one");
+  assert.deepEqual([...stream.subarray(3, 5)], [0, 0], "a stored block of no bytes");
+});
+
+test("a point outside the tile is not in it, on every side", async () => {
+  const { inTile } = await import("../scripts/icons.mjs");
+  const drawing = { units: 10, tile: { radius: 2 } };
+  assert.equal(inTile(drawing, 5, 5), true);
+  assert.equal(inTile(drawing, -0.5, 5), false, "left");
+  assert.equal(inTile(drawing, 5, -0.5), false, "above");
+  assert.equal(inTile(drawing, 10.5, 5), false, "right");
+  assert.equal(inTile(drawing, 5, 10.5), false, "below");
+});
+
+test("two gradient stops in the same place hold the earlier colour instead of dividing by nothing", async () => {
+  const { gradientTable } = await import("../scripts/icons.mjs");
+  const table = gradientTable({ gradient: [{ at: 0, colour: "#000000" }, { at: 1, colour: "#ffffff" }] });
+  assert.deepEqual([...table.subarray(0, 3)], [0, 0, 0]);
+  assert.deepEqual([...table.subarray(255 * 3, 256 * 3)], [255, 255, 255]);
+
+  const flat = gradientTable({ gradient: [{ at: 0.5, colour: "#ff0000" }, { at: 0.5, colour: "#0000ff" }] });
+  for (let step = 0; step < 256; step += 1) {
+    assert.deepEqual([...flat.subarray(step * 3, step * 3 + 3)], [255, 0, 0], `stop ${step}: no span means no blend`);
+  }
+});
+
+test("an icon size that is not one of the five is refused, with the list", async () => {
+  const { ICON_SIZES, icon } = await import("../scripts/icons.mjs");
+  assert.deepEqual(ICON_SIZES, [16, 32, 64, 80, 128]);
+  assert.throws(() => icon(17), /17px is not one of the icon sizes \(16, 32, 64, 80, 128\)/);
+  for (const size of ICON_SIZES) assert.ok(icon(size).length > 0);
+});
