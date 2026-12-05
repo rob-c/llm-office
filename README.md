@@ -525,10 +525,14 @@ folded over and a tail at the bottom left, on a rounded tile that runs from indi
 to fuchsia. On the sheet, three dots — a model typing — in emerald, blue and amber: a
 spreadsheet, a document and slides, said by colour alone. No letters, no outlines, flat shapes.
 
+To redraw the logo in another tool, or to put it on a brand sheet, start from
+[`assets/logo-recipe.md`](assets/logo-recipe.md). Using it in anything that is not llm-office
+itself is covered by the [licence](#licence-and-credit).
+
 The geometry lives once, as numbers, in `scripts/icons.mjs`. Everything else is drawn from it:
 
 ```bash
-npm run logo       # writes assets/logo*.svg and src/ui/logo.js
+npm run logo       # writes assets/logo*.svg, assets/logo-recipe.md and src/ui/logo.js
 npm run build      # rasterises icon-16/32/64/80/128.png into dist/ (no dependency, same bytes every time)
 npm run preview    # writes docs/logo-preview.png with a Chromium-family browser — look at it
 ```
@@ -539,6 +543,7 @@ npm run preview    # writes docs/logo-preview.png with a Chromium-family browser
 | `assets/logo-small.svg` | The mark at 16 units, for 16 and 32 px: every edge on a pixel boundary, each dot a two-by-two block at 16 px. |
 | `assets/logo-lockup.svg` | The mark and the wordmark, for light backgrounds. |
 | `assets/logo-lockup-dark.svg` | The same for dark backgrounds, wordmark in near-white. |
+| `assets/logo-recipe.md` | The recipe for brand work: every shape as numbered steps with its coordinates, the palette in hex and RGB, the lockup's measurements, the finished SVG to paste, and the rules for size, clear space and misuse. |
 | `src/ui/logo.js` | The small mark as inline SVG for the pane's header, so the page fetches nothing to draw it. |
 | `docs/logo-preview.png` | The shipped PNG at every size on white and on dark, plus both lockups. |
 
@@ -598,9 +603,9 @@ server on `127.0.0.1` and speak to it over HTTP.
 | `test/tools.test.mjs` | Tool calls are assembled from deltas, run against a fake document, returned as `role: "tool"` messages, and writes are gated behind settings. |
 | `test/office-engine.test.mjs` | Full multi-host engine: all 75 Excel, 41 Word, 27 PowerPoint and 7 meta verbs registered; requirement-set gating; all four policy modes; changeset write-before-chart ordering; prompt-injection scanning; reversible undo/redo journal; clickable `office:` citations; bundled skills and offline Office.js API index; A1 helpers, Word OOXML packaging, PowerPoint chart specs, and multi-round `runAgent`. |
 | `test/sse.test.mjs` | Frames split across reads, keep-alives, `[DONE]`, a buffered answer, an error frame, malformed JSON. |
-| `test/bundle.test.mjs` | `dist/` equals a fresh build; the repository and `dist/` hold exactly one manifest, `manifest.xml`, which is well-formed XML, declares `Workbook`, `Document` and `Presentation`, gives each of them a ribbon button with ids that do not collide, names no one host's requirement set, and carries one Pages URL plus Microsoft's Office.js; the page is one static file with one external script; the policy is first and is what this tree computes; every address in the page is either inventoried or accounted for, `network-contract.txt` names the destinations and no other address, and the README section above names every one of them; no vendor names, no baked endpoint or key; no server runtime; local storage written in one place. |
+| `test/bundle.test.mjs` | `dist/` equals a fresh build; the repository and `dist/` hold exactly one manifest, `manifest.xml`, which is well-formed XML, declares `Workbook`, `Document` and `Presentation`, gives each of them a ribbon button with ids that do not collide, names no one host's requirement set, and carries one Pages URL plus Microsoft's Office.js; the page is one static file with one external script; the policy is first and is what this tree computes; every address in the page is either inventoried or accounted for, `network-contract.txt` names the destinations and no other address, and the README section above names every one of them; no vendor names, no baked endpoint or key; no server runtime; local storage written in one place; and `LICENSE` carries the thanks and logo conditions, names files that exist, and is linked from this README. |
 | `test/origin-audit.test.mjs` | Nothing goes back to the origin: the ledger judges plain downloads, review cases and every violation (method, body, cookie, credential, a canary raw, URL-encoded or base64) without repeating a secret; the self-hosting server serves the build untouched, sets no cookie and records a planted leak; a served build is compared with a local one (identical, tampered, missing, favicon-only difference); headless Chrome runs the real bundle with canary key and prompt against a recording origin and every attack on its own origin is refused (skipped where no Chromium-family browser exists); the guard counts refusals aimed at the page's origin; and the sideloader's source is `--url`, then `--self-hosted`, then the remembered address, then GitHub Pages. |
-| `test/logo.test.mjs` | The four SVGs are self-contained (well-formed, one namespace, no script, no raster, no font, no address, every internal reference defined); the lockups are semibold-then-regular on a system font stack; `dist/` carries 16/32/64/80/128 px PNGs that are valid and *drawn* (transparent corners, a white sheet, indigo-to-fuchsia across the diagonal, the three dots each in its own colour, more than twenty distinct colours); the manifest names all five through the one placeholder, with the 16/32/80 ribbon images on the group and the button in all three hosts; the page carries the mark as a `data:` favicon and as an inline header SVG, with the same policy hash as ever; `docs/logo-preview.png` exists and has a light and a dark panel; and every generated file (`assets/logo*.svg`, `src/ui/logo.js`) is exactly what `scripts/icons.mjs` writes today, so the vector and the pixels stay one drawing. |
+| `test/logo.test.mjs` | The four SVGs are self-contained (well-formed, one namespace, no script, no raster, no font, no address, every internal reference defined); the lockups are semibold-then-regular on a system font stack; `dist/` carries 16/32/64/80/128 px PNGs that are valid and *drawn* (transparent corners, a white sheet, indigo-to-fuchsia across the diagonal, the three dots each in its own colour, more than twenty distinct colours); the manifest names all five through the one placeholder, with the 16/32/80 ribbon images on the group and the button in all three hosts; the page carries the mark as a `data:` favicon and as an inline header SVG, with the same policy hash as ever; `docs/logo-preview.png` exists and has a light and a dark panel; and every generated file (`assets/logo*.svg`, `assets/logo-recipe.md`, `src/ui/logo.js`) is exactly what `scripts/icons.mjs` writes today, so the vector and the pixels stay one drawing. |
 | `test/sideload.test.mjs` | The sideloader, run against throwaway home directories: install writes the rendered manifest into all three `wef` folders and `status` sees all three; the URL is remembered; install twice changes nothing; uninstall removes only what it wrote and leaves another file in the same folder alone, and leaves a manifest whose bytes have changed; `--dry-run` prints every action and creates nothing; a missing app container is reported for that app without failing the others; the Windows path is printed as the `reg.exe` command a dry run would run; a platform with no folder prints the upload steps; the sources import nothing that can open a socket; the state file holds a URL and paths and no credential. |
 
 ## Layout
@@ -645,6 +650,7 @@ src/ui/logo.js             the mark in the pane's header, as inline SVG (written
 skills/                    14 bundled SKILL.md Office playbooks (inlined at build time)
 references/officejs.json   curated offline Office.js API reference index (inlined at build time)
 assets/logo*.svg           the mark and light/dark lockups
+assets/logo-recipe.md      the logo as a recipe for brand work (written by npm run logo)
 manifests/manifest.xml     the one manifest: three hosts, one ribbon button each, __PAGES_URL__ as its one parameter
 scripts/build.mjs          the bundle: one HTML file, the manifest, the icons, the contract
 scripts/manifest.mjs       the manifest renderer, shared by the build and the sideloader
@@ -657,6 +663,7 @@ scripts/preview.mjs        docs/logo-preview.png: the contact sheet, rendered by
 support/stub-server.mjs    the OpenAI-compatible stub the tests talk to
 docs/logo-preview.png      every icon size on white and dark, plus both lockups
 dist/                      the built bundle — what GitHub Pages serves
+LICENSE                    the licence: permissive, with thanks to the author and the logo kept in derived works
 ```
 
 ## Where the code came from
@@ -672,3 +679,19 @@ fencing, offline Office.js API lookup, and 10 bundled Office skills — with no 
 branding, no hard-coded gateway, no backend server, and no external build or runtime
 dependencies.
 
+## Licence and credit
+
+llm-office is by Robert Currie <rob.currie@ed.ac.uk>. You may use, change and redistribute it
+under the terms in [`LICENSE`](LICENSE): a permissive grant in the style of the MIT licence,
+with two conditions added. They apply to every fork, re-make, re-hash, port and directly
+inspired work, and to anything derived from one of those:
+
+- **Thank the author.** The work's README, and anywhere it lists authors or credits, must
+  thank `Robert Currie <rob.currie@ed.ac.uk>` by that name and address.
+- **Keep the logo.** The llm-office logo must stay, unaltered in shape and colour, in the
+  work's README and somewhere in its user interface. The work may add its own name and logo
+  beside it, but not replace it. [`assets/logo-recipe.md`](assets/logo-recipe.md) has the
+  logo's exact construction and the files to use.
+
+Neither condition lets a derived work suggest that the author endorses or maintains it.
+`LICENSE` is the text that counts; this section is a summary.

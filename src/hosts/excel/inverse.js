@@ -210,6 +210,19 @@ export function inverseFor(h) {
         : { verb: "excel.freeze_panes", args: { sheet: before.sheet, freeze: false } };
     }
     if (verb === "excel.protect_sheet") return { verb: "excel.protect_sheet", args: { sheet: args.sheet, protect: args.protect === false } };
+    if (verb === "excel.clean_range" || verb === "excel.convert_to_values") {
+      const before = await impl["excel.read_range"]({ sheet: args.sheet, address: args.address, include_formulas: true });
+      return { verb: "excel.write_formulas", args: { sheet: before.sheet, address: before.address, formulas: before.formulas } };
+    }
+    if (verb === "excel.set_sheet_visibility") {
+      const before = await run(async (ctx) => {
+        const ws = sheetOf(ctx, args.sheet);
+        ws.load(["name", "visibility"]);
+        await ctx.sync();
+        return { sheet: ws.name, visibility: ws.visibility };
+      });
+      return { verb: "excel.set_sheet_visibility", args: before };
+    }
     if (verb === "excel.goal_seek") {
       const current = await impl["excel.read_range"]({ sheet: args.sheet, address: args.by_changing });
       return { verb: "excel.write_range", args: { sheet: current.sheet, address: current.address, values: current.values } };

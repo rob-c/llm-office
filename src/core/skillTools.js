@@ -19,11 +19,18 @@ export const SKILL_TOOLS = new Set(["meta.skills_list", "meta.skills_load", "met
 export function createSkillTools({ host = null, skills = () => [], load }) {
   const installed = () => skills() ?? [];
 
-  /** A name as the model wrote it — any case, spaces for hyphens — or null. */
+  /** A name as the model wrote it — exact, spaces/underscores for hyphens, or short slug without host prefix. */
   const resolve = (wanted) => {
-    const w = String(wanted ?? "").trim();
+    const w = String(wanted ?? "").trim().replace(/^\/+/, "");
     const norm = (s) => String(s).toLowerCase().replace(/[\s_]+/g, "-");
-    return installed().find((s) => s.name === w) ?? installed().find((s) => norm(s.name) === norm(w)) ?? null;
+    const stripHost = (s) => norm(s).replace(/^(excel|word|ppt|outlook)-/, "");
+    const wn = norm(w);
+    return (
+      installed().find((s) => s.name === w) ??
+      installed().find((s) => norm(s.name) === wn) ??
+      installed().find((s) => stripHost(s.name) === wn) ??
+      null
+    );
   };
 
   return {

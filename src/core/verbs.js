@@ -79,7 +79,7 @@ def("meta", "skills_suggest", {
   description: "Ask which of the installed skills fits a request before doing it: pass the person's words and get the best matches with a reason.",
   parameters: {
     request: { type: "string", description: "What the person asked for, in their own words." },
-    host: { type: "string", enum: ["excel", "word", "powerpoint"], description: "The host you are working in." },
+    host: { type: "string", enum: ["excel", "word", "powerpoint", "outlook"], description: "The host you are working in." },
   },
   required: ["request"],
   preview: (a) => `Look for a skill for ${a.request}`,

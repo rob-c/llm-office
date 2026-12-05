@@ -14,10 +14,8 @@ Use this when the user says "make this readable", "plain English", "shorter",
 ## 1. Read before you rewrite
 
 1. `word.read_selection`. If nothing is selected, `word.snapshot` and ask which
-   section — heading text is the easiest thing for a person to confirm.
-2. `word.read_paragraphs` for the section (at most 20 at a time), so you know the
-   surrounding argument and the heading levels.
-3. `word.list_styles` if the document has custom styles; you need to preserve them,
+   section — then read the whole section cleanly in one call with `word.read_section`.
+2. `word.list_styles` if the document has custom styles; you need to preserve them,
    and you cannot guess a style name.
 
 ## 2. Rules for the rewrite
@@ -26,8 +24,11 @@ Use this when the user says "make this readable", "plain English", "shorter",
   ("the implementation of" → "we"), not fewer facts.
 - **Keep the structure.** Same number of paragraphs unless the user asked for fewer;
   a merged paragraph loses its heading association in many templates.
-- **Keep the style.** `word.replace_paragraph` with `keep_style: true` (the default).
-  If the paragraph is a list item, keep it a list item.
+- **Surgical tracked edits.** When Track Changes is on (or for targeted phrase tightening),
+  prefer `word.apply_redline_diff` over `word.replace_paragraph` so Word records minimal
+  word-by-word insertions/deletions instead of striking out the entire paragraph.
+- **Keep the style.** When replacing a full paragraph, use `word.replace_paragraph` with
+  `keep_style: true` (the default). If the paragraph is a list item, keep it a list item.
 - **Do not add content.** No new claims, dates, names or commitments.
 - **One paragraph, one idea.** Split at 25–30 words. Prefer active voice. Define an
   acronym on first use only.

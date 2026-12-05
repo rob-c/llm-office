@@ -129,6 +129,12 @@ const RULES = [
     pattern: /<(?:w:)?altChunk\b/i,
     what: "an altChunk part loads content that was not written here",
   },
+  {
+    id: "outlook-remote-src",
+    hosts: ["outlook"],
+    pattern: /<(?:img|iframe|script|object|embed|link)\b[^>]*\bsrc\s*=\s*["'](?:https?:|\/\/)/i,
+    what: "a remote image, frame, or script in an email draft fetches from an external host (tracking pixel / active content)",
+  },
 ];
 
 /**
@@ -141,6 +147,7 @@ const RULES_FOR = {
   excel: RULES.filter((rule) => !rule.hosts || rule.hosts.includes("excel")),
   word: RULES.filter((rule) => !rule.hosts || rule.hosts.includes("word")),
   powerpoint: RULES.filter((rule) => !rule.hosts || rule.hosts.includes("powerpoint")),
+  outlook: RULES.filter((rule) => rule.hosts?.includes("outlook")),
 };
 
 /** The first thing in this text that would reach the network, or null. */
@@ -171,6 +178,7 @@ const HOSTS = {
   excel: "Excel",
   word: "Word",
   powerpoint: "PowerPoint",
+  outlook: "Outlook",
 };
 
 /**

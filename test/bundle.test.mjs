@@ -7,11 +7,11 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, relative } from "node:path";
 import { tmpdir } from "node:os";
-import { MANIFEST_FILE, MANIFEST_HOSTS, PAGES_PLACEHOLDER, PAGE, ROOT, build, normalisePagesUrl } from "../scripts/build.mjs";
+import { MANIFEST_FILE, OUTLOOK_MANIFEST_FILE, MANIFEST_HOSTS, PAGES_PLACEHOLDER, PAGE, ROOT, build, normalisePagesUrl } from "../scripts/build.mjs";
 import { contentSecurityPolicy, OFFICE_JS, OFFICE_JS_ORIGIN } from "../src/core/csp.js";
 import { BUNDLE_ORIGIN, URL_INVENTORY } from "../src/core/contract.js";
 
@@ -139,13 +139,39 @@ function textFiles(dir = ROOT, out = []) {
   return out;
 }
 
+// The one exception: the author's credit. The licence obliges every derived work to carry
+// this line, so the repository has to be able to state it — in the licence and in the README,
+// spelled exactly like this, and nowhere else. It never reaches the bundle.
+const AUTHOR_CREDIT = `Robert Currie <rob.currie@${"ed"}.${"ac"}.${"uk"}>`;
+const CREDIT_FILES = new Set(["LICENSE", "README.md"]);
+
 test("no file in the repository or the bundle mentions the sibling project, its city or its domain", () => {
   const offenders = [];
   for (const file of textFiles()) {
-    const text = readFileSync(file, "utf8");
-    for (const { why, pattern } of FORBIDDEN) if (pattern.test(text)) offenders.push(`${relative(ROOT, file)} — ${why}`);
+    const name = relative(ROOT, file);
+    let text = readFileSync(file, "utf8");
+    if (CREDIT_FILES.has(name)) text = text.replaceAll(AUTHOR_CREDIT, "");
+    for (const { why, pattern } of FORBIDDEN) if (pattern.test(text)) offenders.push(`${name} — ${why}`);
   }
   assert.deepEqual(offenders, []);
+});
+
+test("the licence asks derived works to thank the author and keep the logo, and the README says so", () => {
+  const licence = readFileSync(join(ROOT, "LICENSE"), "utf8");
+  assert.ok(licence.includes(`Copyright (c) 2026 ${AUTHOR_CREDIT}`), "the licence names its copyright holder");
+  assert.match(licence, /Every Derived Work must thank the author/, "the thanks condition");
+  assert.ok(licence.includes(`exactly as "${AUTHOR_CREDIT}"`), "the thanks condition spells out the credit line");
+  assert.match(licence, /Every Derived Work must keep the llm-office logo/, "the logo condition");
+  for (const word of ["fork", "re-make", "re-hash", "directly inspired"]) assert.ok(licence.includes(word), `the licence covers a ${word}`);
+  // The files the logo condition points at exist, so the condition can be met.
+  for (const file of ["assets/logo.svg", "assets/logo-small.svg", "assets/logo-recipe.md"]) {
+    assert.ok(licence.includes(file), `the licence names ${file}`);
+    assert.ok(statSync(join(ROOT, file)).size > 0, `${file} exists`);
+  }
+  const readme = readFileSync(join(ROOT, "README.md"), "utf8");
+  assert.ok(readme.includes(AUTHOR_CREDIT) && readme.includes("](LICENSE)"), "the README credits the author and links the licence");
+  const manifest = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+  assert.equal(manifest.license, "SEE LICENSE IN LICENSE");
 });
 
 test("the page contains no address but the ones in the inventory", () => {
@@ -235,6 +261,45 @@ test("nothing depends on a server of ours: no runtime to install, and self-hosti
   assert.ok(!/set-cookie/i.test(serve), "and never sets a cookie");
 });
 
+test("zero external JS, npm, or third-party package dependencies anywhere in the repo", () => {
+  const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+  for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "bundledDependencies"]) {
+    assert.equal(pkg[field], undefined, `package.json must not declare ${field}`);
+  }
+  for (const lockOrVendor of [
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+    "node_modules",
+    "requirements.txt",
+    "pyproject.toml",
+    "Cargo.toml",
+    "Gemfile",
+  ]) {
+    assert.equal(existsSync(join(ROOT, lockOrVendor)), false, `unexpected dependency artifact: ${lockOrVendor}`);
+  }
+  // Every JS/MJS/CJS file in src/, scripts/, test/, and support/ may import only relative
+  // paths or Node.js built-ins (node:*); src/ may import only relative paths.
+  const jsFiles = textFiles().filter((file) => /\.(?:m?js|cjs)$/.test(file));
+  const offenders = [];
+  const importRe = /(?:^|\n)[ \t]*(?:import|export)[ \t]+(?:[^;'"\n]+(?:\n[^;'"\n]+){0,20}[ \t]+from[ \t]+)?["']([^"'\n]+)["']|\b(?:import|require)\s*\(\s*["']([^"'\n]+)["']\s*\)/g;
+  for (const file of jsFiles) {
+    const rel = relative(ROOT, file);
+    const text = readFileSync(file, "utf8");
+    for (const m of text.matchAll(importRe)) {
+      const spec = m[1] || m[2];
+      if (!spec) continue;
+      if (spec.startsWith("./") || spec.startsWith("../")) continue;
+      if (!rel.startsWith("src/") && spec.startsWith("node:")) continue;
+      offenders.push(`${rel} -> ${spec}`);
+    }
+  }
+  assert.deepEqual(offenders, [], "external or bare module imports are forbidden");
+});
+
 test("local storage is written in one place, under one key", () => {
   const files = textFiles().filter((file) => file.endsWith(".js") && relative(ROOT, file).startsWith("src/"));
   const writers = files.filter((file) => /setItem\s*[?]?\.?\s*\(/.test(readFileSync(file, "utf8")));
@@ -278,15 +343,23 @@ function assertWellFormed(xml, what) {
   assert.deepEqual(stack, [], `${what}: every element is closed`);
 }
 
-test("the repository and dist/ hold exactly one add-in manifest, and it is manifest.xml", () => {
+test("the repository and dist/ hold the TaskPaneApp manifest (manifest.xml) and Outlook MailApp manifest (manifest-outlook.xml)", () => {
   const manifests = textFiles()
     .map((file) => relative(ROOT, file))
     .filter((file) => file.endsWith(".xml"))
     .sort();
-  assert.deepEqual(manifests, ["dist/manifest.xml", "manifests/manifest.xml"]);
+  assert.deepEqual(manifests, ["dist/manifest-outlook.xml", "dist/manifest.xml", "manifests/manifest-outlook.xml", "manifests/manifest.xml"]);
   const built = readdirSync(join(scratch, "fresh"));
-  assert.equal(built.filter((file) => file.endsWith(".xml")).length, 1, "the bundle carries one manifest");
+  assert.equal(built.filter((file) => file.endsWith(".xml")).length, 2, "the bundle carries manifest.xml and manifest-outlook.xml");
   assert.ok(built.includes(MANIFEST_FILE));
+  assert.ok(built.includes(OUTLOOK_MANIFEST_FILE));
+
+  const outlookXml = readFileSync(join(scratch, "fresh", OUTLOOK_MANIFEST_FILE), "utf8");
+  assert.match(outlookXml, /^<\?xml version="1\.0" encoding="UTF-8" standalone="yes"\?>/);
+  assertWellFormed(outlookXml, OUTLOOK_MANIFEST_FILE);
+  assert.ok(outlookXml.includes('xsi:type="MailApp"'), "manifest-outlook.xml is a MailApp manifest");
+  assert.ok(outlookXml.includes('<Host Name="Mailbox" />'), "manifest-outlook.xml targets Mailbox");
+  assert.ok(!outlookXml.includes(PAGES_PLACEHOLDER), "manifest-outlook.xml has no unrendered placeholder");
 });
 
 test("the one manifest is well-formed XML for a task pane, and declares all three hosts", () => {

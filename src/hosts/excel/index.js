@@ -31,6 +31,9 @@ const EXTRA_VERBS = new Set([
   "excel.set_tab_color", "excel.set_internal_link", "excel.group_rows", "excel.group_columns",
   "excel.inspect_formulas", "excel.summarize_column", "excel.insert_table_column",
   "excel.toggle_table_totals", "excel.set_table_style",
+  "excel.dependency_map", "excel.compare_ranges", "excel.clean_range",
+  "excel.list_filters", "excel.convert_to_values", "excel.set_sheet_visibility",
+  "excel.configure_chart_series",
 ]);
 
 // What a cell shows when its formula cannot be computed.

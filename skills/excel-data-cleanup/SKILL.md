@@ -16,42 +16,35 @@ original data stays, and every row you drop can be named.**
 
 ## 1. Look before touching
 
-1. `excel.snapshot`, then `excel.read_range` on the used range with formulas. You are
-   looking for: numbers stored as text, dates stored as text, leading and trailing spaces,
-   merged cells, blank rows inside the data, a header row that is not row 1.
-2. `excel.read_workbook_stats` and `excel.find_errors` — an `#N/A` column tells you the
-   import was joined to something, which is a different problem from dirt.
-3. Say what you found in one sentence before proposing anything: "Column D is text that
-   looks like dates (2 431 rows), and there are 118 duplicate invoice numbers."
+1. `excel.snapshot` and `excel.summarize_column` on the used range — this immediately reveals
+   missing counts, text-stored numbers, and dominant values without dumping hundreds of rows.
+2. `excel.read_range` on a sample window (`A1:Z30`, `include_formulas: true`), `excel.find_errors`,
+   and `excel.list_filters` so you spot active filters, merged cells, or `#N/A` join errors.
+3. Say what you found in one sentence before proposing anything: "Column D has 2,431 text-stored
+   currency values, and there are 118 duplicate invoice rows."
 
 ## 2. Copy first, always
 
 1. `excel.duplicate_sheet` the data sheet, named `Raw (untouched)`.
-2. Do the work on the copy, or on a new sheet built with `excel.write_formulas`. Never
-   overwrite the sheet the person pasted into.
+2. Do the work on the copy, or on a new sheet. Never overwrite the raw sheet without a backup.
 
 ## 3. Fix in this order
 
-1. **Structure** — `excel.insert_rows` to give the header a row of its own, `excel.filter`
-   to hide blanks rather than deleting them, `excel.create_table` so later steps have
-   names to work with.
-2. **Text** — `excel.write_formulas` with `=TRIM(...)` into a helper column, then
-   `excel.write_range` to replace the original values with the trimmed ones once the
-   person has seen the count.
-3. **Types** — `excel.set_number_format` on a column of numbers stored as text, after
-   `excel.write_formulas` with `=VALUE(...)` has shown which rows would fail.
-4. **Dates** — never guess day-first versus month-first. Show both readings with
-   `excel.write_formulas` and ask, unless every value is unambiguous.
-5. **Duplicates** — a helper column with `=COUNTIF($A$2:A2,A2)>1` through
-   `excel.write_formulas`, `excel.sort_range` to bring them together, and tell the person
-   the count. Do **not** delete rows: hide them with `excel.filter`, or copy the survivors
-   to a new sheet.
+1. **Structure** — `excel.insert_rows` to give the header a row of its own, `excel.create_table`
+   so columns are named, and `excel.set_table_style` for readability.
+2. **Whitespace & text-stored numbers (one atomic pass)** — use `excel.clean_range`
+   (`trim: true`, `coerce_numbers: true`, optional `text_case`) on the data block. It preserves
+   every formula cell and is fully reversible via Undo.
+3. **Dates** — never guess day-first versus month-first. Show both readings in a helper column
+   with `excel.write_formulas` and ask (`meta.ask_person`) unless unambiguous.
+4. **Duplicates** — identify exact duplicate counts first; use `excel.remove_duplicates` ONLY
+   on the copied sheet (never on `Raw (untouched)`), or flag them with `excel.conditional_format`
+   (`rule: "duplicates"`) if the user prefers to review before removing.
 
-## 4. Guard the result so it does not come back
+## 4. Verify & guard the result
 
-1. `excel.conditional_format` to mark any cell still stored as text in a numeric column.
-2. `excel.data_validation` on the columns that must be dates or whole numbers.
-3. `excel.freeze_panes` and `excel.autofit` so the sheet is usable when they open it.
+1. Re-run `excel.summarize_column` and `excel.inspect_formulas` to confirm zero errors and clean types.
+2. Apply `excel.data_validation` on key columns, plus `excel.freeze_panes` and `excel.autofit`.
 
 ## Never
 

@@ -2,6 +2,7 @@
   "name": "llm-office",
   "version": "1.0.0",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "description": "A vendor-neutral Office task pane: chat with any OpenAI-compatible API straight from the user's laptop",
   "type": "module",
   "engines": {
@@ -13,11 +14,15 @@
     "test": "node --test",
     "verify": "node scripts/build.mjs --check",
     "sideload": "node scripts/sideload.mjs",
+    "config": "node scripts/config.mjs",
+    "history": "node scripts/history.mjs",
     "logo": "node scripts/logo.mjs",
     "serve": "node scripts/serve.mjs",
     "audit": "node scripts/audit.mjs"
   },
   "bin": {
-    "llm-office-sideload": "scripts/sideload.mjs"
+    "llm-office-sideload": "scripts/sideload.mjs",
+    "llm-office-config": "scripts/config.mjs",
+    "llm-office-history": "scripts/history.mjs"
   }
 }

@@ -1,0 +1,44 @@
+The llm-office Licence
+
+Copyright (c) 2026 Robert Currie <rob.currie@ed.ac.uk>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+and associated documentation files (the "Software"), to deal in the Software without
+restriction, including without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+1. Notice. The above copyright notice, this permission notice and these conditions shall be
+   included in all copies or substantial portions of the Software.
+
+2. Derived Works. A "Derived Work" is any fork, re-make, re-hash, port, rewrite or other work
+   that is based on, adapted from or directly inspired by the Software, in whole or in part,
+   whatever it is called and whether or not it reuses the Software's code. A work derived from
+   a Derived Work is itself a Derived Work.
+
+3. Thanks. Every Derived Work must thank the author of the Software, by name and address
+   exactly as "Robert Currie <rob.currie@ed.ac.uk>", in its README or equivalent top-level
+   documentation, and in every place where it lists its authors, credits or acknowledgements.
+   A line such as "With thanks to Robert Currie <rob.currie@ed.ac.uk>, the author of
+   llm-office" satisfies this condition.
+
+4. Logo. Every Derived Work must keep the llm-office logo. The logo is the mark in
+   assets/logo.svg and assets/logo-small.svg, as described in assets/logo-recipe.md. It must
+   be shown, unaltered in shape and colour, in the Derived Work's README or equivalent
+   top-level documentation and, where the Derived Work has a user interface, somewhere in
+   that interface that its users can reach. A Derived Work may show its own name and logo as
+   well as the llm-office logo, but not instead of it.
+
+5. No endorsement. The thanks and the logo record where a Derived Work came from. They do not
+   permit anyone to state or suggest that the author endorses, maintains or is responsible
+   for a Derived Work.
+
+6. Carrying these conditions forward. A Derived Work may be distributed only under terms that
+   include conditions 1 to 6 of this licence.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

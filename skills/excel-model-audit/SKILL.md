@@ -13,48 +13,39 @@ does this not tie", or is about to send a workbook to someone else.
 
 ## 1. Map before you read
 
-1. `excel.list_sheets` — note which sheet looks like Inputs, which like Model,
-   which like Output.
-2. `excel.read_workbook_stats` — if used cells > 1 000 000, tell the user the
-   audit will be scoped to the sheets they name, and ask which.
-3. `excel.list_named_ranges` — a model with no names is usually a model with
-   hardcoded ranges.
+1. `excel.dependency_map` — maps every cross-sheet formula edge, flags potential circular
+   sheet cycles, lists orphan sheets, and reports per-sheet formula totals in one call.
+2. `excel.read_workbook_stats` and `excel.list_named_ranges` — if used cells > 1 000 000,
+   scope the audit to the sheets the user names.
 
 ## 2. The four checks
 
-Run them one sheet at a time, and report findings as you go rather than at the end.
+Start with `excel.inspect_formulas` on each model/output sheet (catches errors, hardcoded
+numbers inside formula columns, volatile functions like `INDIRECT`/`OFFSET`, and external
+workbook links in one pass), then drill in:
 
 ### Check A — hardcoded numbers inside a formula block
 
-Read each model block with `excel.read_range` and `include_formulas: true`. A cell
-whose formula contains a literal that is not 0, 1 or 100 where its neighbours
-reference cells:
-
-```
-B7  =B6*C6      ← consistent
-B8  =B7*1.035   ← suspicious: 3.5% is buried in the formula
-```
-
-Report: sheet, cell, formula, and what the literal probably should be (a named
-input). Propose `excel.set_named_range` + `excel.write_formulas` to fix **only if
-the user asks**.
+Review `hardcodedInFormulaCols` from `excel.inspect_formulas` and inspect suspicious blocks
+with `excel.read_range` (`include_formulas: true`). Flag literals buried inside formulas
+(`=B7*1.035` beside `=B6*C6`). Propose `excel.set_named_range` + `excel.write_formulas`
+**only if the user asks**.
 
 ### Check B — a column that does not follow its own pattern
 
-For each column in the block, compare the formulas down the column. Flag any cell
-whose R1C1 shape differs from its neighbours (`=B6*C6` vs `=$B$6*C6` is a real
-bug 90 % of the time).
+Compare formulas down key columns. Flag any cell whose R1C1 shape differs from its neighbours
+(`=B6*C6` vs `=$B$6*C6`).
 
 ### Check C — broken or circular references
 
-`excel.read_range` with formulas on the output sheet. Values of `#REF!`,
-`#DIV/0!`, `#VALUE!` or `#N/A` are the entry points. For each, read the referenced
-cells and explain the *chain*, citing each hop: `B145 ← C22 ← Sheet2!A9`.
+Run `excel.find_errors` across the workbook, then call `excel.trace` (`direction: "precedents"`)
+on each error cell to explain the causal chain hop by hop: `[Model!B145]` ← `[Calc!C22]` ← `[Inputs!A9]`.
 
-### Check D — totals that do not tie
+### Check D — totals that do not tie & hidden filters
 
-If there is a Total row/column, `excel.evaluate` the sum and compare with the
-stated total. A mismatch is a finding; do not "fix" it by overwriting the total.
+1. Check `excel.list_filters` so hidden filtered rows aren't mistaken for missing data.
+2. On Total rows/columns, `excel.evaluate` the expected sum and compare with the stated total.
+   Report mismatches without silently overwriting totals.
 
 ## 3. Report
 

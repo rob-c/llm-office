@@ -20,7 +20,7 @@ const scratch = mkdtempSync(join(tmpdir(), "llm-office-origin-"));
 process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
 const SITE_URL = "https://pane.example/llm/";
 const site = build({ pagesUrl: SITE_URL, outDir: join(scratch, "site") });
-const FILES = ["index.html", "manifest.xml", "network-contract.txt", "icon-16.png", "icon-32.png", "icon-64.png", "icon-80.png", "icon-128.png"];
+const FILES = ["index.html", "manifest.xml", "manifest-outlook.xml", "network-contract.txt", "icon-16.png", "icon-32.png", "icon-64.png", "icon-80.png", "icon-128.png"];
 const KEY = "sk-live-7f3a9c2e41";
 const context = { files: FILES, canaries: [KEY, "the merger closes on Friday"] };
 

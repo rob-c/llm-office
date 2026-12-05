@@ -1,66 +1,50 @@
 ---
 name: excel-formula-debug
-description: Work out why a cell shows the wrong number or an error, by following the formula rather than guessing.
+description: Work out why a cell shows the wrong number or an error by tracing its formula chain, formatting, and active filters rather than guessing.
 hosts: [excel]
-keywords: ["#N/A", "#REF!", "#VALUE!", "#DIV/0!", "debug", "vlookup", "xlookup", "lookup", "zero", "is wrong", "total is wrong", "shows zero", "returning an error", "error"]
-version: 1
+keywords: ["#N/A", "#REF!", "#VALUE!", "#DIV/0!", "#NAME?", "#SPILL!", "debug", "vlookup", "xlookup", "lookup", "zero", "is wrong", "total is wrong", "shows zero", "returning an error", "error"]
+version: 2
 ---
 
 # Debugging a formula
 
-Use this when the person says "this total is wrong", "why is this #N/A", "the sum doesn't
-add up", "it says zero when it shouldn't", or points at a cell and asks what happened.
+Use this when the person says "this total is wrong", "why is this #N/A", "why is B12 returning #REF!", "the sum doesn't add up", "it says zero when it shouldn't", or points at a cell and asks what happened.
 
-The rule for this whole skill: **read the formula chain before you change anything.** A
-wrong number is evidence, not a bug to be overwritten.
+The rule for this whole skill: **read the formula chain before you change anything.** A wrong number is evidence, not a bug to be overwritten.
 
-## 1. Look at the cell, in full
+## 1. Inspect the cell and surrounding context
+1. `excel.read_cell` — not `read_range`. It gives the value, the text Excel *shows*, and the formula, which are three different things and their disagreement is usually the answer.
+2. `excel.read_format` on the same cell. A number formatted as text, or a custom format like `;;;` hiding it, looks broken when the underlying value is fine.
+3. `excel.list_filters` on the sheet — if rows are filtered out, `SUM()` still includes hidden rows while `SUBTOTAL(109, ...)` excludes them (one of the most common causes of "the total doesn't match what I see").
+4. If a cell looks blank yet changes totals, check `excel.list_conditional_formats` for hidden or white-on-white rules.
 
-1. `excel.read_cell` — not `read_range`. It gives the value, the text Excel *shows* and the
-   formula, which are three different things and their disagreement is usually the answer.
-2. `excel.read_format` on the same cell. A number formatted as text, or a format with
-   `;;;` hiding it, looks broken and is not.
-3. If the person is looking at a cell that seems blank but the totals change, suspect a
-   conditional format or white font: `excel.list_conditional_formats`.
+## 2. Follow the dependency chain
+1. `excel.trace` with `direction: "precedents"` to find every cell the formula reads, and `direction: "dependents"` to see what downstream cells break if it changes.
+2. Recurse bounded: at most three levels, never visiting the same cell twice. Print the chain clearly with clickable links: `[Summary!D12] = SUM(D2:D11) → [Summary!D7] = B7*C7 → [Summary!C7] is text "42 "`.
+3. For sheet-wide error clusters, run `excel.find_errors` and `excel.inspect_formulas` to see if the bug is isolated or repeated down a whole column.
+4. Use `excel.evaluate` to test your candidate fix *without touching the workbook* first.
 
-## 2. Follow it
+## 3. Name the root cause before proposing a fix
+State the cause in one sentence before proposing any edit:
 
-1. `excel.trace` with `direction: "precedents"` gives the cells the formula reads.
-   `direction: "dependents"` gives the cells that read it — do this one too, because the
-   bug is often in a cell nobody is looking at.
-2. Recurse, but bounded: at most three levels, and never the same cell twice. Say the chain
-   out loud as you go: `D12 = SUM(D2:D11) → D7 = 0 → D7 = B7*C7 → C7 is text`.
-3. `excel.evaluate` to check a formula *without writing it*: paste the suspect formula and
-   see what Excel would return. This is how you test a theory without touching the file.
-
-## 3. Name the cause, then offer the fix
-
-Say which of these it is, in one sentence, before proposing any change:
-
-| symptom | usual cause | check |
+| Symptom | Usual root cause | Check |
 |---|---|---|
-| `#N/A` | a lookup found nothing | `excel.find_errors` with the sheet, then read the lookup's key column |
-| `#REF!` | a deleted row, column or sheet | `excel.trace` precedents — the missing one shows up |
-| `#VALUE!` | text where a number belongs | `excel.read_cell` shows text in the formula's input |
-| `#DIV/0!` | an empty denominator | trace the divisor; often `0` or blank, and the fix is `IFERROR` |
-| a total that is short | a range that stops one row early | compare the range against the used range |
-| a total that is zero | numbers stored as text | `excel.read_format`; text is left-aligned by default |
-| a number that will not round | the cell holds a formula returning text | `read_cell` shows the formula, not the value |
+| `#N/A` | Lookup key missing, trailing spaces, or text vs number mismatch | `excel.find_errors`, then `excel.read_cell` on both lookup key and target key |
+| `#REF!` | Deleted row, column, or sheet | `excel.trace` precedents — broken ref stands out immediately |
+| `#VALUE!` | Text or spaces inside arithmetic | `excel.read_cell` on precedents; check for trailing spaces or currency text |
+| `#DIV/0!` | Zero or blank denominator | Trace divisor; fix missing input or guard with `IF(den=0, 0, ...)` |
+| `#SPILL!` | Dynamic array blocked by non-empty cell below/right | `excel.read_range` around the spill area |
+| Total too high/low | Range stops short, or `SUM` counting filtered rows | Compare range against used range and `excel.list_filters` |
+| Total is zero | Numbers stored as text (left-aligned) | `excel.read_format` and `excel.read_cell` |
 
-Then offer the smallest fix that does not hide the problem: prefer correcting the input or
-the range over wrapping everything in `IFERROR`. Wrapping the whole model in `IFERROR`
-converts one visible error into a lot of invisible zeros.
+Offer the **smallest root-cause fix** — prefer fixing the input, range, or text-as-number coercion over masking errors with blanket `IFERROR(..., 0)`.
 
-## 4. When the target is the unknown, not the formula
-
-`excel.goal_seek` answers "what growth rate do I need to hit £5m". Say what it changed and
-what it reached, and warn that it edits the input cell. Use it only when the person asks
-for a target, never as a way to make a total look right.
+## 4. Verify after fixing
+1. Run `excel.calculate` (if manual calculation or stale values are suspected) and `excel.read_cell` on the fixed cell and its direct dependents.
+2. Run `excel.find_errors` on the sheet to confirm zero newly introduced errors.
+3. For "what input hits target X?" questions, use `excel.goal_seek` only when explicitly requested and warn that it modifies the input cell.
 
 ## Never
-
-- Never overwrite a cell to fix a symptom before you have said which cell caused it.
-- Never `excel.write_range` over a whole column to "refresh" it — the formulas you did not
-  read are the ones that will break.
-- Never present a guess about the cause as a finding. If the chain stops because a sheet
-  is protected or a cell is hidden, say that instead of inventing the rest.
+- Never overwrite a cell to mask a symptom before naming the root cause cell.
+- Never `excel.write_range` over a whole column to "refresh" it — unread formulas will be destroyed.
+- Never invent a cause if a sheet is protected or hidden; state the exact blocker instead.

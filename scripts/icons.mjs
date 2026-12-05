@@ -4,7 +4,9 @@
 //     dependency, and writes the same bytes every time (dist/ is compared with a fresh build);
 //   · the SVG files in assets/ and the pane's inline header mark in src/ui/logo.js, written by
 //     scripts/logo.mjs from the same numbers (`npm run logo`), so the vector and the pixels
-//     cannot drift apart. test/logo.test.mjs fails when a generated file is stale.
+//     cannot drift apart. test/logo.test.mjs fails when a generated file is stale;
+//   · assets/logo-recipe.md, the same numbers as steps a person can follow in any drawing
+//     tool, with the finished SVG to paste. It is for brand work, and it is generated too.
 //
 // The mark is a document that is also a speech bubble: a white sheet with its top-right corner
 // folded over and a tail at the bottom left, on a rounded tile that runs from indigo through
@@ -446,13 +448,179 @@ export function paneMarkSvg() {
   );
 }
 
+// ────────────────────────────────────────────────────────────────────── the recipe
+
+/** Every colour in the mark and the lockup, by the job it does. */
+const PALETTE_ROLES = [
+  ["Tile gradient, start (top left)", "indigo", PALETTE.indigo, ""],
+  ["Tile gradient, middle", "violet", PALETTE.violet, ""],
+  ["Tile gradient, end (bottom right)", "fuchsia", PALETTE.fuchsia, ""],
+  ["Sheet and tail", "white", PALETTE.paper, ""],
+  ["Fold", "pale violet", PALETTE.flap, ""],
+  ["Dot 1: the spreadsheet", "emerald", PALETTE.emerald, ""],
+  ["Dot 2: the document", "blue", PALETTE.blue, ""],
+  ["Dot 3: the slides", "amber", PALETTE.amber, ""],
+  ["Shadow under the sheet", "deep indigo", PALETTE.shadow, `at ${Math.round(MARK.shadow.alpha * 100)}% opacity`],
+  ["Wordmark on a light background", "ink", PALETTE.ink, ""],
+  ["Wordmark on a dark background", "near-white", PALETTE.inkOnDark, ""],
+];
+
+/** One drawing as numbered steps, every number read from its geometry. */
+function recipeSteps(g) {
+  const c = corners(g);
+  const { sheet, tile, shadow, dots, units } = g;
+  const at = (x, y) => `(${n(x)}, ${n(y)})`;
+  const stops = g.gradient.map((stop) => `\`${stop.colour}\` at ${Math.round(stop.at * 100)}%`).join(", ");
+  return [
+    `1. **Canvas.** A square of ${units} × ${units} units, origin at the top left, y pointing down.`,
+    `2. **Tile.** A rounded square that fills the canvas, corner radius ${n(tile.radius)} (${n((100 * tile.radius) / units)}% of the side). ` +
+      `Fill it with a linear gradient from the top-left corner to the bottom-right corner: ${stops}.`,
+    `3. **Sheet.** A rectangle from ${at(c.left, c.top)} to ${at(c.right, c.bottom)}, ${n(sheet.width)} wide and ${n(sheet.height)} tall, ` +
+      `corners rounded at radius ${n(sheet.radius)}. The top-right corner is not rounded: it is cut off by a straight line ` +
+      `from ${at(c.foldX, c.top)} to ${at(c.right, c.foldY)}.`,
+    `4. **Tail.** A right triangle hanging from the sheet's bottom edge, upright side on the left: ` +
+      `${at(...c.tail[0])}, ${at(...c.tail[1])} and the tip at ${at(...c.tail[2])}. Sheet and tail are one shape.`,
+    `5. **Fill and shadow.** Fill that shape \`${PALETTE.paper}\`. Under it, a drop shadow: no sideways offset, ${n(shadow.dy)} down, ` +
+      `Gaussian blur of standard deviation ${n(shadow.blur / 2)}, colour \`${PALETTE.shadow}\` at ${Math.round(shadow.alpha * 100)}% opacity.`,
+    `6. **Fold.** The turned-over corner: the triangle ${at(c.foldX, c.top)}, ${at(c.right, c.foldY)}, ${at(c.foldX, c.foldY)}, ` +
+      `with its inner corner at ${at(c.foldX, c.foldY)} rounded at radius ${n(c.flapRadius)}. Fill \`${PALETTE.flap}\`, no shadow.`,
+    `7. **Dots.** Three circles of radius ${n(dots[0].r)} on one row, drawn last: ` +
+      dots.map((d) => `\`${d.colour}\` centred at ${at(d.cx, d.cy)}`).join(", ") +
+      `. Left to right they are always emerald, blue, amber.`,
+    ``,
+    `The sheet and tail as one SVG path, and the fold as another:`,
+    ``,
+    "```text",
+    bubblePath(g),
+    flapPath(g),
+    "```",
+  ];
+}
+
+/**
+ * assets/logo-recipe.md: how to redraw the logo from nothing, and how to use it. The numbers
+ * are read from MARK, SMALL, LOCKUP and PALETTE and the SVG blocks are the generated files, so
+ * the recipe cannot describe a logo other than the one that ships.
+ */
+export function logoRecipe(svgs) {
+  const fence = (svg) => ["```svg", svg.trimEnd(), "```"];
+  const hex = (colour) => `rgb(${rgb(colour).join(", ")})`;
+  const scale = n(LOCKUP.mark / MARK.units);
+  return [
+    `# The llm-office logo: an SVG recipe`,
+    ``,
+    `<!-- ${GENERATED} -->`,
+    ``,
+    `Everything needed to redraw the llm-office logo exactly, in any tool that draws vectors, and`,
+    `the rules for using it. The finished files are beside this one; the recipe is for when a file`,
+    `is not enough: a brand sheet, a slide master, a sticker, a sign, another drawing program.`,
+    ``,
+    `| File | Use it for |`,
+    `| --- | --- |`,
+    `| \`logo.svg\` | The mark, drawn on ${MARK.units} units. Anything larger than 32 px. |`,
+    `| \`logo-small.svg\` | The mark, drawn on ${SMALL.units} units. 16 to 32 px. |`,
+    `| \`logo-lockup.svg\` | The mark and the wordmark, on light backgrounds. |`,
+    `| \`logo-lockup-dark.svg\` | The mark and the wordmark, on dark backgrounds. |`,
+    ``,
+    `## The idea`,
+    ``,
+    `A document that is also a speech bubble: a white sheet with its top-right corner folded over`,
+    `and a tail at the bottom left, on a rounded tile that runs from indigo through violet to`,
+    `fuchsia. On the sheet, three dots, a model typing, in emerald, blue and amber: a spreadsheet,`,
+    `a document and slides, said by colour alone. No letters in the mark, no outlines, flat shapes.`,
+    ``,
+    `## Palette`,
+    ``,
+    `| Role | Colour | Hex | RGB |`,
+    `| --- | --- | --- | --- |`,
+    ...PALETTE_ROLES.map(([role, name, colour, note]) => `| ${role} | ${name} | \`${colour}\` | \`${hex(colour)}\`${note ? ` ${note}` : ""} |`),
+    ``,
+    `## The mark, on ${MARK.units} units`,
+    ``,
+    `Draw back to front, in this order.`,
+    ``,
+    ...recipeSteps(MARK),
+    ``,
+    `The whole drawing as one file (\`logo.svg\`). Paste it as it is:`,
+    ``,
+    ...fence(svgs.mark),
+    ``,
+    `## The small mark, on ${SMALL.units} units`,
+    ``,
+    `The same shapes, proportioned for few pixels: a bigger fold, and dots two pixels wide with a`,
+    `pixel between them at 16 px. Every edge is on a half unit, so it lands on a pixel boundary at`,
+    `32 px. Use it at 32 px and below; scaling the full mark down instead gives a blurred fold and`,
+    `dots that run together.`,
+    ``,
+    ...recipeSteps(SMALL),
+    ``,
+    `The whole drawing as one file (\`logo-small.svg\`):`,
+    ``,
+    ...fence(svgs.small),
+    ``,
+    `## The lockup`,
+    ``,
+    `The mark with the name beside it.`,
+    ``,
+    `1. **Box.** ${LOCKUP.width} × ${LOCKUP.height} units.`,
+    `2. **Mark.** The ${MARK.units}-unit mark at the left edge, scaled by ${scale} so that it is as tall as the box.`,
+    `3. **Wordmark.** The text \`llm-office\`, all lower case, starting at x = ${LOCKUP.textX} with its baseline at y = ${LOCKUP.baseline}, ` +
+      `${LOCKUP.fontSize} units high, letter spacing -0.4. \`llm\` is semibold (weight 600) and \`-office\` is regular (weight 400).`,
+    `4. **Typeface.** The viewer's own interface font, so no font is fetched or embedded: \`${FONT_STACK}\`. ` +
+      `For print, or anywhere the letterforms must not vary, set the wordmark in one face from that list and convert it to outlines.`,
+    `5. **Colour.** \`${PALETTE.ink}\` on light backgrounds, \`${PALETTE.inkOnDark}\` on dark ones. The mark itself does not change.`,
+    ``,
+    `For light backgrounds (\`logo-lockup.svg\`):`,
+    ``,
+    ...fence(svgs.lockup),
+    ``,
+    `For dark backgrounds (\`logo-lockup-dark.svg\`):`,
+    ``,
+    ...fence(svgs.lockupDark),
+    ``,
+    `## Using it`,
+    ``,
+    `- **Size.** The small mark at 32 px and below, the full mark above that. Nothing smaller than 16 px.`,
+    `- **Clear space.** Keep a margin of at least a quarter of the tile's side clear on every side of the mark, ` +
+      `and a quarter of the box's height around the lockup.`,
+    `- **Backgrounds.** The mark carries its own tile, so it sits on any background. Choose the lockup by the background's lightness.`,
+    `- **Raster copies.** \`npm run build\` writes PNGs at ${ICON_SIZES.join(", ")} px into \`dist/\`. For any other size, export from the SVG that suits that size.`,
+    `- **One colour.** There is no one-colour version of the mark. Where only one ink is available, set the name in type and leave the mark out.`,
+    ``,
+    `Do not recolour the tile or the dots, reorder the dots, stretch, rotate or skew the mark, add an`,
+    `outline or a second shadow, remove the fold, the tail or a dot, put letters on the sheet, crop the`,
+    `tile, or redraw the wordmark in capitals.`,
+    ``,
+    `## Changing it`,
+    ``,
+    `The geometry lives once, as numbers, in \`scripts/icons.mjs\`. Change the numbers there, then run`,
+    `\`npm run logo\` (the SVG files, the pane's header mark and this recipe) and \`npm run build\` (the`,
+    `PNG icons). \`test/logo.test.mjs\` fails if any of them is left stale.`,
+    ``,
+    `## Licence`,
+    ``,
+    `The logo is part of llm-office and is covered by the \`LICENSE\` file at the root of the`,
+    `repository. That licence requires every fork, re-make, re-hash and directly inspired work to`,
+    `keep this logo and to thank the author it names. Read it before using the logo for anything`,
+    `that is not llm-office itself.`,
+    ``,
+  ].join("\n");
+}
+
 /** Every generated file, by path from the repository root. scripts/logo.mjs writes them. */
 export function logoFiles() {
+  const svgs = {
+    mark: markSvg(MARK, { id: "llm-logo", about: "The llm-office mark at 96 units: a document that is also a speech bubble, and a model typing in it." }),
+    small: markSvg(SMALL, { id: "llm-logo-small", about: "The llm-office mark at 16 units, for 16 and 32 px: every edge on a pixel boundary." }),
+    lockup: lockupSvg("light"),
+    lockupDark: lockupSvg("dark"),
+  };
   return {
-    "assets/logo.svg": markSvg(MARK, { id: "llm-logo", about: "The llm-office mark at 96 units: a document that is also a speech bubble, and a model typing in it." }),
-    "assets/logo-small.svg": markSvg(SMALL, { id: "llm-logo-small", about: "The llm-office mark at 16 units, for 16 and 32 px: every edge on a pixel boundary." }),
-    "assets/logo-lockup.svg": lockupSvg("light"),
-    "assets/logo-lockup-dark.svg": lockupSvg("dark"),
+    "assets/logo.svg": svgs.mark,
+    "assets/logo-small.svg": svgs.small,
+    "assets/logo-lockup.svg": svgs.lockup,
+    "assets/logo-lockup-dark.svg": svgs.lockupDark,
+    "assets/logo-recipe.md": logoRecipe(svgs),
     "src/ui/logo.js": [
       `// The mark in the pane's header: the small drawing (assets/logo-small.svg) as inline SVG, so`,
       `// the header draws itself out of this file and the pane fetches nothing to show its logo.`,

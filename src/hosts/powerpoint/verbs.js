@@ -505,3 +505,136 @@ def("ppt", "hide_slide", {
   required: ["slide"],
   preview: (a) => `${a.hidden === false ? "Unhide" : "Hide"} slide ${(a.slide ?? 0) + 1}`,
 });
+
+def("ppt", "read_slide_geometry", {
+  risk: RISK.READ,
+  requires: { set: "PowerPointApi", version: "1.4" },
+  description:
+    "Return the exact bounding-box spatial map of every shape on a slide (left, top, width, height, zOrder, fill, text) plus a suggested unobstructed content box below the title so you can place diagrams, cards, or charts cleanly without overlapping.",
+  parameters: { index: S.index },
+  required: ["index"],
+  preview: (a) => `Read layout geometry of slide ${(a.index ?? 0) + 1}`,
+});
+
+def("ppt", "add_card_grid", {
+  risk: RISK.ADDITIVE,
+  reversible: false,
+  requires: { set: "PowerPointApi", version: "1.4" },
+  description:
+    "Draw a clean horizontal row of 2–4 styled content/KPI cards across a slide in one call, with auto-spaced margins, top accent bars, and contrast-checked text.",
+  parameters: {
+    slide: S.index,
+    items: {
+      type: "array",
+      description: "2 to 4 cards: [{ title, body, accent? }].",
+      items: {
+        type: "object",
+        properties: {
+          title: { type: "string" },
+          body: { type: "string" },
+          accent: { type: "string", description: "Optional #RRGGBB accent colour." },
+        },
+        required: ["title", "body"],
+      },
+    },
+    top: { type: "number", description: "Top edge in points. Default 130." },
+    height: { type: "number", description: "Card height in points. Default 320." },
+    fill: { type: "string", description: "Card background (#RRGGBB). Default '#F8FAFC'." },
+    accent: { type: "string", description: "Default accent colour (#RRGGBB). Default '#2563EB'." },
+  },
+  required: ["slide", "items"],
+  preview: (a) => `Add ${(a.items ?? []).length}-card grid to slide ${(a.slide ?? 0) + 1}`,
+});
+
+def("ppt", "add_process_flow", {
+  risk: RISK.ADDITIVE,
+  reversible: false,
+  requires: { set: "PowerPointApi", version: "1.4" },
+  description:
+    "Draw a crisp horizontal chevron process flow (2–6 stages) in one call, with auto-calculated spacing, contrast-checked labels, and optional detail captions below each stage.",
+  parameters: {
+    slide: S.index,
+    steps: {
+      type: "array",
+      description: "2 to 6 stages: [{ label, detail? }].",
+      items: {
+        type: "object",
+        properties: {
+          label: { type: "string" },
+          detail: { type: "string" },
+        },
+        required: ["label"],
+      },
+    },
+    top: { type: "number", description: "Top edge in points. Default 170." },
+    colors: { type: "array", items: { type: "string" }, description: "Optional #RRGGBB palette per stage." },
+  },
+  required: ["slide", "steps"],
+  preview: (a) => `Add ${(a.steps ?? []).length}-step process flow to slide ${(a.slide ?? 0) + 1}`,
+});
+
+def("ppt", "add_timeline", {
+  risk: RISK.ADDITIVE,
+  reversible: false,
+  requires: { set: "PowerPointApi", version: "1.4" },
+  description:
+    "Draw a clean horizontal milestone timeline (2–6 milestones) in one call: horizontal rail, circular nodes, dates above, and titles/details below.",
+  parameters: {
+    slide: S.index,
+    milestones: {
+      type: "array",
+      description: "2 to 6 milestones: [{ date, title, detail? }].",
+      items: {
+        type: "object",
+        properties: {
+          date: { type: "string" },
+          title: { type: "string" },
+          detail: { type: "string" },
+        },
+        required: ["date", "title"],
+      },
+    },
+    top: { type: "number", description: "Rail Y position in points. Default 250." },
+    accent: { type: "string", description: "Milestone colour (#RRGGBB). Default '#2563EB'." },
+  },
+  required: ["slide", "milestones"],
+  preview: (a) => `Add ${(a.milestones ?? []).length}-milestone timeline to slide ${(a.slide ?? 0) + 1}`,
+});
+
+def("ppt", "match_size", {
+  risk: RISK.STRUCTURAL,
+  reversible: false,
+  requires: { set: "PowerPointApi", version: "1.4" },
+  description: "Make 2 or more shapes match the same width, height, or both (using the first, largest, smallest, or average size).",
+  parameters: {
+    slide: S.index,
+    shapes: { type: "array", items: { type: "string" }, description: "Names of 2+ shapes." },
+    dimension: { type: "string", enum: ["width", "height", "both"], description: "Default 'both'." },
+    reference: { type: "string", enum: ["first", "max", "min", "average"], description: "Default 'first'." },
+  },
+  required: ["slide", "shapes"],
+  preview: (a) => `Match ${a.dimension ?? "both"} of ${(a.shapes ?? []).length} shapes on slide ${(a.slide ?? 0) + 1}`,
+});
+
+def("ppt", "normalize_typography", {
+  risk: RISK.OVERWRITE,
+  reversible: false,
+  requires: { set: "PowerPointApi", version: "1.4" },
+  description: "Unify title and body font sizes and colours across a range of slides so a multi-author deck looks consistent.",
+  parameters: {
+    title_size: { type: "number", description: "Font size in points for title shapes (e.g. 28)." },
+    body_size: { type: "number", description: "Font size in points for body shapes (e.g. 16)." },
+    title_color: { type: "string", description: "Hex colour for titles (#RRGGBB)." },
+    body_color: { type: "string", description: "Hex colour for body text (#RRGGBB)." },
+    ...SPAN,
+  },
+  preview: (a) => `Normalise deck typography${spanText(a)}`,
+});
+
+def("ppt", "export_rehearsal_script", {
+  risk: RISK.READ,
+  description:
+    "Compile all slide titles, speaker notes (where supported), and estimated speaking time (~130 words/minute) across the deck into a structured rehearsal script.",
+  parameters: { ...SPAN, words_per_minute: { type: "integer", description: "Speaking pace. Default 130." } },
+  preview: (a) => `Compile rehearsal script${spanText(a)}`,
+});

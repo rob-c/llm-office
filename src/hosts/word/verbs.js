@@ -587,3 +587,134 @@ def("word", "document_audit", {
   parameters: {},
   preview: () => "Audit document structure & consistency",
 });
+
+def("word", "apply_redline_diff", {
+  risk: RISK.OVERWRITE,
+  reversible: true,
+  description:
+    "Surgically edit one paragraph by applying only the minimal word-level changes between its current text and `new_text`. With Track Changes enabled, produces clean word-by-word redlines instead of deleting and retyping the whole paragraph.",
+  parameters: {
+    index: { ...S.index, description: "Zero-based paragraph index." },
+    new_text: { type: "string", description: "Target text for the paragraph." },
+  },
+  required: ["index", "new_text"],
+  preview: (a) => `Apply surgical redline diff to paragraph ${a.index ?? 0}`,
+});
+
+def("word", "list_content_controls", {
+  risk: RISK.READ,
+  description: "List all Word Content Controls (structured template fields) with their id, tag, title, and current text.",
+  parameters: {},
+  preview: () => "List document content controls",
+});
+
+def("word", "insert_content_control", {
+  risk: RISK.ADDITIVE,
+  reversible: false,
+  description: "Wrap a paragraph (by index) or the current selection in a tagged Word Content Control for reusable templates and forms.",
+  parameters: {
+    tag: { type: "string", description: "Machine-readable tag name, e.g. 'ClientName'." },
+    title: { type: "string", description: "Visible label shown on the control tab." },
+    text: { type: "string", description: "Optional text to place inside the control." },
+    index: { type: "integer", description: "Optional zero-based paragraph index; omit to wrap the selection." },
+  },
+  required: ["tag"],
+  preview: (a) => `Insert content control “${a.title || a.tag}”`,
+});
+
+def("word", "fill_content_controls", {
+  risk: RISK.OVERWRITE,
+  reversible: true,
+  description: "Batch-fill Word Content Controls by tag or title in one call (e.g. { ClientName: 'Acme Ltd', EffectiveDate: '2026-12-04' }).",
+  parameters: {
+    values: { type: "object", description: "Map of content control tag (or title) → replacement text." },
+  },
+  required: ["values"],
+  preview: (a) => `Fill ${Object.keys(a.values ?? {}).length} content control(s)`,
+});
+
+def("word", "read_section", {
+  risk: RISK.READ,
+  description:
+    "Read an entire Heading-to-Heading section by heading text (case-insensitive substring) or heading paragraph index, returning all paragraphs until the next heading of the same or higher level.",
+  parameters: {
+    heading: { type: "string", description: "Heading text (or substring) to locate." },
+    index: { type: "integer", description: "Or zero-based paragraph index of the heading." },
+  },
+  preview: (a) => `Read section ${a.heading ? `“${clip(a.heading, 30)}”` : `at ¶${a.index ?? 0}`}`,
+});
+
+def("word", "add_table_column", {
+  risk: RISK.ADDITIVE,
+  reversible: false,
+  requires: { set: "WordApi", version: "1.3" },
+  description: "Add a column to an existing Word table at the start or end, optionally pre-filled with values.",
+  parameters: {
+    table: S.index,
+    position: { type: "string", enum: ["Start", "End"], description: "Where to insert the column. Default 'End'." },
+    values: { type: "array", items: { type: "string" }, description: "Optional cell values for each row in the new column." },
+  },
+  required: ["table"],
+  preview: (a) => `Add column to table ${(a.table ?? 0) + 1}`,
+});
+
+def("word", "merge_table_cells", {
+  risk: RISK.STRUCTURAL,
+  reversible: false,
+  requires: { set: "WordApi", version: "1.3" },
+  description: "Merge a rectangular block of cells inside a Word table (inclusive zero-based row/column coordinates).",
+  parameters: {
+    table: S.index,
+    top_row: { type: "integer" },
+    left_col: { type: "integer" },
+    bottom_row: { type: "integer" },
+    right_col: { type: "integer" },
+  },
+  required: ["table", "top_row", "left_col", "bottom_row", "right_col"],
+  preview: (a) => `Merge cells (${a.top_row},${a.left_col})–(${a.bottom_row},${a.right_col}) in table ${(a.table ?? 0) + 1}`,
+});
+
+def("word", "add_endnote", {
+  risk: RISK.ADDITIVE,
+  reversible: false,
+  requires: { set: "WordApi", version: "1.5" },
+  description: "Attach a native Word endnote to the current selection or the end of a paragraph by index.",
+  parameters: {
+    text: S.text,
+    index: { type: "integer", description: "Optional zero-based paragraph index; omit to attach at selection." },
+  },
+  required: ["text"],
+  preview: (a) => `Add endnote: “${clip(a.text, 40)}”`,
+});
+
+def("word", "read_properties", {
+  risk: RISK.READ,
+  requires: { set: "WordApi", version: "1.3" },
+  description: "Read built-in Word document properties (title, author, subject, keywords, category, comments).",
+  parameters: {},
+  preview: () => "Read document properties",
+});
+
+def("word", "set_properties", {
+  risk: RISK.OVERWRITE,
+  reversible: true,
+  requires: { set: "WordApi", version: "1.3" },
+  description: "Update built-in Word document properties (title, author, subject, keywords, category, comments).",
+  parameters: {
+    title: { type: "string" },
+    author: { type: "string" },
+    subject: { type: "string" },
+    keywords: { type: "string" },
+    category: { type: "string" },
+    comments: { type: "string" },
+  },
+  preview: () => "Update document properties",
+});
+
+def("word", "review_matrix", {
+  risk: RISK.READ,
+  description:
+    "Compile every comment (open and resolved) and pending tracked change into one structured reviewer response matrix for sign-off or redline triage.",
+  parameters: {},
+  preview: () => "Compile reviewer comments & tracked-changes matrix",
+});

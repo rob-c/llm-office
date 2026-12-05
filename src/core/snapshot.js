@@ -82,6 +82,20 @@ export function pptSnapshotText(d) {
   return lines.join("\n");
 }
 
+export function outlookSnapshotText(d) {
+  const kind = d.itemType === "appointment" ? "Calendar appointment" : "Email";
+  const lines = [`# ${d.subject || "(no subject)"} (Outlook · ${kind} · ${d.mode || "read"})`];
+  if (d.from?.email) lines.push(`From: ${d.from.name ? `${d.from.name} <${d.from.email}>` : d.from.email}`);
+  if (d.organizer?.email) lines.push(`Organizer: ${d.organizer.name ? `${d.organizer.name} <${d.organizer.email}>` : d.organizer.email}`);
+  if (d.to?.length) lines.push(`To: ${d.to.map((r) => r.email || r.name).join(", ")}`);
+  if (d.cc?.length) lines.push(`CC: ${d.cc.map((r) => r.email || r.name).join(", ")}`);
+  if (d.start) lines.push(`When: ${d.start}${d.end ? ` → ${d.end}` : ""}`);
+  if (d.location) lines.push(`Location: ${d.location}`);
+  if (d.attachments) lines.push(`Attachments: ${d.attachments}`);
+  if (d.preview) lines.push("", clip(d.preview, 500));
+  return lines.join("\n");
+}
+
 export function snapshotText(host, data) {
   // `null` is "Office has not answered yet", not a document with no fields: render it as an
   // empty one so the model is told there is nothing there rather than crashing the turn.
@@ -89,5 +103,6 @@ export function snapshotText(host, data) {
   if (host === "excel") return excelSnapshotText(d);
   if (host === "word") return wordSnapshotText(d);
   if (host === "powerpoint" || host === "ppt") return pptSnapshotText(d);
+  if (host === "outlook") return outlookSnapshotText(d);
   return JSON.stringify(d);
 }

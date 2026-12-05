@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Writes the logo's vector files from the geometry in scripts/icons.mjs:
 //
-//   npm run logo              # assets/logo*.svg and src/ui/logo.js
+//   npm run logo              # assets/logo*.svg, assets/logo-recipe.md and src/ui/logo.js
 //   npm run logo -- --check   # exit 1 if any of them is stale, write nothing
 //
 // The PNG icons are not written here: scripts/build.mjs draws them into dist/ from the same

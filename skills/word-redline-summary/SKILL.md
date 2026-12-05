@@ -2,7 +2,7 @@
 name: word-redline-summary
 description: Summarise a document's tracked changes and say which are worth pushing back on.
 hosts: [word]
-keywords: ["redline", "tracked changes", "track changes", "revisions", "revision", "markup", "what changed", "push back", "changes from", "their changes"]
+keywords: ["redline", "tracked changes", "track changes", "revisions", "revision", "markup", "what changed", "push back", "changes from", "their changes", "summarize tracked changes", "review matrix", "reviewer comments"]
 version: 2
 ---
 
@@ -13,14 +13,12 @@ side do", or is reviewing a document with tracked changes.
 
 ## 1. Read before you judge
 
-1. `word.list_tracked_changes` first: every revision, with what was added, deleted or
-   reformatted, who made it and when. This is the redline itself — the plain readers show
-   only the *current* text, not what was deleted.
-2. `word.read_paragraphs` around each change, with styles, so you can tell a substantive
-   edit from a formatting one and cite the paragraph.
-3. `word.list_comments` — a redline usually comes with comments that explain the intent.
-4. If this version of Word cannot list revisions (the tool is refused), say so, and fall
-   back to `word.get_ooxml` on the selection the user cares about.
+1. Call `word.review_matrix` first to retrieve every open/resolved comment AND every tracked
+   change (inserts, deletes, authors, dates) in a single pass.
+2. Call `word.read_paragraphs` (or `word.read_section`) around substantive edits so you have
+   the full clause context and clickable citations `[¶N]`.
+3. If this version of Word cannot list revisions, say so and fall back to `word.get_ooxml`
+   on the selection the user cares about.
 
 ## 2. Classify every change
 

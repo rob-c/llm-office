@@ -1,76 +1,36 @@
 ---
 name: excel-to-word-report
-description: Turn the open workbook into a Word report or a PowerPoint deck, with every number traced back to a cell.
+description: Turn the open workbook into a traced Word report, executive memo, or PowerPoint deck (or prepare a cross-app handoff brief with exact cell provenance).
 hosts: [excel, word, powerpoint]
-keywords: ["report", "board pack", "write up", "word document", "memo", "committee", "from the workbook", "from the spreadsheet", "figures from", "from the figures", "figures in the workbook", "numbers from the workbook", "into a document"]
-version: 1
+keywords: ["report", "word report", "into word", "export to word", "handoff", "board pack", "write up", "word document", "memo", "committee", "from the workbook", "from the spreadsheet", "figures from", "from the figures", "figures in the workbook", "numbers from the workbook", "into a document"]
+version: 2
 ---
 
-# From workbook to document
+# From Workbook to Report / Deck (Cross-App Handoff)
 
-Use this when the person asks for "a report from this model", "a board pack", "put these
-numbers in a document", "summarise this workbook in Word", or when a document and a
-workbook are both open and the request is about both.
+Use this when the user asks for "a report from this model", "turn this spreadsheet summary into a Word report", "a board pack", "put these numbers in a document", "summarise this workbook in Word", or wants a cross-app handoff from Excel into Word or PowerPoint.
 
-Numbers copied by hand are how reports go wrong. Every figure in the output must have
-come from a cell you read in this session, and the person must be able to point at the
-cell it came from.
+Every number in the output must come from a cell read in this session or pasted via a cross-app handoff brief, with exact cell provenance.
 
-## 1. Establish both documents
+## 1. Check which host is open
+- **In Excel**: You cannot write directly into Word or PowerPoint from Excel. Read and verify every figure first, then output a structured **Cross-App Handoff Brief** (headline narrative, key tables, exact `[Sheet!Cell]` provenance list) so the user can click **Handoff → Word** or **Handoff → PowerPoint** in the pane toolbar and paste it straight in.
+- **In Word or PowerPoint**: Build the document or deck directly from the verified figures provided in the conversation/handoff brief. Never invent missing figures — leave `[missing: …]` and flag it.
 
-1. If a workspace is open with more than one document, say which ones you can see and
-   which host you are about to write in.
-2. If nothing is open but a workbook, ask the person to open Word or PowerPoint and start
-   the pane there — a pane in Excel cannot write into a Word document.
-3. Never invent a figure to fill a gap in the document. Leave a placeholder in square
-   brackets, name what is missing, and stop.
+## 2. Read & verify before writing (Excel)
+1. Call `excel.list_sheets`, `excel.list_named_ranges`, and `excel.dependency_map` to locate headline outputs and named drivers.
+2. Call `excel.summarize_column` on raw data tables and `excel.read_range` (with formulas) on summary blocks so you know which figures are inputs vs derived calculations.
+3. Run `excel.find_errors` — never carry an unflagged `#REF!`, `#DIV/0!`, or `#N/A` into a board report.
 
-## 2. Read before you write
+## 3. Choose the target shape (default to B if unspecified)
+- **A. One-page executive memo**: Bottom line, 3–4 headline numbers, one summary table, risks, next steps.
+- **B. Headline-and-appendix report**: Executive summary, one section per key sheet, and a full provenance appendix mapping every cited number to its cell.
+- **C. Board deck (≤ 8 slides)**: Title, executive answer, KPI cards, 2–3 supporting tables/charts, risks, next steps.
 
-1. `excel.list_sheets` and `excel.list_named_ranges`. Named ranges are the only cell
-   references you may quote in the output: `Tax Rate`, not `Inputs!$B$7`.
-2. For each figure you intend to use, `excel.read_range` with formulas so you know
-   whether the cell is a value or a calculation.
-3. Note the sheet name and cell of each figure as you go. You will need them for the
-   provenance list, and guessing afterwards is how a report cites the wrong cell.
-
-## 3. Choose the shape before writing anything
-
-Offer these, and pick the second if the person has no preference:
-
-**A. Short memo** — one page: what the model says, three or four numbers, one table.
-**B. Headline-and-appendix report** — a one-page summary, then one section per sheet that
-the readers will ask about, then an appendix listing every figure with its cell.
-**C. Deck** — eight slides at most: title, the question, the answer, three supporting
-charts or tables, risks, next steps. Use the `ppt-deck-outline` skill for the outline.
-
-## 4. Write it in the other host
-
-1. Build the document in a small number of changes, in this order: headings, then prose,
-   then tables. A person reviewing cards one at a time can follow that order.
-2. Use `word.insert_text` for the prose and `word.apply_style` to make a line a heading
-   (`Heading 1`, `Heading 2`) — a heading is a paragraph with a style, not a different
-   verb. Put a table in with `word.insert_table` using the values you already read, and
-   `ppt.add_slide` with a title and bullets for a deck.
-3. Round for the reader: 3.0% not 2.9999999%, 1.2m not 1,234,567.89 — but say what the
-   rounded figure was, in the appendix.
-4. Never restate a formula's result as if it were an input. "Tax at 20% on £4.2m gives
-   £840k (Model!B12)" is a claim about a cell; "Tax is £840k" is not.
-
-## 5. Close with provenance
-
-End the document with a list of the figures used, one per line:
-
-```
-£840k — tax charge — Model!B12
-3.0% — growth assumption — Inputs!C4
-```
-
-If a number has no cell behind it, it does not go in the report. This is the difference
-between a report and a plausible-looking document.
+## 4. Build cleanly in Word or PowerPoint
+- **Word**: Use `word.insert_heading` for structure, `word.append_paragraphs` (or `word.insert_text`) for tight prose, and `word.insert_table` + `word.style_table` for data tables. Run `word.document_audit` at the end.
+- **PowerPoint**: Check `ppt.read_theme` and `ppt.list_layouts`, build KPI highlights with `ppt.add_card_grid` and supporting slides with `ppt.add_slide` + `ppt.add_table` / `ppt.add_chart`, then run `ppt.deck_audit` and `ppt.capture_slide`.
+- Round display numbers cleanly (`3.0%`, `$1.2M`) while recording exact unrounded values and cell references (`[Model!B12]`) in the provenance section.
 
 ## Never
-
-- Never type a figure you did not read from a cell in this session; leave `[missing: …]`.
-- Never write into Word or PowerPoint from a pane open in Excel — ask for the other pane.
-- Never round a number without keeping the exact value in the provenance list.
+- Never fabricate or interpolate a figure not read from a cell or user handoff.
+- Never present a formula output as if it were a hardcoded assumption — distinguish assumptions from derived results.

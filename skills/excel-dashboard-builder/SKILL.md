@@ -20,6 +20,7 @@ version: 1
    - Header rows: `excel.format_range` (bold, dark fill `#1E3A5F`, white text `#FFFFFF`).
    - Total rows: `excel.format_range` (bold) + `excel.set_borders` with `preset: "total"` (thin top + double bottom accounting underline).
    - Data grids: `excel.set_borders` with `preset: "grid"` and subtle `#D1D5DB` lines, plus `excel.set_number_format` (`#,##0`, `0.0%`, `$#,##0.00`).
-5. Add 1–2 charts via `excel.create_chart` + `excel.configure_chart` (clear titles, data labels where helpful).
-6. Finish with `excel.autofit`, `excel.freeze_panes`, and `excel.set_page_setup` (`orientation: "landscape"`, `fit_to_pages_wide: 1`) so it prints cleanly to PDF.
-7. Run `excel.inspect_formulas` on the new sheet to verify zero formula errors before answering.
+5. Add 1–2 charts via `excel.create_chart` + `excel.configure_chart` + `excel.configure_chart_series` (distinct series colours, clean data labels with `number_format`, and trendlines where useful).
+6. For Excel Tables on the dashboard, turn on structured totals with `excel.toggle_table_totals` and style with `excel.set_table_style`.
+7. Finish with `excel.autofit`, `excel.freeze_panes`, and `excel.set_page_setup` (`orientation: "landscape"`, `fit_to_pages_wide: 1`) so it prints cleanly to PDF.
+8. Run `excel.inspect_formulas` on the new sheet to verify zero formula errors — and if your model supports vision, call `excel.capture_range` to verify nothing is clipped (`###`) or overlapping before answering.

@@ -32,6 +32,8 @@ export const DEFAULTS = Object.freeze({
   allowWrites: false,
   /** Optional saved model-server profiles (stored inside this same single key). */
   profiles: [],
+  /** Optional user-defined `/` slash skills synced via settings & ~/.llm-office/config.json. */
+  customSkills: [],
 });
 
 /** The fields that are strings, so normalise() can be exhaustive rather than clever. */
@@ -57,6 +59,28 @@ function normaliseProfile(raw) {
     headerName: String(raw.headerName ?? "").trim(),
     headerValue: String(raw.headerValue ?? "").trim(),
   };
+}
+
+const SKILL_HOSTS = new Set(["excel", "word", "powerpoint", "outlook"]);
+
+/** Normalise one user-defined `/` slash skill. */
+function normaliseCustomSkill(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const slug = String(raw.command ?? raw.name ?? "")
+    .trim()
+    .replace(/^\/+/, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  const prompt = String(raw.prompt ?? "").trim().slice(0, 2000);
+  if (!slug || !prompt) return null;
+  const hosts = Array.isArray(raw.hosts)
+    ? [...new Set(raw.hosts.map((h) => String(h).toLowerCase()).filter((h) => SKILL_HOSTS.has(h)))]
+    : [];
+  const title = String(raw.title ?? "").trim().slice(0, 60) || slug.replace(/-/g, " ");
+  const id = String(raw.id ?? "").trim() || `sk_${Math.abs(hashText(`${slug}|${hosts.join(",")}`)).toString(36)}`;
+  return { id, command: slug, title, hosts, prompt };
 }
 
 function hashText(text) {
@@ -108,6 +132,18 @@ export function normalise(settings) {
     }
   }
   out.profiles = profiles;
+  const seenSkills = new Set();
+  const customSkills = [];
+  if (Array.isArray(settings?.customSkills)) {
+    for (const raw of settings.customSkills) {
+      const sk = normaliseCustomSkill(raw);
+      if (!sk || seenSkills.has(sk.command)) continue;
+      seenSkills.add(sk.command);
+      customSkills.push(sk);
+      if (customSkills.length >= 30) break;
+    }
+  }
+  out.customSkills = customSkills;
   return out;
 }
 
@@ -327,4 +363,83 @@ export function applyProfile(settings, profileId) {
 export function deleteProfile(settings, profileId) {
   const s = normalise(settings);
   return normalise({ ...s, profiles: s.profiles.filter((p) => p.id !== profileId) });
+}
+
+/** Add or update a user-defined `/` slash skill inside the single settings object. */
+export function upsertCustomSkill(settings, skill) {
+  const s = normalise(settings);
+  const entry = normaliseCustomSkill(skill);
+  if (!entry) return s;
+  const rest = s.customSkills.filter((x) => x.id !== entry.id && x.command !== entry.command);
+  return normalise({ ...s, customSkills: [entry, ...rest].slice(0, 30) });
+}
+
+/** Remove a user-defined `/` slash skill by id or command slug. */
+export function deleteCustomSkill(settings, idOrCommand) {
+  const s = normalise(settings);
+  return normalise({ ...s, customSkills: s.customSkills.filter((x) => x.id !== idOrCommand && x.command !== idOrCommand) });
+}
+
+/** Portable single-file config format shared across Excel, Word, PowerPoint, and the CLI. */
+export const CONFIG_SCHEMA = "llm-office.config.v1";
+
+const SECRET_FIELDS = ["apiKey", "password", "headerValue"];
+const KNOWN_IMPORT_KEYS = ["baseUrl", "model", "authKind", "apiKey", "username", "password", "headerName", "headerValue", "toolsEnabled", "allowWrites", "profiles", "customSkills"];
+
+/**
+ * Serialise settings into a portable JSON config bundle.
+ * Set `includeSecrets: false` to omit API keys, passwords, and custom header values.
+ */
+export function exportConfig(settings, { includeSecrets = true } = {}) {
+  const s = normalise(settings);
+  const strip = (obj) => {
+    const copy = { ...obj };
+    for (const key of SECRET_FIELDS) copy[key] = "";
+    return copy;
+  };
+  const body = includeSecrets ? s : { ...strip(s), profiles: s.profiles.map(strip) };
+  return `${JSON.stringify({ schema: CONFIG_SCHEMA, secretsIncluded: Boolean(includeSecrets), ...body }, null, 2)}\n`;
+}
+
+/**
+ * Parse and normalise an imported JSON config bundle (from clipboard, file, or ~/.llm-office/config.json).
+ * When a bundle was exported without secrets (`secretsIncluded: false`), any matching existing
+ * credentials for the same server origin / profile id are preserved.
+ */
+export function importConfig(raw, existing = null) {
+  let parsed = raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) throw new Error("Config is empty.");
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error("That is not valid JSON config.");
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Config must be a JSON object.");
+  }
+  if (parsed.schema !== undefined && parsed.schema !== CONFIG_SCHEMA) {
+    throw new Error(`Unsupported config schema “${parsed.schema}” (expected ${CONFIG_SCHEMA}).`);
+  }
+  if (!KNOWN_IMPORT_KEYS.some((key) => key in parsed)) {
+    throw new Error("JSON object does not contain llm-office settings.");
+  }
+  const imported = normalise(parsed);
+  if (parsed.secretsIncluded === false && existing) {
+    const prev = normalise(existing);
+    if (imported.baseUrl && originOf(imported.baseUrl) === originOf(prev.baseUrl)) {
+      for (const key of SECRET_FIELDS) if (!imported[key] && prev[key]) imported[key] = prev[key];
+    }
+    const prevById = new Map(prev.profiles.map((p) => [p.id, p]));
+    imported.profiles = imported.profiles.map((p) => {
+      const hit = prevById.get(p.id);
+      if (!hit || originOf(p.baseUrl) !== originOf(hit.baseUrl)) return p;
+      const merged = { ...p };
+      for (const key of SECRET_FIELDS) if (!merged[key] && hit[key]) merged[key] = hit[key];
+      return merged;
+    });
+  }
+  return imported;
 }

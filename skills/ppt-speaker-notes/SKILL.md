@@ -46,10 +46,10 @@ takes to present is a note nobody uses.
 
 ## 4. Then check it can be delivered
 
-1. Add up the notes: at a normal speaking pace that is roughly 130 words a minute. Say how
-   long the deck is at that pace, and say it as a range ("about nine to eleven minutes").
-2. If it does not fit the time the person asked for, say where to cut — a slide, not a
-   sentence, and name which one and why.
+1. Call `ppt.export_rehearsal_script` (with `words_per_minute: 130`, or the presenter's pace)
+   to get exact word counts and estimated speaking duration across all slides.
+2. Report the total speaking time as a realistic range ("about nine to eleven minutes"). If it
+   exceeds the slot, name which slide(s) to cut or trim — never guess.
 3. If a slide has no note worth writing, say so: some slides are a pause.
 
 ## 5. Write them

@@ -42,19 +42,23 @@ import { createSkillTools } from "../src/core/skillTools.js";
 import { appendToJournal, markReverted, planRedo, planUndo } from "../src/core/undo.js";
 import { detectHost, gateVerbs } from "../src/hosts/registry.js";
 import { createExcelAdapter } from "../src/hosts/excel/index.js";
+import { createOutlookAdapter } from "../src/hosts/outlook/index.js";
 import { createPptAdapter } from "../src/hosts/powerpoint/index.js";
 import { chartSpec, chartSvg, compact, niceTicks } from "../src/hosts/powerpoint/chart.js";
 import { createWordAdapter, ooxmlPackage } from "../src/hosts/word/index.js";
 import { DONE, startStub, textChunk, toolChunk } from "../support/stub-server.mjs";
 
-test("full catalogue registers all Excel, Word, PowerPoint and meta verbs", () => {
+test("full catalogue registers all Excel, Word, PowerPoint, Outlook and meta verbs", () => {
   const excel = verbsFor("excel");
   const word = verbsFor("word");
   const ppt = verbsFor("powerpoint");
-  assert.equal(excel.length, 88, "88 Excel verbs");
-  assert.equal(word.length, 50, "50 Word verbs");
-  assert.equal(ppt.length, 35, "35 PowerPoint verbs");
-  assert.equal(VERB_NAMES.length, 180, "173 Office verbs + 7 meta tools");
+  const outlook = verbsFor("outlook");
+  assert.equal(excel.length, 95, "95 Excel verbs");
+  assert.equal(word.length, 61, "61 Word verbs");
+  assert.equal(ppt.length, 42, "42 PowerPoint verbs");
+  assert.equal(outlook.length, 16, "16 Outlook verbs");
+  assert.equal(VERB_NAMES.length, 221, "214 Office verbs + 7 meta tools");
+  assert.ok(!outlook.some((v) => /send/i.test(v)), "Outlook deliberately exposes NO send verb");
   for (const name of VERB_NAMES) {
     const v = VERBS[name];
     assert.ok(v.description && v.description.length > 5, `${name}: has description`);
@@ -72,6 +76,8 @@ test("detectHost and gateVerbs adapt to the active Office app and requirement se
   assert.equal(detectHost({ context: { host: "Excel" } }), "excel");
   assert.equal(detectHost({ context: { host: "Word" } }), "word");
   assert.equal(detectHost({ context: { host: "PowerPoint" } }), "powerpoint");
+  assert.equal(detectHost({ context: { host: "Outlook" } }), "outlook");
+  assert.equal(detectHost({ context: { mailbox: {} } }), "outlook");
   assert.equal(detectHost(null, { host: "Excel" }), "excel");
   assert.equal(detectHost(null, null), null);
 
@@ -168,11 +174,24 @@ test("clickable citations use the vendor-neutral office: scheme across all three
 
 test("bundled skills and Office.js API reference index load and search cleanly", async () => {
   const skills = inlineSkills();
-  assert.equal(skills.length, 14, `expected 14 bundled skills, got ${skills.length}`);
+  assert.equal(skills.length, 31, `expected 31 bundled skills, got ${skills.length}`);
   assert.ok(skills.some((s) => s.name === "excel-dashboard-builder"));
   assert.ok(skills.some((s) => s.name === "excel-data-profiler"));
+  assert.ok(skills.some((s) => s.name === "excel-variance-reconcile"));
+  assert.ok(skills.some((s) => s.name === "excel-publish-prep"));
+  assert.ok(skills.some((s) => s.name === "excel-pivot-studio"));
+  assert.ok(skills.some((s) => s.name === "excel-comment-review"));
   assert.ok(skills.some((s) => s.name === "word-academic-polish"));
+  assert.ok(skills.some((s) => s.name === "word-template-fill"));
+  assert.ok(skills.some((s) => s.name === "word-executive-brief"));
+  assert.ok(skills.some((s) => s.name === "word-layout-polish"));
+  assert.ok(skills.some((s) => s.name === "word-comment-triage"));
   assert.ok(skills.some((s) => s.name === "ppt-visual-polish"));
+  assert.ok(skills.some((s) => s.name === "ppt-diagram-builder"));
+  assert.ok(skills.some((s) => s.name === "ppt-brand-restyle"));
+  assert.ok(skills.some((s) => s.name === "ppt-slide-surgery"));
+  assert.ok(skills.some((s) => s.name === "outlook-meeting-prep"));
+  assert.ok(skills.some((s) => s.name === "outlook-followup-radar"));
   const tools = createSkillTools({
     host: "excel",
     skills: () => skills.filter((s) => !s.hosts.length || s.hosts.includes("excel")),
@@ -367,6 +386,11 @@ test("every catalogue verb for Excel, Word and PowerPoint is implemented and rou
   const pptHost = createPptAdapter({ PowerPoint: stubHost });
   for (const name of verbsFor("powerpoint")) {
     assert.equal(typeof pptHost.__impl[name], "function", `PowerPoint verb ${name} must be implemented`);
+  }
+
+  const outlookHost = createOutlookAdapter({ Office: { context: { mailbox: {} } } });
+  for (const name of verbsFor("outlook")) {
+    assert.equal(typeof outlookHost.__impl[name], "function", `Outlook verb ${name} must be implemented`);
   }
 });
 

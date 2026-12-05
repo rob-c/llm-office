@@ -10,6 +10,7 @@ import { VERBS } from "../../core/verbs.js";
 import { refuseExternalWrite } from "../../core/external.js";
 import "./verbs.js"; // this host's part of the catalogue
 import { wordAnchor, hashText, parseAnchor } from "../../core/citations.js";
+import { wordDiff } from "../../core/diff.js";
 import { fitToBudget, snapshotText, clip } from "../../core/snapshot.js";
 
 export const LIMITS = { paragraphs: 50, chars: 12_000, selectionChars: 8000 };
@@ -24,6 +25,7 @@ const TRACKED_EDITS = new Set([
   "word.insert_ooxml", "word.insert_hyperlink", "word.insert_page_break", "word.insert_toc", "word.insert_field",
   "word.insert_image", "word.apply_style", "word.delete_range",
   "word.format_paragraph", "word.insert_heading", "word.insert_section_break", "word.add_footnote", "word.style_table",
+  "word.apply_redline_diff", "word.insert_content_control", "word.fill_content_controls", "word.add_table_column", "word.merge_table_cells", "word.add_endnote",
 ]);
 
 // The catalogue's names → Word.FieldType, Word.PaperSize and the PageSetup margin properties.
@@ -1348,6 +1350,327 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         };
       });
     },
+
+    async "word.apply_redline_diff"(args = {}) {
+      if (!Number.isInteger(args.index) || args.index < 0) {
+        throw new HostError(CODES.INVALID, `paragraph index must be a non-negative integer; got ${JSON.stringify(args.index)}`);
+      }
+      const nextText = String(args.new_text ?? "");
+      return run(async (ctx) => {
+        const paragraphs = ctx.document.body.paragraphs;
+        paragraphs.load("items/text");
+        await ctx.sync();
+        const p = paragraphs.items[args.index];
+        if (!p) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index}`);
+        const before = String(p.text ?? "");
+        if (before === nextText) {
+          return { index: args.index, changed: false, edits: 0, anchor: wordAnchor(args.index, before) };
+        }
+        const ops = wordDiff(before, nextText);
+        const hunks = [];
+        for (let i = 0; i < ops.length; i += 1) {
+          if (ops[i].op === "same") continue;
+          let removed = "";
+          let added = "";
+          let j = i;
+          while (j < ops.length && ops[j].op !== "same") {
+            if (ops[j].op === "del") removed += ops[j].text;
+            else if (ops[j].op === "ins") added += ops[j].text;
+            j += 1;
+          }
+          const leftCtx = i > 0 && ops[i - 1].op === "same" ? ops[i - 1].text.slice(-24) : "";
+          const rightCtx = j < ops.length && ops[j].op === "same" ? ops[j].text.slice(0, 24) : "";
+          hunks.push({ find: `${leftCtx}${removed}${rightCtx}`, replace: `${leftCtx}${added}${rightCtx}` });
+          i = j - 1;
+        }
+        let surgicalApplied = 0;
+        let fallbackUsed = false;
+        if (hunks.length > 0 && hunks.length <= 12 && hunks.every((hk) => hk.find.length > 0 && hk.find.length <= 240)) {
+          const searches = hunks.map((hk) => {
+            const found = p.search(hk.find, { matchCase: true });
+            found.load("items");
+            return { hk, found };
+          });
+          await ctx.sync();
+          const allUnique = searches.every((s) => s.found.items.length === 1);
+          if (allUnique) {
+            for (const s of searches) {
+              s.found.items[0].insertText(s.hk.replace, "Replace");
+              surgicalApplied += 1;
+            }
+            await ctx.sync();
+          } else {
+            fallbackUsed = true;
+          }
+        } else {
+          fallbackUsed = true;
+        }
+        if (fallbackUsed) {
+          p.insertText(nextText, "Replace");
+          await ctx.sync();
+          surgicalApplied = 1;
+        }
+        return {
+          index: args.index,
+          changed: true,
+          surgical: !fallbackUsed,
+          edits: surgicalApplied,
+          anchor: wordAnchor(args.index, nextText),
+        };
+      });
+    },
+
+    async "word.list_content_controls"() {
+      return run(async (ctx) => {
+        const ccs = ctx.document.contentControls;
+        ccs.load("items/id,items/tag,items/title,items/text,items/appearance");
+        await ctx.sync();
+        return {
+          count: ccs.items.length,
+          controls: ccs.items.map((c) => ({
+            id: c.id,
+            tag: c.tag ?? "",
+            title: c.title ?? "",
+            text: clip(c.text ?? "", 240),
+            appearance: c.appearance ?? null,
+          })),
+        };
+      });
+    },
+
+    async "word.insert_content_control"(args = {}) {
+      const tag = String(args.tag ?? "").trim();
+      if (!tag) throw new HostError(CODES.INVALID, "tag is required for insert_content_control");
+      return run(async (ctx) => {
+        let range;
+        if (args.index !== undefined && args.index !== null) {
+          if (!Number.isInteger(args.index) || args.index < 0) throw new HostError(CODES.INVALID, "paragraph index must be a non-negative integer");
+          const paragraphs = ctx.document.body.paragraphs;
+          paragraphs.load("items");
+          await ctx.sync();
+          const p = paragraphs.items[args.index];
+          if (!p) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index}`);
+          range = p.getRange("Whole");
+        } else {
+          range = ctx.document.getSelection();
+        }
+        const cc = range.insertContentControl();
+        cc.tag = tag;
+        if (args.title) cc.title = String(args.title);
+        if (args.text !== undefined) cc.insertText(String(args.text), "Replace");
+        cc.load("id,tag,title");
+        await ctx.sync();
+        return { ok: true, id: cc.id, tag: cc.tag, title: cc.title ?? "" };
+      });
+    },
+
+    async "word.fill_content_controls"(args = {}) {
+      const map = args.values && typeof args.values === "object" ? args.values : null;
+      if (!map || !Object.keys(map).length) throw new HostError(CODES.INVALID, "values must be a non-empty object mapping tag/title -> text");
+      return run(async (ctx) => {
+        const ccs = ctx.document.contentControls;
+        ccs.load("items/id,items/tag,items/title,items/text");
+        await ctx.sync();
+        const updated = [];
+        const missing = [];
+        for (const [key, val] of Object.entries(map)) {
+          const matches = ccs.items.filter((c) => c.tag === key || c.title === key);
+          if (!matches.length) {
+            missing.push(key);
+            continue;
+          }
+          for (const cc of matches) {
+            cc.insertText(String(val ?? ""), "Replace");
+            updated.push({ id: cc.id, tag: cc.tag || cc.title, value: clip(String(val ?? ""), 80) });
+          }
+        }
+        await ctx.sync();
+        return { updated_count: updated.length, updated, missing };
+      });
+    },
+
+    async "word.read_section"(args = {}) {
+      return run(async (ctx) => {
+        const paragraphs = ctx.document.body.paragraphs;
+        paragraphs.load("items/text,items/style");
+        await ctx.sync();
+        const items = paragraphs.items;
+        const levelOf = (style) => {
+          const m = /^Heading\s+(\d)$/i.exec(String(style ?? ""));
+          return m ? Number(m[1]) : 0;
+        };
+        let start = -1;
+        if (Number.isInteger(args.index)) {
+          if (args.index < 0 || args.index >= items.length) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index}`);
+          start = args.index;
+        } else if (args.heading) {
+          const needle = String(args.heading).toLowerCase();
+          start = items.findIndex((p) => levelOf(p.style) > 0 && String(p.text ?? "").toLowerCase().includes(needle));
+          if (start < 0) start = items.findIndex((p) => String(p.text ?? "").toLowerCase().includes(needle));
+        }
+        if (start < 0) throw new HostError(CODES.INVALID, `section heading “${args.heading ?? ""}” not found`);
+        const baseLevel = levelOf(items[start].style) || 9;
+        let end = start;
+        for (let i = start + 1; i < items.length; i += 1) {
+          const lv = levelOf(items[i].style);
+          if (lv > 0 && lv <= baseLevel) break;
+          end = i;
+        }
+        const out = [];
+        let chars = 0;
+        for (let i = start; i <= end; i += 1) {
+          const text = String(items[i].text ?? "");
+          if (chars + text.length > LIMITS.chars && out.length > 0) break;
+          chars += text.length;
+          out.push({ index: i, style: items[i].style, text, anchor: wordAnchor(i, text) });
+        }
+        return {
+          heading: String(items[start].text ?? "").trim(),
+          level: baseLevel === 9 ? null : baseLevel,
+          start_index: start,
+          end_index: end,
+          paragraphs: out,
+        };
+      });
+    },
+
+    async "word.add_table_column"(args = {}) {
+      const pos = args.position === "Start" ? "Start" : "End";
+      return run(async (ctx) => {
+        const { table, rows } = await tableAt(ctx, args.table ?? 0);
+        if (typeof table.addColumns !== "function") {
+          throw new HostError(CODES.UNSUPPORTED, "adding table columns requires WordApi 1.3");
+        }
+        const vals = Array.isArray(args.values)
+          ? Array.from({ length: rows }, (_, i) => [String(args.values[i] ?? "")])
+          : undefined;
+        table.addColumns(pos, 1, vals);
+        await ctx.sync();
+        return { ok: true, table: args.table ?? 0, position: pos, rows };
+      });
+    },
+
+    async "word.merge_table_cells"(args = {}) {
+      const coords = [args.top_row, args.left_col, args.bottom_row, args.right_col].map(Number);
+      if (coords.some((n) => !Number.isInteger(n) || n < 0)) {
+        throw new HostError(CODES.INVALID, "top_row, left_col, bottom_row, right_col must be non-negative integers");
+      }
+      const [tr, lc, br, rc] = coords;
+      if (br < tr || rc < lc) throw new HostError(CODES.INVALID, "bottom_row >= top_row and right_col >= left_col required");
+      return run(async (ctx) => {
+        const { table, rows, cols } = await tableAt(ctx, args.table ?? 0);
+        if (br >= rows || rc >= cols) {
+          throw new HostError(CODES.BOUNDS, `merge coordinates out of range for ${rows}×${cols} table`);
+        }
+        if (typeof table.mergeCells !== "function") {
+          throw new HostError(CODES.UNSUPPORTED, "merging Word table cells requires WordApi 1.3");
+        }
+        table.mergeCells(tr, lc, br, rc);
+        await ctx.sync();
+        return { ok: true, table: args.table ?? 0, merged: { top_row: tr, left_col: lc, bottom_row: br, right_col: rc } };
+      });
+    },
+
+    async "word.add_endnote"(args = {}) {
+      const text = String(args.text ?? "");
+      return run(async (ctx) => {
+        let range;
+        if (args.index !== undefined && args.index !== null) {
+          if (!Number.isInteger(args.index) || args.index < 0) throw new HostError(CODES.INVALID, "paragraph index must be a non-negative integer");
+          const paragraphs = ctx.document.body.paragraphs;
+          paragraphs.load("items");
+          await ctx.sync();
+          const p = paragraphs.items[args.index];
+          if (!p) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index}`);
+          range = p.getRange("End");
+        } else {
+          range = ctx.document.getSelection();
+        }
+        if (typeof range.insertEndnote !== "function") {
+          throw new HostError(CODES.UNSUPPORTED, "endnotes require WordApi 1.5");
+        }
+        range.insertEndnote(text);
+        await ctx.sync();
+        return { ok: true, text: clip(text, 80) };
+      });
+    },
+
+    async "word.read_properties"() {
+      return run(async (ctx) => {
+        const props = ctx.document.properties;
+        if (!props) throw new HostError(CODES.UNSUPPORTED, "document properties require WordApi 1.3");
+        props.load("title,author,subject,keywords,category,comments");
+        await ctx.sync();
+        return {
+          title: props.title ?? "",
+          author: props.author ?? "",
+          subject: props.subject ?? "",
+          keywords: props.keywords ?? "",
+          category: props.category ?? "",
+          comments: props.comments ?? "",
+        };
+      });
+    },
+
+    async "word.set_properties"(args = {}) {
+      return run(async (ctx) => {
+        const props = ctx.document.properties;
+        if (!props) throw new HostError(CODES.UNSUPPORTED, "document properties require WordApi 1.3");
+        const updated = [];
+        for (const key of ["title", "author", "subject", "keywords", "category", "comments"]) {
+          if (args[key] !== undefined) {
+            props[key] = String(args[key]);
+            updated.push(key);
+          }
+        }
+        await ctx.sync();
+        return { ok: true, updated };
+      });
+    },
+
+    async "word.review_matrix"() {
+      return run(async (ctx) => {
+        const comments = [];
+        try {
+          const cs = ctx.document.body.getComments();
+          cs.load("items/id,items/authorName,items/content,items/resolved,items/creationDate");
+          await ctx.sync();
+          for (const c of cs.items ?? []) {
+            comments.push({
+              id: c.id,
+              author: c.authorName ?? "",
+              text: clip(c.content ?? "", 200),
+              resolved: Boolean(c.resolved),
+              date: c.creationDate ? String(c.creationDate) : null,
+            });
+          }
+        } catch { /* host without comments API */ }
+
+        const revisions = [];
+        try {
+          const tc = ctx.document.body.getTrackedChanges();
+          tc.load("items/id,items/author,items/type,items/text,items/date");
+          await ctx.sync();
+          for (const ch of tc.items ?? []) {
+            revisions.push({
+              id: ch.id,
+              author: ch.author ?? "",
+              type: ch.type ?? "",
+              text: clip(ch.text ?? "", 160),
+              date: ch.date ? String(ch.date) : null,
+            });
+          }
+        } catch { /* host without tracked changes API */ }
+
+        return {
+          open_comments: comments.filter((c) => !c.resolved).length,
+          resolved_comments: comments.filter((c) => c.resolved).length,
+          tracked_changes: revisions.length,
+          comments: comments.slice(0, 50),
+          revisions: revisions.slice(0, 50),
+        };
+      });
+    },
   };
 
   /**
@@ -1635,6 +1958,40 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     if (verb === "word.delete_table_row") {
       const values = await run(async (ctx) => (await tableAt(ctx, args.table)).values?.[args.index]);
       return values ? { verb: "word.add_table_row", args: { table: args.table, index: args.index, values } } : null;
+    }
+    if (verb === "word.apply_redline_diff") {
+      const before = await run(async (ctx) => {
+        const paragraphs = ctx.document.body.paragraphs;
+        paragraphs.load("items/text");
+        await ctx.sync();
+        return paragraphs.items[args.index]?.text ?? null;
+      }).catch(() => null);
+      return before !== null ? { verb: "word.replace_paragraph", args: { index: args.index, text: before } } : null;
+    }
+    if (verb === "word.fill_content_controls") {
+      const keys = Object.keys(args.values ?? {});
+      if (!keys.length) return null;
+      const before = await run(async (ctx) => {
+        const ccs = ctx.document.contentControls;
+        ccs.load("items/tag,items/title,items/text");
+        await ctx.sync();
+        const prev = {};
+        for (const k of keys) {
+          const hit = ccs.items.find((c) => c.tag === k || c.title === k);
+          if (hit) prev[k] = hit.text ?? "";
+        }
+        return prev;
+      }).catch(() => null);
+      return before && Object.keys(before).length ? { verb: "word.fill_content_controls", args: { values: before } } : null;
+    }
+    if (verb === "word.set_properties") {
+      const before = await impl["word.read_properties"]().catch(() => null);
+      if (!before) return null;
+      const back = {};
+      for (const k of ["title", "author", "subject", "keywords", "category", "comments"]) {
+        if (args[k] !== undefined) back[k] = before[k] ?? "";
+      }
+      return Object.keys(back).length ? { verb: "word.set_properties", args: back } : null;
     }
     if (verb === "word.resolve_comment") return { verb: "word.resolve_comment", args: { comment_id: args.comment_id, resolved: args.resolved === false } };
     if (verb === "word.set_page_setup") {

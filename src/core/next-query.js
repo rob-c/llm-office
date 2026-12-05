@@ -200,6 +200,21 @@ function workflowSuggestions({ host, actions = [], selection = null, turnCount =
       add("Add KPI slide", "Add an executive KPI summary slide with 3 styled callout cards", "starter");
       add("Speaker notes", "Write crisp 3-bullet speaker notes for slides that currently have none", "starter");
     }
+  } else if (host === "outlook") {
+    const readMsg = lastActionOf(actions, ["outlook.read_message", "outlook.read_appointment", "outlook.read_draft"]);
+    const audited = lastActionOf(actions, ["outlook.draft_audit"]);
+    if (audited) {
+      add("Polish draft", "Tighten the draft for clarity, fix any flagged issues, and keep my tone");
+      add("Shorten email", "Make this draft 40% shorter with clear bullet action items");
+    } else if (readMsg || turnCount > 0) {
+      add("Draft reply", "Draft a concise, polite reply addressing every question in this email");
+      add("Extract actions", "List all action items, owners, and deadlines from this thread");
+      add("Schedule follow-up", "Open a pre-filled calendar meeting draft for the follow-up discussed here");
+    } else {
+      add("Triage & summarize", "Summarize this email/meeting, key decisions, and my action items", "starter");
+      add("Draft reply", "Open a concise, professional reply draft to this message", "starter");
+      add("Audit draft", "Check my current draft for missing attachments, TODOs, and tone", "starter");
+    }
   } else {
     add("Summarize", "Summarize the key points concisely", "starter");
     add("Next steps", "Suggest concrete next steps with priorities", "starter");
@@ -254,28 +269,60 @@ export function suggestNextQueries({
 }
 
 const SHORT_CMD = {
+  "excel-comment-review": "comments",
   "excel-dashboard-builder": "dashboard",
   "excel-data-cleanup": "cleanup",
   "excel-data-profiler": "profile",
   "excel-formula-debug": "debug",
   "excel-model-audit": "audit",
+  "excel-pivot-studio": "pivot",
+  "excel-publish-prep": "publish",
   "excel-scenario": "scenario",
   "excel-sensitivity-table": "sensitivity",
   "excel-to-word-report": "report",
+  "excel-variance-reconcile": "reconcile",
   "word-academic-polish": "polish",
+  "word-comment-triage": "word-comments",
+  "word-executive-brief": "exec-brief",
+  "word-layout-polish": "layout",
   "word-plain-english": "plain",
   "word-redline-summary": "redline",
+  "word-template-fill": "fill-template",
+  "ppt-brand-restyle": "restyle",
   "ppt-deck-outline": "outline",
+  "ppt-diagram-builder": "diagram",
+  "ppt-slide-surgery": "condense",
   "ppt-speaker-notes": "notes",
   "ppt-visual-polish": "visual-polish",
+  "outlook-followup-radar": "followup",
+  "outlook-meeting-prep": "meeting-prep",
+  "outlook-polish": "polish-email",
+  "outlook-reply": "reply",
+  "outlook-schedule": "schedule",
+  "outlook-triage": "triage",
 };
 
-/** Build the `/` command palette entries from bundled host skills + quick built-in commands. */
-export function slashCommandsFor(host, skills = []) {
+/** Build the `/` command palette entries from user custom skills, bundled host skills, and quick built-ins. */
+export function slashCommandsFor(host, skills = [], customSkills = []) {
   const out = [];
   const seen = new Set();
+  for (const custom of customSkills ?? []) {
+    if (!custom?.command || !custom?.prompt) continue;
+    if (Array.isArray(custom.hosts) && custom.hosts.length && host && !custom.hosts.includes(host)) continue;
+    const slug = String(custom.command).replace(/^\/+/, "").toLowerCase();
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    out.push({
+      command: `/${slug}`,
+      skill: null,
+      custom: true,
+      title: custom.title || slug.replace(/-/g, " "),
+      description: clip(custom.prompt, 84),
+      prompt: custom.prompt,
+    });
+  }
   for (const skill of skills ?? []) {
-    const slug = SHORT_CMD[skill.name] ?? String(skill.name ?? "").replace(/^(excel|word|ppt)-/, "");
+    const slug = SHORT_CMD[skill.name] ?? String(skill.name ?? "").replace(/^(excel|word|ppt|outlook)-/, "");
     if (!slug || seen.has(slug)) continue;
     seen.add(slug);
     out.push({
@@ -304,6 +351,18 @@ export function slashCommandsFor(host, skills = []) {
       prompt: "Run ppt.deck_audit across the presentation and prioritize layout and notes fixes.",
     });
   }
+  if (host === "outlook") {
+    for (const builtin of [
+      { slug: "triage", title: "Triage & action items", description: "Summarize this email/meeting, decisions, and deadlines", prompt: "Read the open email or appointment and summarize the key points, decisions, and action items with deadlines." },
+      { slug: "reply", title: "Draft reply", description: "Open a concise pre-filled reply draft for review", prompt: "Read this email and open a concise, polite reply draft addressing every question." },
+      { slug: "schedule", title: "Draft follow-up meeting", description: "Turn discussed times and agenda into a calendar invite draft", prompt: "Extract the proposed attendees, subject, and agenda from this email and open a calendar meeting draft." },
+      { slug: "polish-email", title: "Audit & polish draft", description: "Check missing attachments, TODOs, tone, and external recipients", prompt: "Run outlook.draft_audit on my current draft and suggest concrete improvements." },
+    ]) {
+      if (seen.has(builtin.slug)) continue;
+      seen.add(builtin.slug);
+      out.push({ command: `/${builtin.slug}`, skill: null, title: builtin.title, description: builtin.description, prompt: builtin.prompt });
+    }
+  }
   return out;
 }
 
@@ -312,9 +371,26 @@ export function slashAtCaret(text, caret) {
   const raw = String(text ?? "");
   const pos = Number.isInteger(caret) ? caret : raw.length;
   const before = raw.slice(0, pos);
-  const match = /^\/([a-z0-9-]*)$/i.exec(before);
+  const match = /^\/([a-z0-9_-]*)$/i.exec(before);
   if (!match) return null;
   return { start: 0, end: pos, query: match[1].toLowerCase() };
+}
+
+/**
+ * Expand a leading `/command` (bare or followed by free-text arguments) into its full
+ * prompt and optional bundled skill name so `/reconcile Q1 vs Budget` works identically
+ * to `/reconcile`.
+ */
+export function expandSlashInput(rawInput, slashCommands = []) {
+  const trimmed = String(rawInput ?? "").trim();
+  const match = /^(\/[a-z0-9_-]+)(?:\s+([\s\S]+))?$/i.exec(trimmed);
+  if (!match) return { matched: false, command: null, skillName: null, prompt: trimmed, args: "" };
+  const token = match[1].toLowerCase();
+  const args = (match[2] ?? "").trim();
+  const cmd = (slashCommands ?? []).find((c) => String(c.command ?? "").toLowerCase() === token);
+  if (!cmd) return { matched: false, command: null, skillName: null, prompt: trimmed, args: "" };
+  const prompt = args ? `${cmd.prompt}\n\nUser details: ${args}` : cmd.prompt;
+  return { matched: true, command: cmd, skillName: cmd.skill || null, prompt, args };
 }
 
 /** Filter slash commands by query substring. */

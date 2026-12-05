@@ -1173,3 +1173,101 @@ def("excel", "set_table_style", {
   required: ["table"],
   preview: (a) => `Style table ${a.table}${a.style ? ` (${a.style})` : ""}`,
 });
+
+def("excel", "dependency_map", {
+  risk: RISK.READ,
+  requires: { set: "ExcelApi", version: "1.4" },
+  description:
+    "Map cross-sheet formula dependencies across the workbook: returns directed edges (fromSheet → toSheet with reference counts), orphan sheets, mutual cross-sheet cycles, and per-sheet formula totals.",
+  parameters: {},
+  preview: () => "Map workbook cross-sheet formula dependencies",
+});
+
+def("excel", "compare_ranges", {
+  risk: RISK.READ,
+  requires: { set: "ExcelApi", version: "1.4" },
+  description:
+    "Compare two ranges cell-by-cell (e.g. Budget vs Actuals or v1 vs v2): returns changed cell count, value/formula diffs, numeric deltas & percent changes, and total numeric variance.",
+  parameters: {
+    sheet_a: { type: "string", description: "First worksheet name (baseline). Omit for active sheet." },
+    address_a: { type: "string", description: "First range, e.g. 'A1:F20'." },
+    sheet_b: { type: "string", description: "Second worksheet name (comparison). Omit for active sheet." },
+    address_b: { type: "string", description: "Second range. Defaults to address_a." },
+    tolerance: { type: "number", description: "Ignore numeric differences smaller than this threshold. Default 1e-9." },
+  },
+  required: ["address_a"],
+  preview: (a) => `Compare ${a.sheet_a ? `${a.sheet_a}!` : ""}${a.address_a} vs ${a.sheet_b ? `${a.sheet_b}!` : ""}${a.address_b ?? a.address_a}`,
+});
+
+def("excel", "clean_range", {
+  risk: RISK.OVERWRITE,
+  reversible: true,
+  requires: { set: "ExcelApi", version: "1.4" },
+  description:
+    "Clean messy imported data in one pass while preserving all formula cells: trims extra whitespace, optionally coerces text-stored numbers/currency/percentages into true numbers, and normalises text casing.",
+  parameters: {
+    sheet: S.sheet,
+    address: { ...S.address, description: "Range to clean, e.g. 'A2:F200'." },
+    trim: { type: "boolean", description: "Trim leading/trailing and collapsed internal whitespace. Default true." },
+    coerce_numbers: { type: "boolean", description: "Convert text-stored numbers ('$1,234.50', '42%', ' 120 ') to numeric values. Default true." },
+    text_case: { type: "string", enum: ["none", "title", "upper", "lower"], description: "Optional casing transform on text cells. Default 'none'." },
+  },
+  required: ["address"],
+  preview: (a) => `Clean data in ${a.sheet ? `${a.sheet}!` : ""}${a.address}`,
+});
+
+def("excel", "list_filters", {
+  risk: RISK.READ,
+  requires: { set: "ExcelApi", version: "1.9" },
+  description: "Inspect active AutoFilter criteria on a worksheet and its Excel Tables so you know which rows are currently hidden.",
+  parameters: { sheet: S.sheet },
+  preview: (a) => `Inspect active filters${a.sheet ? ` on ${a.sheet}` : ""}`,
+});
+
+def("excel", "convert_to_values", {
+  risk: RISK.OVERWRITE,
+  reversible: true,
+  requires: { set: "ExcelApi", version: "1.4" },
+  description: "Freeze formulas in a range to their current calculated values (Undo restores the original formulas).",
+  parameters: {
+    sheet: S.sheet,
+    address: { ...S.address, description: "Range whose formulas should be frozen to values." },
+  },
+  required: ["address"],
+  preview: (a) => `Convert formulas to values in ${a.sheet ? `${a.sheet}!` : ""}${a.address}`,
+});
+
+def("excel", "set_sheet_visibility", {
+  risk: RISK.STRUCTURAL,
+  reversible: true,
+  requires: { set: "ExcelApi", version: "1.4" },
+  description: "Show, hide, or very-hide a worksheet (`Visible`, `Hidden`, or `VeryHidden`).",
+  parameters: {
+    sheet: { type: "string", description: "Worksheet name." },
+    visibility: { type: "string", enum: ["Visible", "Hidden", "VeryHidden"] },
+  },
+  required: ["sheet", "visibility"],
+  preview: (a) => `Set sheet “${a.sheet}” visibility to ${a.visibility}`,
+});
+
+def("excel", "configure_chart_series", {
+  risk: RISK.OVERWRITE,
+  reversible: false,
+  requires: { set: "ExcelApi", version: "1.7" },
+  description:
+    "Fine-tune a single series on an existing Excel chart: fill/line colour, data labels (value/percentage/category/number format), trendline (Linear, Exponential, Polynomial, MovingAverage, or 'none'), and primary/secondary axis.",
+  parameters: {
+    sheet: S.sheet,
+    chart: { type: "string", description: "Chart name or zero-based index." },
+    series_index: { type: "integer", description: "Zero-based series index. Default 0." },
+    color: { type: "string", description: "Series fill/line colour as #RRGGBB." },
+    show_data_labels: { type: "boolean" },
+    show_percentage: { type: "boolean" },
+    show_category: { type: "boolean" },
+    number_format: { type: "string", description: "Data label number format, e.g. '#,##0' or '0.0%'." },
+    trendline: { type: "string", enum: ["Linear", "Exponential", "Polynomial", "MovingAverage", "none"] },
+    axis_group: { type: "string", enum: ["Primary", "Secondary"] },
+  },
+  required: ["chart"],
+  preview: (a) => `Configure series ${(a.series_index ?? 0) + 1} on chart “${a.chart}”`,
+});

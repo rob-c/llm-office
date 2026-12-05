@@ -13,12 +13,12 @@ on…", or pastes text and asks for a presentation.
 
 ## 1. Learn the template first
 
-1. `ppt.snapshot` — how many slides, what the titles are.
+1. `ppt.snapshot` and `ppt.read_theme` — slide count, titles, and the deck's real theme colours.
 2. `ppt.list_layouts` — the layouts that actually exist in this deck. Never invent a
    layout name.
-3. If the deck already has slides, `ppt.list_shapes` on the one that looks most like
-   what the user wants. A deck with a real template usually has an exemplar worth
-   duplicating.
+3. If the deck already has slides, `ppt.read_slide_geometry` on an exemplar slide so you know
+   its exact title/body zones before duplicating or adding visual layouts (`ppt.add_card_grid`,
+   `ppt.add_process_flow`, `ppt.add_timeline`).
 
 ## 2. Plan before you build
 

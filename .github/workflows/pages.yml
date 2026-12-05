@@ -39,10 +39,10 @@ jobs:
         id: pages
       - name: Build for this Pages URL
         run: npm run build -- --pages "${{ steps.pages.outputs.base_url }}/"
-      # One manifest for all three hosts, with this workflow's URL already in it: it is what a
-      # person sideloads, and what `npm run sideload -- install --url <this url>` renders again.
-      - name: Exactly one manifest in dist/
-        run: test "$(ls dist/*.xml | wc -l)" -eq 1 && test -f dist/manifest.xml
+      # Two manifests: manifest.xml (Excel/Word/PowerPoint) and manifest-outlook.xml (Outlook),
+      # both with this workflow's Pages URL already rendered.
+      - name: Expected manifests in dist/
+        run: test "$(ls dist/*.xml | wc -l)" -eq 2 && test -f dist/manifest.xml && test -f dist/manifest-outlook.xml
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist

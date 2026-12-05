@@ -44,7 +44,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { MANIFEST_FILE, SELF_HOSTED_URL, defaultPagesUrl, manifestId, normalisePagesUrl, renderManifest } from "./manifest.mjs";
+import { MANIFEST_FILE, OUTLOOK_MANIFEST_FILE, SELF_HOSTED_URL, defaultPagesUrl, manifestId, normalisePagesUrl, outlookManifestSource, renderManifest } from "./manifest.mjs";
 
 /** The three Office apps this add-in is for, and where each keeps a sideloaded manifest. */
 export const HOSTS = [
@@ -60,9 +60,10 @@ export const STATE_DIR = ".llm-office";
 /** The Windows key Office reads sideloaded manifests from, per add-in Id. */
 export const REGISTRY_KEY = "HKCU\\Software\\Microsoft\\Office\\16.0\\WEF\\Developer";
 
-const USAGE = `llm-office sideloader — one manifest, Excel + Word + PowerPoint, no network.
+const USAGE = `llm-office sideloader — one manifest, Excel + Word + PowerPoint (+ Outlook), no network.
 
   npm run sideload -- install [--url <url> | --self-hosted] [--hosts excel,word,powerpoint] [--dry-run]
+  npm run sideload -- outlook [--url <url> | --self-hosted] [--dry-run]
   npm run sideload -- status  [--hosts …]
   npm run sideload -- uninstall [--hosts …] [--dry-run]
   npm run sideload -- help
@@ -503,6 +504,46 @@ function commandUninstall({ a, args, home, platform, hostList }) {
   return 0;
 }
 
+function commandOutlook({ a, args, home, fallback }) {
+  const state = readState(home);
+  const source = resolveSource({ args, state, fallback });
+  if (!source) {
+    a.say("outlook needs the address the pane is served from:");
+    a.say("  npm run sideload -- outlook --url https://<user>.github.io/<repo>/");
+    a.say("or, to fetch it from this machine:");
+    a.say("  npm run serve     and then     npm run sideload -- outlook --self-hosted");
+    return 2;
+  }
+  let url;
+  try {
+    url = normalisePagesUrl(source.raw);
+  } catch (error) {
+    a.say(error.message);
+    return 2;
+  }
+  let xml;
+  try {
+    xml = renderManifest({ pagesUrl: url, source: outlookManifestSource() });
+  } catch (error) {
+    a.say(error.message);
+    return 1;
+  }
+  const dir = join(home, STATE_DIR);
+  const path = join(dir, OUTLOOK_MANIFEST_FILE);
+  a.say(`pages url: ${url}${source.how === "--url" ? "" : ` (${source.how})`}`);
+  a.say(`manifest:  ${OUTLOOK_MANIFEST_FILE}, rendered here, ${Buffer.byteLength(xml)} bytes, id ${manifestId(xml)}`);
+  a.say("");
+  a.mkdir(dir);
+  a.write(path, xml);
+  a.say("");
+  a.say("Outlook installs add-ins per mailbox (syncs automatically to Outlook for Mac, Windows, and Web):");
+  a.say("  1. Open https://aka.ms/olksideload in your browser (sign in to your Outlook / Microsoft 365 account).");
+  a.say("  2. Click 'My add-ins' -> 'Custom Addins' -> '+ Add a custom add-in' -> 'Add from file…'");
+  a.say(`  3. Choose ${path} and click Install.`);
+  a.say("  4. Restart Outlook for Mac (or reload Outlook on the web). Click the 'llm-office' button in any email or calendar invite.");
+  return 0;
+}
+
 // ───────────────────────────────────────────────────────────────────────────── main
 
 export function main(argv = process.argv.slice(2), { out = process.stdout, err = process.stderr, env = process.env } = {}) {
@@ -517,7 +558,7 @@ export function main(argv = process.argv.slice(2), { out = process.stdout, err =
     err.write(`${USAGE.split("\n\n")[0]}\n`);
     return 2;
   }
-  if (!["install", "uninstall", "status", "help"].includes(args.command)) {
+  if (!["install", "outlook", "uninstall", "status", "help"].includes(args.command)) {
     err.write(`unknown command ${args.command}\n`);
     err.write(`${USAGE.split("\n\n")[0]}\n`);
     return 2;
@@ -543,6 +584,10 @@ export function main(argv = process.argv.slice(2), { out = process.stdout, err =
     // injected environment only the variable is consulted, never this checkout.
     const fallback = defaultPagesUrl({ env, local: env === process.env });
     return commandInstall({ a, args, home, platform, hostList, fallback });
+  }
+  if (args.command === "outlook") {
+    const fallback = defaultPagesUrl({ env, local: env === process.env });
+    return commandOutlook({ a, args, home, fallback });
   }
   if (args.command === "status") return commandStatus({ a, args, home, platform, hostList });
   return commandUninstall({ a, args, home, platform, hostList });

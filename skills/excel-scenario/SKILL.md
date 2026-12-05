@@ -1,63 +1,37 @@
 ---
 name: excel-scenario
-description: Build base / upside / downside scenarios from an existing model without disturbing it.
+description: Build linked Base / Upside / Downside scenarios from an existing model using dependency discovery, single-source drivers, and side-by-side KPI comparison.
 hosts: [excel]
-keywords: ["scenario", "base case", "upside", "downside", "best case", "worst case", "optimistic", "pessimistic", "what if", "three cases", "cases"]
-version: 1
+keywords: ["scenario", "base case", "upside", "downside", "best case", "worst case", "optimistic", "pessimistic", "what if", "three cases", "scenario comparison"]
+version: 2
 ---
 
 # Building scenarios
 
-Use this when the user asks for "a scenario tab", "sensitivities", "what if we grow
-slower", or "compare three cases".
+Use this when the user asks for "a scenario tab", "compare base upside and downside scenarios", "what if we grow slower", "best case vs worst case", or "build three cases".
 
-## 1. Understand the inputs first
+## 1. Discover true root drivers first
+1. Call `excel.list_sheets`, `excel.list_named_ranges`, and `excel.dependency_map` to identify the real root input drivers and headline outputs automatically instead of guessing.
+2. Read the candidate driver block with `excel.read_range` (including formulas) to verify which cells are independent inputs vs derived cells.
+3. If there are more than four root drivers, confirm with the user which 2–4 drivers to vary before building.
 
-1. `excel.list_sheets` and `excel.list_named_ranges`.
-2. Identify the *drivers*: cells that are blue-font inputs, or the only cells in a
-   block with no formula. Read them: `excel.read_range` with formulas.
-3. Confirm with the user which drivers to vary if there are more than four. Do not
-   guess: varying the wrong input makes the whole exercise useless.
+## 2. Choose the clean architecture
+Offer two shapes, defaulting to **A** for compact models and **B** for multi-block models:
+- **A. Single `Scenarios` sheet with side-by-side columns** (`Driver | Base | Upside | Downside`) plus a KPI Comparison block referencing each case via formulas.
+- **B. Linked model duplicates** (`excel.duplicate_sheet` → `Model (Base)`, `Model (Upside)`, `Model (Downside)`) driven by one single-source `Scenarios` assumptions table. Never duplicate an inputs sheet three times.
 
-## 2. Choose the shape
+## 3. Build in one cohesive changeset
+1. `excel.add_sheet` for `Scenarios` (and `excel.duplicate_sheet` if using shape B).
+2. `excel.write_range` the driver assumptions table (style inputs in blue font `#0000FF` via `excel.format_range`).
+3. Wire formulas with `excel.write_formulas` so every case references the `Scenarios` driver cells (`=Scenarios!C2`) and the summary comparison table pulls outputs via live formulas.
+4. Promote the summary block with `excel.create_table` + `excel.toggle_table_totals` (where additive) + `excel.set_table_style`.
+5. Add a comparison chart (`excel.create_chart` + `excel.configure_chart_series`) showing Base / Upside / Downside side by side.
 
-Offer two, and pick the second unless the user asked for sheets:
-
-**A. One sheet, three columns** — best for few drivers.
-```
-        A            B        C        D
-  1   Driver       Base     Upside   Downside
-  2   Growth       3.0%     4.5%     1.5%
-  3   Churn        8.0%     7.0%     10.0%
-```
-
-**B. Three sheets** — best when the model is large: `excel.duplicate_sheet` of the
-model sheet, renamed `Model (Base)`, `Model (Upside)`, `Model (Downside)`. Never
-duplicate the *inputs* sheet three times: inputs stay single-source.
-
-## 3. Build it
-
-1. `excel.duplicate_sheet` (if shape B) — one action each.
-2. `excel.add_sheet` for a `Scenarios` summary if one does not exist.
-3. `excel.write_range` the driver table.
-4. On each model sheet, `excel.write_formulas` so the driver cells *reference* the
-   scenario table (`=Scenarios!C2`) rather than holding literals.
-5. `excel.create_table` over the scenario data so it can be filtered.
-6. If the user wants a picture: `excel.create_chart` on the output row.
-
-All of this goes into **one changeset** so the user sees the whole plan as a unit.
-
-## 4. Report
-
-- Which drivers were varied and by how much.
-- Where the scenarios live.
-- Which cells now reference the scenario table, cited.
-- The output for each case, with the formula chain behind the number.
+## 4. Verify & report
+1. Run `excel.find_errors` across the new sheets to confirm zero `#REF!`, `#NAME?`, or `#VALUE!` errors.
+2. If vision is available, call `excel.capture_range` on the `Scenarios` summary to confirm clean formatting and zero `###` truncation.
+3. Report: drivers varied, exact cell citations (`[Scenarios!B2:D5]`), formula chain for each headline KPI, and any non-orthogonal driver assumptions (e.g. growth and churn linked).
 
 ## Rules
-
-- Duplicate, never overwrite the user's model.
-- Inputs are single-source: scenarios change *references*, not hardcoded numbers in
-  three places.
-- If a driver is not independent (e.g. growth and churn are linked), say so instead
-  of pretending the axes are orthogonal.
+- Duplicate, never overwrite the user's original model tab.
+- Inputs stay single-source: scenarios change *references*, never duplicated hardcoded numbers.

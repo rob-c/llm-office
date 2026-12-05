@@ -26,7 +26,17 @@ import { gridDiff, gridWarning, wordDiff } from "../core/diff.js";
 import { createDocumentState, externalChangeNote, interruptionNote } from "../core/document-state.js";
 import { createNetworkGuard } from "../core/guard.js";
 import {
+  createDocumentMetadataStore,
+  createLocalHistoryStore,
+  deriveTitle,
+  exportHistoryJson,
+  formatChangelogMarkdown,
+  importHistoryJson,
+  makeConversationId,
+} from "../core/history.js";
+import {
   completeQuery,
+  expandSlashInput,
   filterSlashCommands,
   nextWordOf,
   parseNextSteps,
@@ -39,6 +49,7 @@ import { MODES, modeSummary } from "../core/policy.js";
 import { describePreflight, preflight } from "../core/preflight.js";
 import { presentChanges } from "../core/present.js";
 import { buildSystemPrompt } from "../core/prompt.js";
+import { selectAutoSkill } from "../core/skillsRouter.js";
 import { makeRestorePoint } from "../core/restore.js";
 import { restoreToPoint } from "../core/restore-flow.js";
 import {
@@ -46,10 +57,14 @@ import {
   DEFAULTS,
   applyProfile,
   clearSettings,
+  deleteCustomSkill,
   deleteProfile,
+  exportConfig,
+  importConfig,
   loadSettings,
   originOf,
   saveSettings,
+  upsertCustomSkill,
   upsertProfile,
   validate,
 } from "../core/settings.js";
@@ -123,7 +138,22 @@ const state = {
   dragOver: false,
   officeReady: false,
   after: [],
+  // Encrypted conversation history & changelog state (IndexedDB + opt-in hidden Office file metadata)
+  conversationId: makeConversationId(),
+  conversationCreatedAt: new Date().toISOString(),
+  docId: "local",
+  historyFilter: "doc", // "doc" | "all"
+  savedHistory: [],
+  saveToFile: false,
+  fileMetaPresent: false,
+  fileMetaLocked: false,
+  filePassphrase: "",
+  historyNotice: "",
+  historyError: "",
 };
+
+const historyStore = createLocalHistoryStore();
+const docMetaStore = createDocumentMetadataStore();
 
 let selectionTimer = null;
 
@@ -154,6 +184,62 @@ const root = () => document.getElementById("app");
 function scrollToEnd() {
   const transcript = document.getElementById("transcript");
   if (transcript) transcript.scrollTop = transcript.scrollHeight;
+}
+
+function refreshSlashCommands() {
+  state.slashCommands = slashCommandsFor(state.hostKind, state.skills, state.settings.customSkills ?? []);
+}
+
+async function copyTextSafe(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch { /* fall through */ }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+
+function handoffTargetsFor(host) {
+  if (host === "excel") {
+    return [
+      { id: "word", label: "→ Word", prompt: "From Excel (llm-office handoff) — Turn these findings, numbers, and tables into a formatted Word executive report with clear headings and styled tables:" },
+      { id: "powerpoint", label: "→ PPT", prompt: "From Excel (llm-office handoff) — Turn these findings and KPIs into a crisp PowerPoint executive deck with KPI callout cards and speaker notes:" },
+      { id: "outlook", label: "→ Email", prompt: "From Excel (llm-office handoff) — Draft a concise executive update email summarizing these numbers and recommended actions:" },
+    ];
+  }
+  if (host === "word") {
+    return [
+      { id: "powerpoint", label: "→ PPT", prompt: "From Word (llm-office handoff) — Turn this document summary into a clean slide-by-slide PowerPoint presentation with speaker notes:" },
+      { id: "outlook", label: "→ Email", prompt: "From Word (llm-office handoff) — Draft a concise email summarizing these key points and next steps:" },
+    ];
+  }
+  if (host === "powerpoint") {
+    return [
+      { id: "word", label: "→ Word", prompt: "From PowerPoint (llm-office handoff) — Expand this deck summary into a structured Word narrative memo with clear sections:" },
+      { id: "outlook", label: "→ Email", prompt: "From PowerPoint (llm-office handoff) — Draft a concise email sharing this presentation's key takeaways and action items:" },
+    ];
+  }
+  if (host === "outlook") {
+    return [
+      { id: "word", label: "→ Word", prompt: "From Outlook (llm-office handoff) — Turn this email/meeting summary into a structured Word document:" },
+      { id: "powerpoint", label: "→ PPT", prompt: "From Outlook (llm-office handoff) — Turn these discussion points and decisions into a PowerPoint summary slide:" },
+      { id: "excel", label: "→ Excel", prompt: "From Outlook (llm-office handoff) — Extract the action items, owners, and numbers below into a clean Excel tracking table:" },
+    ];
+  }
+  return [];
 }
 
 function currentOrigin() {
@@ -447,6 +533,7 @@ async function refreshDocumentHints() {
     state.insights = [];
   }
   await refreshLiveSelection();
+  if (!state.slashCommands.length && state.settings.customSkills?.length) refreshSlashCommands();
   refreshNextQueries();
 }
 
@@ -590,6 +677,28 @@ function headerEl() {
         )
       : null;
 
+  const historyButton = h(
+    "button",
+    {
+      type: "button",
+      class: `icon-button history-btn${state.view === "history" ? " on" : ""}${state.fileMetaPresent ? " has-file-meta" : ""}`,
+      title: state.fileMetaPresent
+        ? "Conversation history & changelog (hidden file metadata active on this document)"
+        : "Conversation history & changelog (encrypted on-device)",
+      onclick: () => {
+        state.profileMenuOpen = false;
+        if (state.view === "history") show("chat");
+        else {
+          state.historyNotice = "";
+          state.historyError = "";
+          refreshSavedHistory().then(() => render());
+          show("history");
+        }
+      },
+    },
+    state.savedHistory.length ? `↺ ${state.savedHistory.length}` : "↺",
+  );
+
   return h(
     "header",
     { class: "topbar" },
@@ -603,6 +712,7 @@ function headerEl() {
     h(
       "nav",
       { class: "topbar-actions" },
+      historyButton,
       shieldButton,
       h(
         "button",
@@ -634,7 +744,14 @@ function render() {
   app.dataset.view = state.view;
   app.dataset.host = state.hostKind || "generic";
   const header = headerEl();
-  const body = state.view === "settings" ? settingsView() : state.view === "network" ? networkView() : chatView();
+  const body =
+    state.view === "settings"
+      ? settingsView()
+      : state.view === "network"
+        ? networkView()
+        : state.view === "history"
+          ? historyView()
+          : chatView();
   app.replaceChildren(header, body);
 
   if (savedDraft && state.view === "chat") {
@@ -793,6 +910,321 @@ function settingsView() {
     ),
   );
 
+  let includeSecrets = true;
+  let pasteOpen = false;
+  const syncStatus = h("div", { class: "sync-status" });
+  const pasteBox = h("textarea", {
+    class: "sync-paste-box",
+    rows: "4",
+    placeholder: "Paste llm-office config JSON here…",
+    spellcheck: "false",
+  });
+  const pasteWrap = h(
+    "div",
+    { class: "sync-paste-wrap", hidden: true },
+    pasteBox,
+    h(
+      "div",
+      { class: "row end" },
+      h(
+        "button",
+        {
+          type: "button",
+          class: "secondary",
+          onclick: () => {
+            pasteOpen = false;
+            pasteWrap.hidden = true;
+          },
+        },
+        "Close",
+      ),
+      h(
+        "button",
+        {
+          type: "button",
+          class: "primary",
+          onclick: () => applyImported(pasteBox.value),
+        },
+        "Apply JSON",
+      ),
+    ),
+  );
+  const fileInput = h("input", {
+    type: "file",
+    accept: ".json,application/json",
+    hidden: true,
+    onchange: async (event) => {
+      const file = event.target.files?.[0];
+      event.target.value = "";
+      if (!file) return;
+      try {
+        applyImported(await file.text());
+      } catch (err) {
+        syncStatus.replaceChildren(h("p", { class: "field-error" }, err?.message ?? "Could not read config file."));
+      }
+    },
+  });
+
+  function applyImported(raw) {
+    try {
+      const merged = importConfig(raw, state.settings);
+      const written = saveSettings(globalThis.localStorage, merged);
+      state.settings = written.settings;
+      refreshSlashCommands();
+      syncDefaultMode();
+      connect();
+      render();
+      const note = document.querySelector(".sync-status");
+      if (note) {
+        const count = written.settings.profiles.length;
+        const summary = `${written.settings.model || "server"}${count ? ` + ${count} profile${count === 1 ? "" : "s"}` : ""}`;
+        note.replaceChildren(h("p", { class: "field-hint sync-ok" }, `Loaded shared config (${summary}) and saved.`));
+      }
+    } catch (err) {
+      syncStatus.replaceChildren(h("p", { class: "field-error" }, err?.message ?? String(err)));
+    }
+  }
+
+  async function copyConfig() {
+    const json = exportConfig(draft, { includeSecrets });
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(json);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = json;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.append(ta);
+        ta.select();
+        copied = document.execCommand("copy");
+        ta.remove();
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      syncStatus.replaceChildren(
+        h("p", { class: "field-hint sync-ok" }, includeSecrets ? "Config copied — paste in Word, Excel, or PowerPoint." : "Config copied (API keys omitted)."),
+      );
+    } else {
+      pasteBox.value = json;
+      pasteOpen = true;
+      pasteWrap.hidden = false;
+      pasteBox.focus();
+      pasteBox.select();
+      syncStatus.replaceChildren(h("p", { class: "field-hint" }, "Clipboard write was blocked — press ⌘C / Ctrl+C to copy the JSON below."));
+    }
+  }
+
+  async function pasteConfig() {
+    try {
+      if (navigator.clipboard?.readText) {
+        const text = await navigator.clipboard.readText();
+        if (text && text.trim()) {
+          applyImported(text);
+          return;
+        }
+      }
+    } catch {
+      /* WKWebView may block direct clipboard reads — fall through to inline paste box */
+    }
+    pasteOpen = !pasteOpen;
+    pasteWrap.hidden = !pasteOpen;
+    if (pasteOpen) {
+      pasteBox.value = "";
+      pasteBox.focus();
+      syncStatus.replaceChildren(h("p", { class: "field-hint" }, "Paste the copied config JSON below and click Apply JSON."));
+    }
+  }
+
+  function downloadConfig() {
+    const json = exportConfig(draft, { includeSecrets });
+    try {
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "llm-office-config.json";
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      syncStatus.replaceChildren(h("p", { class: "field-hint sync-ok" }, "Exported llm-office-config.json."));
+    } catch {
+      pasteBox.value = json;
+      pasteOpen = true;
+      pasteWrap.hidden = false;
+      syncStatus.replaceChildren(h("p", { class: "field-hint" }, "Download unavailable here — copy the JSON below."));
+    }
+  }
+
+  const sharedConfigCard = h(
+    "div",
+    {
+      class: "card sync-card",
+      ondragover: (e) => {
+        e.preventDefault();
+        e.currentTarget.classList.add("drag-over");
+      },
+      ondragleave: (e) => e.currentTarget.classList.remove("drag-over"),
+      ondrop: async (e) => {
+        e.preventDefault();
+        e.currentTarget.classList.remove("drag-over");
+        const file = e.dataTransfer?.files?.[0];
+        if (!file) return;
+        try {
+          applyImported(await file.text());
+        } catch (err) {
+          syncStatus.replaceChildren(h("p", { class: "field-error" }, err?.message ?? "Could not read dropped file."));
+        }
+      },
+    },
+    h("div", { class: "field-label" }, "Shared config across Excel, Word & PowerPoint"),
+    h(
+      "p",
+      { class: "field-hint" },
+      "Office apps sandbox local storage separately on macOS. Copy/paste or export one config file here, or run ",
+      h("code", {}, "npm run config -- sync"),
+      " to sync ~/.llm-office/config.json across all three apps at once.",
+    ),
+    h(
+      "div",
+      { class: "sync-actions" },
+      h("button", { type: "button", class: "secondary", onclick: () => copyConfig() }, "Copy config"),
+      h("button", { type: "button", class: "secondary", onclick: () => pasteConfig() }, "Paste config"),
+      h("button", { type: "button", class: "secondary", onclick: () => downloadConfig() }, "Export JSON"),
+      h("button", { type: "button", class: "secondary", onclick: () => fileInput.click() }, "Import JSON"),
+    ),
+    h(
+      "label",
+      { class: "field checkbox sync-secret-toggle" },
+      h("input", {
+        type: "checkbox",
+        checked: includeSecrets,
+        onchange: (e) => {
+          includeSecrets = e.target.checked;
+        },
+      }),
+      h("span", {}, "Include API keys & passwords when copying or exporting"),
+    ),
+    fileInput,
+    pasteWrap,
+    syncStatus,
+  );
+
+  let skillCmd = "";
+  let skillHost = "all";
+  let skillPrompt = "";
+  const skillStatus = h("div", { class: "skill-status" });
+  const customSkills = state.settings.customSkills ?? [];
+  const customSkillsCard = h(
+    "div",
+    { class: "card skills-card" },
+    h("div", { class: "field-label" }, "Custom / slash skills (synced across all Office apps)"),
+    customSkills.length
+      ? h(
+          "div",
+          { class: "profile-chips" },
+          ...customSkills.map((sk) =>
+            h(
+              "span",
+              { class: "profile-chip", title: sk.prompt },
+              h(
+                "span",
+                { class: "skill-chip-label" },
+                `/${sk.command}`,
+                sk.hosts.length ? h("span", { class: "muted" }, ` · ${sk.hosts.join(",")}`) : null,
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "profile-chip-del",
+                  title: `Delete /${sk.command}`,
+                  onclick: () => {
+                    const next = deleteCustomSkill(state.settings, sk.id);
+                    const written = saveSettings(globalThis.localStorage, next);
+                    state.settings = written.settings;
+                    refreshSlashCommands();
+                    render();
+                  },
+                },
+                "×",
+              ),
+            ),
+          ),
+        )
+      : h("p", { class: "field-hint" }, "Define reusable /commands (e.g. /house-style, /board-brief) that appear in the slash palette and Tab-completion."),
+    h(
+      "div",
+      { class: "row" },
+      h("input", {
+        type: "text",
+        placeholder: "/command (e.g. house-style)",
+        oninput: (e) => {
+          skillCmd = e.target.value;
+        },
+      }),
+      h(
+        "select",
+        {
+          onchange: (e) => {
+            skillHost = e.target.value;
+          },
+        },
+        h("option", { value: "all" }, "All apps"),
+        h("option", { value: "excel" }, "Excel"),
+        h("option", { value: "word" }, "Word"),
+        h("option", { value: "powerpoint" }, "PowerPoint"),
+        h("option", { value: "outlook" }, "Outlook"),
+      ),
+    ),
+    h("textarea", {
+      class: "sync-paste-box",
+      rows: "2",
+      placeholder: "Reusable instructions for this /command…",
+      oninput: (e) => {
+        skillPrompt = e.target.value;
+      },
+    }),
+    h(
+      "div",
+      { class: "row end" },
+      h(
+        "button",
+        {
+          type: "button",
+          class: "secondary",
+          onclick: () => {
+            if (!skillCmd.trim() || !skillPrompt.trim()) {
+              skillStatus.replaceChildren(h("p", { class: "field-error" }, "Enter both a /command name and prompt instructions."));
+              return;
+            }
+            const next = upsertCustomSkill(state.settings, {
+              command: skillCmd,
+              hosts: skillHost === "all" ? [] : [skillHost],
+              prompt: skillPrompt,
+            });
+            const written = saveSettings(globalThis.localStorage, next);
+            state.settings = written.settings;
+            refreshSlashCommands();
+            render();
+          },
+        },
+        "Add / skill",
+      ),
+    ),
+    skillStatus,
+  );
+
   const form = h(
     "form",
     {
@@ -809,6 +1241,8 @@ function settingsView() {
       "Kept in this browser's local storage under one key on this machine, and sent nowhere except the base URL below.",
     ),
     profilesCard,
+    sharedConfigCard,
+    customSkillsCard,
     field("baseUrl", "Base URL", { placeholder: "scheme://host:port/path" }, "Full base URL up to (not including) /chat/completions. Ollama, LM Studio, and vLLM use /v1."),
     h(
       "label",
@@ -1940,19 +2374,38 @@ function assistantBubble(item, index) {
         class: "msg-action",
         title: "Copy response",
         onclick: async () => {
-          try {
-            await navigator.clipboard?.writeText?.(item.text);
+          if (await copyTextSafe(item.text)) {
             copyBtn.textContent = "Copied ✓";
             setTimeout(() => {
               copyBtn.textContent = "Copy";
             }, 1400);
-          } catch {
-            /* clipboard unavailable */
           }
         },
       },
       "Copy",
     );
+    const handoffs = handoffTargetsFor(state.hostKind).map((target) => {
+      const btn = h(
+        "button",
+        {
+          type: "button",
+          class: "msg-action handoff",
+          title: `Copy formatted cross-app handoff prompt for ${target.label.replace(/^→\s*/, "")}`,
+          onclick: async () => {
+            const payload = `${target.prompt}\n\n${item.text}`;
+            if (await copyTextSafe(payload)) {
+              const prev = btn.textContent;
+              btn.textContent = `Copied ${target.label} ✓`;
+              setTimeout(() => {
+                btn.textContent = prev;
+              }, 1600);
+            }
+          },
+        },
+        target.label,
+      );
+      return btn;
+    });
     node.append(
       h(
         "div",
@@ -1970,6 +2423,7 @@ function assistantBubble(item, index) {
               "Retry",
             )
           : null,
+        ...handoffs,
       ),
     );
   }
@@ -2147,10 +2601,81 @@ function stop() {
   }
 }
 
+function currentConversationRecord() {
+  return {
+    id: state.conversationId,
+    title: deriveTitle(state.transcript),
+    host: state.hostKind || "generic",
+    docId: state.docId || "local",
+    createdAt: state.conversationCreatedAt,
+    updatedAt: new Date().toISOString(),
+    mode: state.mode,
+    transcript: state.transcript,
+    messages: state.messages,
+    journal: state.journal,
+    restorePoints: state.restorePoints,
+  };
+}
+
+async function refreshSavedHistory() {
+  try {
+    state.savedHistory = await historyStore.list({ limit: 60 });
+  } catch {
+    state.savedHistory = [];
+  }
+}
+
+async function persistConversation() {
+  if (!state.transcript.length && !state.journal.length) return;
+  const record = currentConversationRecord();
+  try {
+    await historyStore.save(record);
+    await refreshSavedHistory();
+  } catch {
+    /* non-fatal: keep in-memory conversation intact */
+  }
+  if (state.saveToFile && docMetaStore.isSupported()) {
+    try {
+      const saved = await docMetaStore.save(record, { passphrase: state.filePassphrase });
+      state.fileMetaPresent = true;
+      state.fileMetaLocked = Boolean(saved.locked);
+    } catch (err) {
+      state.historyError = `Could not save hidden file metadata: ${err?.message ?? err}`;
+    }
+  }
+}
+
+function loadConversationIntoState(record, { fromFile = false } = {}) {
+  state.conversationId = record.id || makeConversationId();
+  state.conversationCreatedAt = record.createdAt || new Date().toISOString();
+  state.transcript = Array.isArray(record.transcript) ? record.transcript : [];
+  state.messages = Array.isArray(record.messages) ? record.messages : [];
+  state.journal = Array.isArray(record.journal) ? record.journal : [];
+  state.restorePoints = Array.isArray(record.restorePoints) ? record.restorePoints : [];
+  state.changeset = new Changeset({ documentVersion: state.adapter?.version?.() ?? 0 });
+  state.unselectedChanges.clear();
+  state.beforeCache.clear();
+  state.liveBubbleNode = null;
+  state.liveEntry = null;
+  state.deleteConfirmText = "";
+  state.pendingAsk = null;
+  state.attachments = [];
+  state.lastModelSuggestions = [];
+  state.lastTurnActions = [];
+  state.timelineOpen = false;
+  if (fromFile) state.saveToFile = true;
+  if (!state.slashCommands.length && state.settings.customSkills?.length) refreshSlashCommands();
+  refreshNextQueries();
+}
+
 function newChat() {
+  state.conversationId = makeConversationId();
+  state.conversationCreatedAt = new Date().toISOString();
   state.transcript = [];
   state.messages = [];
-  state.changeset = new Changeset();
+  state.journal = [];
+  state.restorePoints = [];
+  state.changeset = new Changeset({ documentVersion: state.adapter?.version?.() ?? 0 });
   state.unselectedChanges.clear();
   state.beforeCache.clear();
   state.liveBubbleNode = null;
@@ -2162,6 +2687,7 @@ function newChat() {
   state.lastTurnActions = [];
   state.lastUserPrompt = "";
   state.timelineOpen = false;
+  if (!state.slashCommands.length && state.settings.customSkills?.length) refreshSlashCommands();
   refreshNextQueries();
   render();
 }
@@ -2237,7 +2763,9 @@ async function applyPending(selectedIds = null) {
       ? `Applied ${res.applied.length}, failed ${res.failed.length}: ${res.failed.map((f) => `${f.verb}: ${f.error?.message}`).join("; ")}`
       : `Applied ${res.applied.length} change${res.applied.length === 1 ? "" : "s"}.`;
     state.transcript.push({ kind: "assistant", text: summary, thinking: "", steps: [] });
-    refreshNextQueries();
+    if (!state.slashCommands.length && state.settings.customSkills?.length) refreshSlashCommands();
+  refreshNextQueries();
+    persistConversation().catch(() => {});
   } catch (error) {
     state.transcript.push({ kind: "warning", text: `Could not apply changes: ${error?.message ?? error}` });
   } finally {
@@ -2252,6 +2780,7 @@ function discardPending() {
   state.beforeCache.clear();
   state.deleteConfirmText = "";
   state.transcript.push({ kind: "assistant", text: "Discarded pending changes.", thinking: "", steps: [] });
+  if (!state.slashCommands.length && state.settings.customSkills?.length) refreshSlashCommands();
   refreshNextQueries();
   render();
 }
@@ -2278,6 +2807,7 @@ async function runUndo(kind, changeId = null) {
       if (state.docState) await state.docState.sync().catch(() => {});
       refreshDocumentHints().catch(() => {});
       state.transcript.push({ kind: "assistant", text: describeUndo(plan).replace(/\?$/, " — done."), thinking: "", steps: [] });
+      persistConversation().catch(() => {});
     } else {
       state.transcript.push({ kind: "warning", text: `Undo partially failed: ${res.failed.map((f) => f.error?.message ?? f.verb).join("; ")}` });
     }
@@ -2309,6 +2839,7 @@ async function runRedo(changeId) {
       if (state.docState) await state.docState.sync().catch(() => {});
       refreshDocumentHints().catch(() => {});
       state.transcript.push({ kind: "assistant", text: `Redid “${plan.entries[0]?.preview ?? "change"}”.`, thinking: "", steps: [] });
+      persistConversation().catch(() => {});
     } else {
       state.transcript.push({ kind: "warning", text: `Redo failed: ${res.failed.map((f) => f.error?.message ?? f.verb).join("; ")}` });
     }
@@ -2347,6 +2878,7 @@ async function rewindToIndex(index) {
     }
     state.timelineOpen = false;
     state.transcript.push({ kind: res.ok ? "assistant" : "warning", text: res.message, thinking: "", steps: [] });
+    persistConversation().catch(() => {});
   } finally {
     state.applying = false;
     render();
@@ -2368,12 +2900,9 @@ async function send() {
   const rawInput = String(input?.value ?? "").trim();
   if (!rawInput) return;
 
-  // Expand a bare slash command like "/audit" into its skill prompt on Enter.
-  let text = rawInput;
-  if (rawInput.startsWith("/") && !rawInput.includes(" ")) {
-    const cmd = filterSlashCommands(state.slashCommands, rawInput.slice(1), 1)[0];
-    if (cmd && cmd.command.toLowerCase() === rawInput.toLowerCase()) text = cmd.prompt;
-  }
+  // Expand a leading `/command` (bare or followed by free-text arguments) into its skill prompt.
+  const slashExpanded = expandSlashInput(rawInput, state.slashCommands);
+  const text = slashExpanded.prompt;
 
   const check = validate(state.settings);
   if (!check.ok) {
@@ -2452,12 +2981,36 @@ async function send() {
     }
     const extraContext = extraParts.filter(Boolean).join("\n\n");
 
+    let activeSkill = null;
+    let recommendedSkills = [];
+    if (useOfficeTools && state.skills.length) {
+      if (slashExpanded.skillName) {
+        const explicit = state.skills.find((s) => s.name === slashExpanded.skillName);
+        if (explicit?.body) activeSkill = explicit;
+      } else if (!slashExpanded.matched) {
+        const routed = selectAutoSkill({ request: text, host: state.hostKind, skills: state.skills });
+        activeSkill = routed.activeSkill;
+        recommendedSkills = routed.recommended;
+      }
+    }
+    if (activeSkill) {
+      entry.steps.push({
+        name: "meta.skills_load",
+        args: { name: activeSkill.name },
+        ok: true,
+        ms: 0,
+      });
+      bubble.afterTool("meta.skills_load", true, entry.steps.length);
+    }
+
     const systemPrompt = useOfficeTools
       ? buildSystemPrompt({
           host: state.hostKind,
           mode,
           snapshot,
           skills: state.skills,
+          activeSkill,
+          recommendedSkills,
           extra: extraContext,
         })
       : "";
@@ -2661,9 +3214,385 @@ async function send() {
     if (state.docState && appliedThisTurn > 0) await state.docState.sync().catch(() => {});
     if (appliedThisTurn > 0) refreshDocumentHints().catch(() => {});
     else refreshLiveSelection().catch(() => {});
-    refreshNextQueries();
+    if (!state.slashCommands.length && state.settings.customSkills?.length) refreshSlashCommands();
+  refreshNextQueries();
+    persistConversation().catch(() => {});
     if (state.view === "chat") render();
   }
+}
+
+// ───────────────────────────────────────────────────────────────────── history & changelog
+
+function formatShortTime(iso) {
+  if (!iso) return "";
+  try {
+    const d = new Date(iso);
+    return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  } catch {
+    return String(iso).slice(0, 16);
+  }
+}
+
+function historyView() {
+  const docSupported = docMetaStore.isSupported();
+  const visible =
+    state.historyFilter === "doc"
+      ? state.savedHistory.filter((item) => item.docId === state.docId)
+      : state.savedHistory;
+
+  const fileInput = h("input", {
+    type: "file",
+    accept: ".json,application/json",
+    hidden: true,
+    onchange: async (event) => {
+      const file = event.target.files?.[0];
+      event.target.value = "";
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const rec = await importHistoryJson(text, { passphrase: state.filePassphrase });
+        loadConversationIntoState(rec);
+        await historyStore.save(rec);
+        await refreshSavedHistory();
+        state.historyError = "";
+        state.historyNotice = `Loaded “${rec.title}” (${rec.journal.length} edit${rec.journal.length === 1 ? "" : "s"}).`;
+        show("chat");
+      } catch (err) {
+        state.historyNotice = "";
+        state.historyError =
+          err?.code === "PASSPHRASE_REQUIRED"
+            ? "That archive is locked — enter its passphrase below, then click Import again."
+            : err?.message ?? String(err);
+        render();
+      }
+    },
+  });
+
+  async function downloadArchive(record) {
+    try {
+      const json = await exportHistoryJson(record, { passphrase: state.filePassphrase });
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${record.id}.json`;
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      state.historyError = "";
+      state.historyNotice = state.filePassphrase
+        ? `Exported passphrase-encrypted ${record.id}.json (AES-256-GCM).`
+        : `Exported encrypted ${record.id}.json (AES-256-GCM).`;
+      render();
+    } catch (err) {
+      state.historyError = err?.message ?? "Could not export conversation archive.";
+      render();
+    }
+  }
+
+  async function copyChangelog() {
+    const md = formatChangelogMarkdown(currentConversationRecord());
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(md);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = md;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.append(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      state.historyError = "";
+      state.historyNotice = "Copied Markdown changelog to clipboard.";
+    } catch {
+      state.historyError = "Clipboard copy was blocked in this WebView.";
+    }
+    render();
+  }
+
+  const fileMetaCard = docSupported
+    ? h(
+        "div",
+        { class: "card history-card" },
+        h("div", { class: "field-label" }, "Hidden Office file metadata (opt-in)"),
+        h(
+          "p",
+          { class: "field-hint" },
+          "Stores an AES-256-GCM encrypted snapshot inside Office.context.document.settings (invisible in sheets, pages, slides, and printouts). Off by default so emailing this file never shares chat history unless you opt in.",
+        ),
+        h(
+          "label",
+          { class: "field checkbox" },
+          h("input", {
+            type: "checkbox",
+            checked: state.saveToFile,
+            onchange: async (e) => {
+              state.saveToFile = e.target.checked;
+              state.historyError = "";
+              if (state.saveToFile && (state.transcript.length || state.journal.length)) {
+                await persistConversation();
+                state.historyNotice = state.filePassphrase
+                  ? "Saved passphrase-locked history into hidden file metadata."
+                  : "Saved encrypted history into hidden file metadata.";
+              }
+              render();
+            },
+          }),
+          h("span", {}, "Save this conversation & changelog in hidden file metadata"),
+        ),
+        state.fileMetaPresent
+          ? h(
+              "div",
+              { class: "sync-actions" },
+              state.fileMetaLocked
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "primary",
+                      onclick: async () => {
+                        try {
+                          const rec = await docMetaStore.load({ passphrase: state.filePassphrase });
+                          if (rec) {
+                            loadConversationIntoState(rec, { fromFile: true });
+                            state.fileMetaLocked = false;
+                            state.historyError = "";
+                            state.historyNotice = `Unlocked “${rec.title}” from hidden file metadata.`;
+                            show("chat");
+                          }
+                        } catch (err) {
+                          state.historyError = err?.message ?? "Could not unlock hidden file metadata.";
+                          render();
+                        }
+                      },
+                    },
+                    "Unlock from file",
+                  )
+                : null,
+              h(
+                "button",
+                {
+                  type: "button",
+                  class: "danger",
+                  onclick: async () => {
+                    try {
+                      await docMetaStore.scrub();
+                      state.saveToFile = false;
+                      state.fileMetaPresent = false;
+                      state.fileMetaLocked = false;
+                      state.historyError = "";
+                      state.historyNotice = "Scrubbed hidden history & changelog from this Office file.";
+                    } catch (err) {
+                      state.historyError = err?.message ?? "Could not scrub file metadata.";
+                    }
+                    render();
+                  },
+                },
+                "Scrub from file",
+              ),
+            )
+          : null,
+      )
+    : null;
+
+  return h(
+    "main",
+    { class: "pane history-pane" },
+    h(
+      "div",
+      { class: "row history-head" },
+      h("h2", {}, "History & Changelog"),
+      h("button", { type: "button", class: "secondary", onclick: () => show("chat") }, "Back to chat"),
+    ),
+    h(
+      "p",
+      { class: "lede" },
+      "Encrypted at rest with built-in Web Crypto AES-256-GCM (zero external libraries) so Spotlight and disk indexers cannot index your chats. Use ",
+      h("code", {}, "npm run history"),
+      " to manage ~/.llm-office/history/.",
+    ),
+    state.historyNotice ? h("p", { class: "field-hint sync-ok" }, state.historyNotice) : null,
+    state.historyError ? h("p", { class: "field-error" }, state.historyError) : null,
+    h(
+      "div",
+      { class: "card history-card" },
+      h("div", { class: "field-label" }, "Active conversation & archive transfer"),
+      h(
+        "p",
+        { class: "field-hint" },
+        `${state.transcript.filter((t) => t.kind === "user").length} turns · ${state.journal.length} edit${state.journal.length === 1 ? "" : "s"} in changelog`,
+      ),
+      h(
+        "label",
+        { class: "field" },
+        h("span", { class: "field-label" }, "Optional passphrase (for exports & hidden file metadata)"),
+        h("input", {
+          type: "password",
+          value: state.filePassphrase,
+          placeholder: "Leave blank for automatic anti-indexing AES-256-GCM",
+          autocomplete: "off",
+          oninput: (e) => {
+            state.filePassphrase = e.target.value;
+          },
+        }),
+      ),
+      h(
+        "div",
+        { class: "sync-actions" },
+        h(
+          "button",
+          {
+            type: "button",
+            class: "secondary",
+            disabled: !state.transcript.length && !state.journal.length,
+            onclick: () => downloadArchive(currentConversationRecord()),
+          },
+          "Export encrypted JSON",
+        ),
+        h("button", { type: "button", class: "secondary", onclick: () => fileInput.click() }, "Import JSON"),
+        h(
+          "button",
+          {
+            type: "button",
+            class: "secondary",
+            disabled: !state.transcript.length && !state.journal.length,
+            onclick: () => copyChangelog(),
+          },
+          "Copy changelog",
+        ),
+      ),
+      fileInput,
+    ),
+    fileMetaCard,
+    h(
+      "div",
+      { class: "card history-card" },
+      h(
+        "div",
+        { class: "row history-filter-row" },
+        h("span", { class: "field-label" }, "Saved on this device"),
+        h(
+          "div",
+          { class: "segmented" },
+          h(
+            "button",
+            {
+              type: "button",
+              class: state.historyFilter === "doc" ? "on" : "",
+              onclick: () => {
+                state.historyFilter = "doc";
+                render();
+              },
+            },
+            "This file",
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              class: state.historyFilter === "all" ? "on" : "",
+              onclick: () => {
+                state.historyFilter = "all";
+                render();
+              },
+            },
+            `All (${state.savedHistory.length})`,
+          ),
+        ),
+      ),
+      visible.length
+        ? h(
+            "div",
+            { class: "history-list" },
+            ...visible.map((item) =>
+              h(
+                "div",
+                { class: `history-item${item.id === state.conversationId ? " active" : ""}` },
+                h(
+                  "div",
+                  { class: "history-item-main" },
+                  h("div", { class: "history-item-title" }, item.title),
+                  h(
+                    "div",
+                    { class: "history-item-meta" },
+                    `${item.host} · ${formatShortTime(item.updatedAt)} · ${item.turns}t · ${item.changes} edit${item.changes === 1 ? "" : "s"}`,
+                  ),
+                ),
+                h(
+                  "div",
+                  { class: "history-item-actions" },
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "secondary",
+                      disabled: state.streaming,
+                      onclick: async () => {
+                        const rec = await historyStore.load(item.id);
+                        if (!rec) return;
+                        loadConversationIntoState(rec);
+                        show("chat");
+                      },
+                    },
+                    "Open",
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "secondary",
+                      onclick: async () => {
+                        const rec = await historyStore.load(item.id);
+                        if (rec) await downloadArchive(rec);
+                      },
+                    },
+                    "Export",
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "secondary",
+                      title: "Delete saved conversation",
+                      onclick: async () => {
+                        await historyStore.remove(item.id);
+                        await refreshSavedHistory();
+                        render();
+                      },
+                    },
+                    "×",
+                  ),
+                ),
+              ),
+            ),
+          )
+        : h("p", { class: "field-hint" }, "No saved conversations yet. Chats and changelogs save automatically after each turn."),
+    ),
+    state.journal.length
+      ? h(
+          "div",
+          { class: "card history-card" },
+          h("div", { class: "field-label" }, `Active changelog (${state.journal.length})`),
+          h(
+            "ul",
+            { class: "history-changelog" },
+            ...state.journal.map((j) =>
+              h(
+                "li",
+                { class: j.reverted ? "reverted" : "" },
+                h("span", { class: "mono" }, `${formatShortTime(j.at)} `),
+                h("strong", {}, j.verb),
+                ` — ${j.preview}${j.reverted ? " (reverted)" : ""}`,
+              ),
+            ),
+          ),
+        )
+      : null,
+  );
 }
 
 // ───────────────────────────────────────────────────────────────────── the network
@@ -2751,13 +3680,14 @@ async function boot() {
       };
       const gated = gateVerbs(VERBS, { isSetSupported });
       const caps = typeof state.adapter.capabilities === "function" ? await state.adapter.capabilities().catch(() => null) : null;
+      if (caps?.documentId) state.docId = caps.documentId;
       const unavailable = new Set([
         ...Object.keys(state.adapter.unavailable ?? {}),
         ...Object.keys(caps?.unavailable ?? {}),
       ]);
       state.supportedVerbs = gated.supported.filter((name) => !unavailable.has(name) && !VERBS[name]?.gated);
       state.skills = installedSkillsFor(hostKind);
-      state.slashCommands = slashCommandsFor(hostKind, state.skills);
+      refreshSlashCommands();
       subscribeSelectionEvents();
       refreshDocumentHints().then(() => {
         if (state.view === "chat" && !state.transcript.length) render();
@@ -2767,6 +3697,22 @@ async function boot() {
     }
   }
 
+  await refreshSavedHistory();
+  if (docMetaStore.isSupported()) {
+    const embedded = docMetaStore.peek();
+    state.fileMetaPresent = embedded.present;
+    state.fileMetaLocked = embedded.locked;
+    if (embedded.present && !embedded.locked && !state.transcript.length) {
+      try {
+        const restored = await docMetaStore.load();
+        if (restored) loadConversationIntoState(restored, { fromFile: true });
+      } catch {
+        /* ignore corrupted embedded metadata on boot */
+      }
+    }
+  }
+
+  if (!state.slashCommands.length && state.settings.customSkills?.length) refreshSlashCommands();
   refreshNextQueries();
   if (!state.settings.baseUrl || !state.settings.model) state.view = "settings";
   render();

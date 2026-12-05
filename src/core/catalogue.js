@@ -6,6 +6,7 @@
 import "../hosts/excel/verbs.js";
 import "../hosts/word/verbs.js";
 import "../hosts/powerpoint/verbs.js";
+import "../hosts/outlook/verbs.js";
 import { verbNames } from "./verbs.js";
 
 export * from "./verbs.js";

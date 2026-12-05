@@ -1394,6 +1394,378 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       // requirement set; refuse explicitly rather than silently setting an inert proxy field.
       throw new HostError(CODES.UNSUPPORTED, NO_HIDE_SLIDE);
     },
+
+    async "ppt.read_slide_geometry"(args = {}) {
+      return run(async (ctx) => {
+        const idx = targetIndex(args);
+        const slide = await shapesOf(ctx, idx);
+        const items = await shapesOn(ctx, slide);
+        const texts = await textsOf(ctx, items);
+        const shapes = [];
+        let titleBottom = 100;
+        for (let i = 0; i < items.length; i += 1) {
+          const s = items[i];
+          const box = rectOf(s);
+          const text = String(texts[i] ?? "").trim();
+          const fill = fillOf(s);
+          if (box && /^title/i.test(s.name)) {
+            titleBottom = Math.max(titleBottom, Math.round(box.top + box.height + 16));
+          }
+          shapes.push({
+            name: s.name,
+            kind: kindOf(s),
+            z_order: i,
+            ...(box ? { left: Math.round(box.left), top: Math.round(box.top), width: Math.round(box.width), height: Math.round(box.height) } : {}),
+            ...(fill ? { fill } : {}),
+            ...(text ? { text: clip(text, 100) } : {}),
+          });
+        }
+        const contentTop = Math.min(SLIDE.height - 120, Math.max(90, titleBottom));
+        return {
+          slide: idx,
+          canvas: { width: SLIDE.width, height: SLIDE.height },
+          shapes,
+          suggested_content_box: {
+            left: 48,
+            top: contentTop,
+            width: SLIDE.width - 96,
+            height: Math.max(80, SLIDE.height - contentTop - 36),
+          },
+        };
+      });
+    },
+
+    async "ppt.add_card_grid"(args = {}) {
+      const items = Array.isArray(args.items) ? args.items : [];
+      if (items.length < 2 || items.length > 4) {
+        throw new HostError(CODES.INVALID, "add_card_grid takes 2 to 4 items");
+      }
+      const slideIdx = targetIndex(args);
+      const top = Number(args.top ?? 130);
+      const height = Number(args.height ?? 320);
+      if (!Number.isFinite(top) || !Number.isFinite(height) || top < 0 || height < 100 || top + height > SLIDE.height) {
+        throw new HostError(CODES.INVALID, "card grid must fit inside the 960×540 slide with height >= 100");
+      }
+      const fill = normaliseColour(args.fill, "fill") ?? "#F8FAFC";
+      const defaultAccent = normaliseColour(args.accent, "accent") ?? "#2563EB";
+      const bodyColor = readableOn(fill);
+      const marginX = 48;
+      const gap = 18;
+      const cardW = Math.floor((SLIDE.width - marginX * 2 - gap * (items.length - 1)) / items.length);
+      const created = [];
+
+      for (let i = 0; i < items.length; i += 1) {
+        const it = items[i] ?? {};
+        const accent = normaliseColour(it.accent, "accent") ?? defaultAccent;
+        const left = marginX + i * (cardW + gap);
+        const card = await impl["ppt.add_shape"]({
+          slide: slideIdx,
+          shape: "rounded_rectangle",
+          left,
+          top,
+          width: cardW,
+          height,
+          fill,
+          outline: "#CBD5E1",
+        });
+        const bar = await impl["ppt.add_shape"]({
+          slide: slideIdx,
+          shape: "rectangle",
+          left: left + 12,
+          top: top + 12,
+          width: cardW - 24,
+          height: 5,
+          fill: accent,
+          outline: "none",
+        });
+        const heading = await impl["ppt.add_text_box"]({
+          slide: slideIdx,
+          text: String(it.title ?? `Card ${i + 1}`),
+          left: left + 12,
+          top: top + 26,
+          width: cardW - 24,
+          height: 44,
+          color: accent,
+          font_size: 16,
+          bold: true,
+          align: "Left",
+        });
+        const body = await impl["ppt.add_text_box"]({
+          slide: slideIdx,
+          text: String(it.body ?? ""),
+          left: left + 12,
+          top: top + 74,
+          width: cardW - 24,
+          height: Math.max(40, height - 88),
+          color: bodyColor,
+          font_size: 13,
+          align: "Left",
+        });
+        created.push(card.shape, bar.shape, heading.shape, body.shape);
+      }
+      return { ok: true, slide: slideIdx, cards: items.length, shapes: created.filter(Boolean) };
+    },
+
+    async "ppt.add_process_flow"(args = {}) {
+      const steps = Array.isArray(args.steps) ? args.steps : [];
+      if (steps.length < 2 || steps.length > 6) {
+        throw new HostError(CODES.INVALID, "add_process_flow takes 2 to 6 steps");
+      }
+      const slideIdx = targetIndex(args);
+      const top = Number(args.top ?? 170);
+      if (!Number.isFinite(top) || top < 40 || top > 360) {
+        throw new HostError(CODES.INVALID, "top must be between 40 and 360 points");
+      }
+      const PALETTE = ["#2563EB", "#0891B2", "#059669", "#D97706", "#7C3AED", "#DB2777"];
+      const colours = Array.isArray(args.colors) && args.colors.length
+        ? args.colors.map((c) => normaliseColour(c, "colors") ?? "#2563EB")
+        : PALETTE;
+      const marginX = 48;
+      const gap = 10;
+      const stepW = Math.floor((SLIDE.width - marginX * 2 - gap * (steps.length - 1)) / steps.length);
+      const stepH = 72;
+      const created = [];
+
+      for (let i = 0; i < steps.length; i += 1) {
+        const st = steps[i] ?? {};
+        const left = marginX + i * (stepW + gap);
+        const fill = colours[i % colours.length];
+        const chev = await impl["ppt.add_shape"]({
+          slide: slideIdx,
+          shape: i === 0 ? "pentagon_arrow" : "chevron",
+          text: String(st.label ?? `Step ${i + 1}`),
+          left,
+          top,
+          width: stepW,
+          height: stepH,
+          fill,
+          outline: "none",
+          bold: true,
+        });
+        created.push(chev.shape);
+        if (st.detail) {
+          const cap = await impl["ppt.add_text_box"]({
+            slide: slideIdx,
+            text: String(st.detail),
+            left,
+            top: top + stepH + 14,
+            width: stepW,
+            height: 110,
+            color: "#334155",
+            font_size: 12,
+            align: "Center",
+          });
+          created.push(cap.shape);
+        }
+      }
+      return { ok: true, slide: slideIdx, steps: steps.length, shapes: created.filter(Boolean) };
+    },
+
+    async "ppt.add_timeline"(args = {}) {
+      const milestones = Array.isArray(args.milestones) ? args.milestones : [];
+      if (milestones.length < 2 || milestones.length > 6) {
+        throw new HostError(CODES.INVALID, "add_timeline takes 2 to 6 milestones");
+      }
+      const slideIdx = targetIndex(args);
+      const railY = Number(args.top ?? 250);
+      if (!Number.isFinite(railY) || railY < 110 || railY > 380) {
+        throw new HostError(CODES.INVALID, "top must be between 110 and 380 points");
+      }
+      const accent = normaliseColour(args.accent, "accent") ?? "#2563EB";
+      const marginX = 72;
+      const usableW = SLIDE.width - marginX * 2;
+      const created = [];
+
+      const rail = await impl["ppt.add_shape"]({
+        slide: slideIdx,
+        shape: "rectangle",
+        left: marginX,
+        top: railY,
+        width: usableW,
+        height: 4,
+        fill: "#CBD5E1",
+        outline: "none",
+      });
+      created.push(rail.shape);
+
+      const colW = Math.floor(usableW / milestones.length);
+      for (let i = 0; i < milestones.length; i += 1) {
+        const m = milestones[i] ?? {};
+        const cx = marginX + Math.round(colW * (i + 0.5));
+        const node = await impl["ppt.add_shape"]({
+          slide: slideIdx,
+          shape: "ellipse",
+          left: cx - 12,
+          top: railY - 10,
+          width: 24,
+          height: 24,
+          fill: accent,
+          outline: "#FFFFFF",
+        });
+        const dateBox = await impl["ppt.add_text_box"]({
+          slide: slideIdx,
+          text: String(m.date ?? ""),
+          left: cx - Math.floor(colW / 2) + 4,
+          top: railY - 46,
+          width: Math.max(60, colW - 8),
+          height: 30,
+          color: accent,
+          font_size: 13,
+          bold: true,
+          align: "Center",
+        });
+        const titleBox = await impl["ppt.add_text_box"]({
+          slide: slideIdx,
+          text: String(m.title ?? ""),
+          left: cx - Math.floor(colW / 2) + 4,
+          top: railY + 22,
+          width: Math.max(60, colW - 8),
+          height: 36,
+          color: "#0F172A",
+          font_size: 13,
+          bold: true,
+          align: "Center",
+        });
+        created.push(node.shape, dateBox.shape, titleBox.shape);
+        if (m.detail) {
+          const detailBox = await impl["ppt.add_text_box"]({
+            slide: slideIdx,
+            text: String(m.detail),
+            left: cx - Math.floor(colW / 2) + 4,
+            top: railY + 58,
+            width: Math.max(60, colW - 8),
+            height: 80,
+            color: "#475569",
+            font_size: 11,
+            align: "Center",
+          });
+          created.push(detailBox.shape);
+        }
+      }
+      return { ok: true, slide: slideIdx, milestones: milestones.length, shapes: created.filter(Boolean) };
+    },
+
+    async "ppt.match_size"(args = {}) {
+      const names = [...new Set((Array.isArray(args.shapes) ? args.shapes : []).map(String).filter(Boolean))];
+      if (names.length < 2) throw new HostError(CODES.INVALID, "match_size needs at least 2 distinct shape names");
+      const dim = args.dimension ?? "both";
+      const ref = args.reference ?? "first";
+      if (!["width", "height", "both"].includes(dim)) throw new HostError(CODES.INVALID, `dimension must be width, height, or both`);
+      if (!["first", "max", "min", "average"].includes(ref)) throw new HostError(CODES.INVALID, `reference must be first, max, min, or average`);
+      return run(async (ctx) => {
+        const slideIdx = targetIndex(args);
+        const slide = await shapesOf(ctx, slideIdx);
+        const items = await shapesOn(ctx, slide);
+        const found = names.map((name) => {
+          const s = items.find((x) => x.name === name);
+          if (!s) throw new HostError(CODES.INVALID, `shape “${name}” not found on slide ${(slideIdx ?? 0) + 1}`);
+          const box = rectOf(s);
+          if (!box) throw new HostError(CODES.UNSUPPORTED, `cannot read geometry of “${name}”`);
+          return { shape: s, box };
+        });
+        const pick = (vals) => {
+          if (ref === "max") return Math.max(...vals);
+          if (ref === "min") return Math.min(...vals);
+          if (ref === "average") return Math.round((vals.reduce((a, b) => a + b, 0) / vals.length) * 10) / 10;
+          return vals[0];
+        };
+        const targetW = pick(found.map((f) => f.box.width));
+        const targetH = pick(found.map((f) => f.box.height));
+        for (const f of found) {
+          if (dim === "width" || dim === "both") f.shape.width = targetW;
+          if (dim === "height" || dim === "both") f.shape.height = targetH;
+        }
+        await ctx.sync();
+        return { ok: true, slide: slideIdx, matched: found.length, ...(dim !== "height" ? { width: targetW } : {}), ...(dim !== "width" ? { height: targetH } : {}) };
+      });
+    },
+
+    async "ppt.normalize_typography"(args = {}) {
+      const titleColor = args.title_color ? normaliseColour(args.title_color, "title_color") : null;
+      const bodyColor = args.body_color ? normaliseColour(args.body_color, "body_color") : null;
+      const titleSize = args.title_size !== undefined ? Number(args.title_size) : null;
+      const bodySize = args.body_size !== undefined ? Number(args.body_size) : null;
+      if ((titleSize !== null && !(titleSize > 0)) || (bodySize !== null && !(bodySize > 0))) {
+        throw new HostError(CODES.INVALID, "font sizes must be positive numbers");
+      }
+      if (!titleColor && !bodyColor && titleSize === null && bodySize === null) {
+        throw new HostError(CODES.INVALID, "specify at least one of title_size, body_size, title_color, or body_color");
+      }
+      return run(async (ctx) => {
+        const slides = ctx.presentation.slides;
+        slides.load("items/id");
+        await ctx.sync();
+        const span = deckSpan(slides.items.length, args, "typography normalisation");
+        let updated = 0;
+        for (let i = span.from; i <= span.to; i += 1) {
+          const slide = slides.items[i];
+          const items = await shapesOn(ctx, slide);
+          const texts = await textsOf(ctx, items);
+          for (let idx = 0; idx < items.length; idx += 1) {
+            if (!String(texts[idx] ?? "").trim()) continue;
+            const s = items[idx];
+            const isTitle = /^title/i.test(s.name);
+            const font = s.textFrame?.textRange?.font;
+            if (!font) continue;
+            if (isTitle) {
+              if (titleSize !== null) font.size = titleSize;
+              if (titleColor) font.color = titleColor;
+              if (titleSize !== null || titleColor) updated += 1;
+            } else {
+              if (bodySize !== null) font.size = bodySize;
+              if (bodyColor) font.color = bodyColor;
+              if (bodySize !== null || bodyColor) updated += 1;
+            }
+          }
+        }
+        await ctx.sync();
+        return { slides_updated: span.to - span.from + 1, shapes_updated: updated };
+      });
+    },
+
+    async "ppt.export_rehearsal_script"(args = {}) {
+      const wpm = Math.max(60, Math.min(250, Number(args.words_per_minute ?? 130) || 130));
+      return run(async (ctx) => {
+        const slides = ctx.presentation.slides;
+        slides.load("items/id");
+        await ctx.sync();
+        const span = deckSpan(slides.items.length, args, "a rehearsal script");
+        const script = [];
+        let totalWords = 0;
+        for (let i = span.from; i <= span.to; i += 1) {
+          const slide = slides.items[i];
+          const items = await namedShapes(ctx, slide);
+          const texts = await textsOf(ctx, items);
+          const titleIdx = items.findIndex((s, n) => /^title/i.test(s.name) && String(texts[n] ?? "").trim());
+          const title = titleIdx >= 0 ? String(texts[titleIdx]).trim() : `Slide ${i + 1}`;
+          let notes = "";
+          if (!notesMissing && slide.notesSlide) {
+            try {
+              slide.notesSlide.load("body/text");
+              await ctx.sync();
+              notes = String(slide.notesSlide.body?.text ?? "").trim();
+            } catch { notes = ""; }
+          }
+          const wc = notes ? notes.split(/\s+/).filter(Boolean).length : 0;
+          totalWords += wc;
+          script.push({
+            slide: i,
+            slide_number: i + 1,
+            title: clip(title, 100),
+            notes,
+            words: wc,
+            est_seconds: Math.round((wc / wpm) * 60),
+          });
+        }
+        return {
+          slides: script.length,
+          words_per_minute: wpm,
+          total_words: totalWords,
+          est_minutes: Math.round((totalWords / wpm) * 10) / 10,
+          script,
+        };
+      });
+    },
   };
 
   const NO_HIDE_SLIDE = "Office.js does not expose slide visibility in PowerPoint yet; hide or unhide the slide in PowerPoint's slide list instead";

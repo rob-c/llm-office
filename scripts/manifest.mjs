@@ -16,10 +16,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-/** The manifest's file name, source and build output alike. One add-in, one file. */
+/** The manifest's file name, source and build output alike. */
 export const MANIFEST_FILE = "manifest.xml";
-/** Where the template lives, relative to the repository root. */
+/** Outlook MailApp manifest (Office XML requires Mailbox add-ins in a separate MailApp file). */
+export const OUTLOOK_MANIFEST_FILE = "manifest-outlook.xml";
+/** Where the templates live, relative to the repository root. */
 export const MANIFEST_SOURCE = join("manifests", MANIFEST_FILE);
+export const OUTLOOK_MANIFEST_SOURCE = join("manifests", OUTLOOK_MANIFEST_FILE);
 /** The template's one parameter. */
 export const PAGES_PLACEHOLDER = "__PAGES_URL__";
 /** The value __PAGES_URL__ takes when nobody says otherwise: obviously not a real host. */
@@ -31,6 +34,11 @@ export const SELF_HOSTED_URL = `https://localhost:${SELF_HOSTED_PORT}/`;
 /** The template, as written. */
 export function manifestSource(root = ROOT) {
   return readFileSync(join(root, MANIFEST_SOURCE), "utf8");
+}
+
+/** The Outlook MailApp manifest template, as written. */
+export function outlookManifestSource(root = ROOT) {
+  return readFileSync(join(root, OUTLOOK_MANIFEST_SOURCE), "utf8");
 }
 
 /**

@@ -82,7 +82,7 @@ export function suggestSkills({ request = "", host = null, skills = [], limit = 
       const shared = asked.content.filter((w) => t.has(w));
       if (new Set(shared).size >= 2) hit(4, `“${trigger}”`);
     }
-    const nameParts = tokens(skill.name.replace(/^(excel|word|ppt)-/, "")).content;
+    const nameParts = tokens(skill.name.replace(/^(excel|word|ppt|outlook)-/, "")).content;
     for (const w of new Set(asked.content)) if (!GENERIC.has(w) && !matched.has(w) && nameParts.includes(w)) hit(3, w);
     // The description counts too — a skill installed without keywords must still be
     // reachable — but one shared word is an echo; two are a match.
@@ -99,4 +99,27 @@ export function suggestSkills({ request = "", host = null, skills = [], limit = 
   }
 
   return scored.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name)).slice(0, limit);
+}
+
+/**
+ * Pick a high-confidence skill to pre-load automatically on turn 1 so the model follows
+ * the exact playbook immediately without wasting a round-trip (or skipping skills_load).
+ * Falls back to lightweight recommendations when the match is moderate or ambiguous.
+ */
+export function selectAutoSkill({ request = "", host = null, skills = [] } = {}) {
+  const matches = suggestSkills({ request, host, skills, limit: 2 });
+  if (!matches.length) return { activeSkill: null, recommended: [] };
+  const top = matches[0];
+  const second = matches[1] ?? null;
+  const clearLead = !second || top.score - second.score >= 3;
+  if (top.score >= 8 && clearLead) {
+    const full = skills.find((s) => s.name === top.name);
+    if (full?.body) {
+      return {
+        activeSkill: { name: full.name, description: full.description, body: full.body, score: top.score, reason: top.reason },
+        recommended: [],
+      };
+    }
+  }
+  return { activeSkill: null, recommended: matches };
 }

@@ -1488,5 +1488,329 @@ export function extraVerbs(h) {
         return { sheet: table.worksheet?.name ?? args.sheet ?? null, table: table.name, style: args.style ?? null };
       });
     },
+
+    async "excel.dependency_map"() {
+      return run(async (ctx) => {
+        const sheets = ctx.workbook.worksheets;
+        sheets.load("items/name");
+        await ctx.sync();
+        const list = sheets.items.slice(0, 20);
+        const edgeCounts = new Map();
+        const formulaTotals = {};
+        const referenced = new Set();
+        const referencing = new Set();
+
+        for (const ws of list) {
+          const used = ws.getUsedRangeOrNullObject(true);
+          used.load(["isNullObject", "rowCount", "columnCount"]);
+          await ctx.sync();
+          if (used.isNullObject) {
+            formulaTotals[ws.name] = 0;
+            continue;
+          }
+          const rCount = Math.min(used.rowCount, 500);
+          const cCount = Math.min(used.columnCount, 40);
+          const slice = used.getCell(0, 0).getResizedRange(rCount - 1, cCount - 1);
+          slice.load("formulas");
+          await ctx.sync();
+          let count = 0;
+          for (const row of slice.formulas ?? []) {
+            for (const f of row) {
+              if (typeof f !== "string" || !f.startsWith("=")) continue;
+              count += 1;
+              for (const ref of formulaReferences(f)) {
+                if (!ref.sheet || ref.sheet.toLowerCase() === ws.name.toLowerCase()) continue;
+                const key = `${ws.name}\u0000${ref.sheet}`;
+                edgeCounts.set(key, (edgeCounts.get(key) ?? 0) + 1);
+                referencing.add(ws.name);
+                referenced.add(ref.sheet);
+              }
+            }
+          }
+          formulaTotals[ws.name] = count;
+        }
+
+        const edges = [...edgeCounts.entries()]
+          .map(([k, count]) => {
+            const [from, to] = k.split("\u0000");
+            return { from, to, references: count };
+          })
+          .sort((a, b) => b.references - a.references);
+
+        const edgeSet = new Set(edges.map((e) => `${e.from}\u0000${e.to}`));
+        const potentialCycles = [];
+        for (const e of edges) {
+          if (e.from < e.to && edgeSet.has(`${e.to}\u0000${e.from}`)) {
+            potentialCycles.push([e.from, e.to]);
+          }
+        }
+        const orphanSheets = list.map((w) => w.name).filter((n) => !referenced.has(n) && !referencing.has(n));
+        return {
+          sheets_scanned: list.length,
+          truncated: sheets.items.length > list.length,
+          edges,
+          potential_cycles: potentialCycles,
+          orphan_sheets: orphanSheets,
+          formula_totals: formulaTotals,
+        };
+      });
+    },
+
+    async "excel.compare_ranges"(args = {}) {
+      if (!args.address_a) throw new HostError(CODES.INVALID, "address_a is required");
+      const tol = Number.isFinite(Number(args.tolerance)) ? Math.abs(Number(args.tolerance)) : 1e-9;
+      return run(async (ctx) => {
+        const wsA = sheetOf(ctx, args.sheet_a);
+        const wsB = sheetOf(ctx, args.sheet_b ?? args.sheet_a);
+        wsA.load("name");
+        wsB.load("name");
+        const rA = wsA.getRange(args.address_a);
+        const rB = wsB.getRange(args.address_b ?? args.address_a);
+        rA.load(["address", "rowIndex", "columnIndex", "rowCount", "columnCount", "values", "formulas"]);
+        rB.load(["address", "rowIndex", "columnIndex", "rowCount", "columnCount", "values", "formulas"]);
+        await ctx.sync();
+        const rows = Math.min(rA.rowCount, rB.rowCount, 500);
+        const cols = Math.min(rA.columnCount, rB.columnCount, 50);
+        const diffs = [];
+        let changed = 0;
+        let totalVariance = 0;
+        let maxAbsDelta = 0;
+
+        for (let r = 0; r < rows; r += 1) {
+          for (let c = 0; c < cols; c += 1) {
+            const va = rA.values[r]?.[c];
+            const vb = rB.values[r]?.[c];
+            const fa = rA.formulas[r]?.[c];
+            const fb = rB.formulas[r]?.[c];
+            const bothNum = typeof va === "number" && typeof vb === "number";
+            const valueDiff = bothNum ? Math.abs(vb - va) > tol : va !== vb;
+            const formulaChanged = String(fa ?? "") !== String(fb ?? "") && (String(fa ?? "").startsWith("=") || String(fb ?? "").startsWith("="));
+            if (!valueDiff && !formulaChanged) continue;
+            changed += 1;
+            const delta = bothNum ? Math.round((vb - va) * 1e6) / 1e6 : null;
+            if (delta !== null) {
+              totalVariance += delta;
+              if (Math.abs(delta) > maxAbsDelta) maxAbsDelta = Math.abs(delta);
+            }
+            if (diffs.length < 50) {
+              diffs.push({
+                cell_a: formatCell({ row: rA.rowIndex + r + 1, col: rA.columnIndex + c + 1 }),
+                cell_b: formatCell({ row: rB.rowIndex + r + 1, col: rB.columnIndex + c + 1 }),
+                a: va,
+                b: vb,
+                ...(delta !== null ? { delta, pct_delta: va !== 0 ? Math.round(((vb - va) / Math.abs(va)) * 10000) / 100 : null } : {}),
+                ...(formulaChanged ? { formula_a: fa, formula_b: fb } : {}),
+              });
+            }
+          }
+        }
+        return {
+          range_a: `${wsA.name}!${bareAddress(rA.address)}`,
+          range_b: `${wsB.name}!${bareAddress(rB.address)}`,
+          shape_mismatch: rA.rowCount !== rB.rowCount || rA.columnCount !== rB.columnCount,
+          cells_compared: rows * cols,
+          identical: changed === 0 && rA.rowCount === rB.rowCount && rA.columnCount === rB.columnCount,
+          changed_count: changed,
+          total_numeric_variance: Math.round(totalVariance * 1e6) / 1e6,
+          max_abs_delta: Math.round(maxAbsDelta * 1e6) / 1e6,
+          diffs,
+        };
+      });
+    },
+
+    async "excel.clean_range"(args = {}) {
+      if (!args.address) throw new HostError(CODES.INVALID, "address is required");
+      const doTrim = args.trim !== false;
+      const doCoerce = args.coerce_numbers !== false;
+      const textCase = String(args.text_case ?? "none").toLowerCase();
+      if (!["none", "title", "upper", "lower"].includes(textCase)) {
+        throw new HostError(CODES.INVALID, `text_case must be none, title, upper, or lower; got ${JSON.stringify(args.text_case)}`);
+      }
+      const toTitle = (s) => s.replace(/\w\S*/g, (w) => w[0].toUpperCase() + w.slice(1).toLowerCase());
+      const tryNumber = (s) => {
+        const trimmed = s.trim();
+        if (!trimmed) return null;
+        const pct = trimmed.endsWith("%");
+        const core = (pct ? trimmed.slice(0, -1) : trimmed).replace(/^[£$€¥]\s*/, "").replace(/,/g, "").trim();
+        if (!/^-?\d+(?:\.\d+)?$/.test(core)) return null;
+        const n = Number(core);
+        if (!Number.isFinite(n)) return null;
+        return pct ? n / 100 : n;
+      };
+      return run(async (ctx) => {
+        const ws = sheetOf(ctx, args.sheet);
+        ws.load("name");
+        const range = ws.getRange(args.address);
+        guardAddress(args.address);
+        range.load(["address", "values", "formulas"]);
+        await ctx.sync();
+        let cleaned = 0;
+        let coerced = 0;
+        let formulasKept = 0;
+        const next = range.formulas.map((row, r) =>
+          row.map((f, c) => {
+            if (typeof f === "string" && f.startsWith("=")) {
+              formulasKept += 1;
+              return f;
+            }
+            const raw = range.values[r]?.[c];
+            if (typeof raw !== "string") return raw;
+            let val = doTrim ? raw.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim() : raw;
+            if (doCoerce) {
+              const num = tryNumber(val);
+              if (num !== null) {
+                coerced += 1;
+                cleaned += 1;
+                return num;
+              }
+            }
+            if (textCase === "upper") val = val.toUpperCase();
+            else if (textCase === "lower") val = val.toLowerCase();
+            else if (textCase === "title") val = toTitle(val);
+            if (val !== raw) cleaned += 1;
+            return val;
+          }),
+        );
+        range.formulas = next;
+        await ctx.sync();
+        return {
+          sheet: ws.name,
+          address: bareAddress(range.address),
+          cells_cleaned: cleaned,
+          numbers_coerced: coerced,
+          formulas_preserved: formulasKept,
+          anchor: excelAnchor(ws.name, bareAddress(range.address)),
+        };
+      });
+    },
+
+    async "excel.list_filters"(args = {}) {
+      return run(async (ctx) => {
+        const ws = sheetOf(ctx, args.sheet);
+        ws.load("name");
+        const af = ws.autoFilter;
+        af?.load?.(["enabled", "isDataFiltered", "filterCriteria"]);
+        const tables = ws.tables;
+        tables?.load?.("items/name");
+        await ctx.sync();
+        let sheetFilter = null;
+        if (af?.enabled) {
+          let rangeAddr = null;
+          try {
+            const r = af.getRange();
+            r.load("address");
+            await ctx.sync();
+            rangeAddr = bareAddress(r.address);
+          } catch { /* no range */ }
+          sheetFilter = {
+            enabled: true,
+            filtered: Boolean(af.isDataFiltered),
+            address: rangeAddr,
+            criteria: af.filterCriteria ?? [],
+          };
+        }
+        const tableFilters = [];
+        for (const t of tables?.items ?? []) {
+          try {
+            t.columns.load("items/name,items/filter/criteria");
+            await ctx.sync();
+            const active = t.columns.items
+              .filter((col) => col.filter?.criteria)
+              .map((col) => ({ column: col.name, criteria: col.filter.criteria }));
+            if (active.length) tableFilters.push({ table: t.name, active });
+          } catch { /* older Excel */ }
+        }
+        return { sheet: ws.name, sheet_filter: sheetFilter, table_filters: tableFilters };
+      });
+    },
+
+    async "excel.convert_to_values"(args = {}) {
+      if (!args.address) throw new HostError(CODES.INVALID, "address is required");
+      return run(async (ctx) => {
+        const ws = sheetOf(ctx, args.sheet);
+        ws.load("name");
+        guardAddress(args.address);
+        const range = ws.getRange(args.address);
+        range.load(["address", "values", "formulas"]);
+        await ctx.sync();
+        let formulaCount = 0;
+        for (const row of range.formulas ?? []) {
+          for (const f of row) if (typeof f === "string" && f.startsWith("=")) formulaCount += 1;
+        }
+        range.values = range.values;
+        await ctx.sync();
+        return {
+          sheet: ws.name,
+          address: bareAddress(range.address),
+          formulas_frozen: formulaCount,
+          anchor: excelAnchor(ws.name, bareAddress(range.address)),
+        };
+      });
+    },
+
+    async "excel.set_sheet_visibility"(args = {}) {
+      const VIS = new Set(["Visible", "Hidden", "VeryHidden"]);
+      if (!args.sheet) throw new HostError(CODES.INVALID, "sheet is required");
+      if (!VIS.has(args.visibility)) {
+        throw new HostError(CODES.INVALID, `visibility must be Visible, Hidden, or VeryHidden; got ${JSON.stringify(args.visibility)}`);
+      }
+      return run(async (ctx) => {
+        const ws = sheetOf(ctx, args.sheet);
+        ws.load(["name", "visibility"]);
+        await ctx.sync();
+        const before = ws.visibility;
+        ws.visibility = args.visibility;
+        await ctx.sync();
+        return { sheet: ws.name, before, visibility: args.visibility };
+      });
+    },
+
+    async "excel.configure_chart_series"(args = {}) {
+      const TRENDLINES = new Set(["Linear", "Exponential", "Polynomial", "MovingAverage"]);
+      const color = args.color ? normaliseColour(args.color, "color") : null;
+      return run(async (ctx) => {
+        const ws = sheetOf(ctx, args.sheet);
+        ws.load("name");
+        const charts = ws.charts;
+        charts.load("items/name");
+        await ctx.sync();
+        const chart =
+          typeof args.chart === "number"
+            ? charts.items[args.chart]
+            : charts.items.find((c) => c.name === String(args.chart)) ?? charts.items[Number(args.chart)];
+        if (!chart) throw new HostError(CODES.INVALID, `no chart “${args.chart}” on ${ws.name}`);
+        chart.series.load("items/name");
+        await ctx.sync();
+        const idx = Number.isInteger(args.series_index) ? args.series_index : 0;
+        const series = chart.series.items[idx];
+        if (!series) throw new HostError(CODES.BOUNDS, `chart “${chart.name}” has no series at index ${idx}`);
+        if (color) {
+          series.format?.fill?.setSolidColor?.(color);
+          if (series.format?.line) series.format.line.color = color;
+        }
+        if (args.show_data_labels !== undefined) series.hasDataLabels = Boolean(args.show_data_labels);
+        if (series.dataLabels) {
+          if (typeof args.show_percentage === "boolean") series.dataLabels.showPercentage = args.show_percentage;
+          if (typeof args.show_category === "boolean") series.dataLabels.showCategoryName = args.show_category;
+          if (args.number_format) series.dataLabels.numberFormat = String(args.number_format);
+        }
+        if (args.axis_group === "Primary" || args.axis_group === "Secondary") {
+          series.axisGroup = args.axis_group;
+        }
+        if (args.trendline) {
+          if (args.trendline === "none" && series.trendlines?.load) {
+            series.trendlines.load("items");
+            await ctx.sync();
+            for (const tl of series.trendlines.items ?? []) tl.delete?.();
+          } else if (TRENDLINES.has(args.trendline)) {
+            series.trendlines?.add?.(args.trendline);
+          } else {
+            throw new HostError(CODES.INVALID, `unknown trendline “${args.trendline}”`);
+          }
+        }
+        await ctx.sync();
+        return { sheet: ws.name, chart: chart.name, series_index: idx, series_name: series.name };
+      });
+    },
   };
 }
