@@ -6,7 +6,7 @@
 
 import { HostError, CODES, asHostError } from "../../core/errors.js";
 import { normaliseColour } from "../../core/colour.js";
-import { VERBS } from "../../core/verbs.js";
+import { VERBS, asBoolean } from "../../core/verbs.js";
 import { refuseExternalWrite } from "../../core/external.js";
 import "./verbs.js"; // this host's part of the catalogue
 import { parseRange, formatRange, formatCell, columnToNumber, numberToColumn, qualifyFormula, quoteSheet, formulaReferences, looksLikeFormula } from "../../core/a1.js";
@@ -179,9 +179,25 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
   let locale;
 
   const run = async (fn) => {
+    let requestedSheet = null;
     try {
-      return await Excel.run(fn);
+      return await Excel.run(async (ctx) => {
+        ctx.__trackSheet = (name) => { requestedSheet = name; };
+        return await fn(ctx);
+      });
     } catch (err) {
+      if (requestedSheet && (err?.code === "ItemNotFound" || /ItemNotFound/i.test(String(err?.message ?? "")))) {
+        let sheets = [];
+        try {
+          sheets = await Excel.run(async (ctx) => {
+            ctx.workbook.worksheets.load("items/name");
+            await ctx.sync();
+            return (ctx.workbook.worksheets.items ?? []).map((s) => s.name);
+          });
+        } catch { /* best-effort sheet list */ }
+        const list = sheets.length ? `; this workbook has: ${sheets.join(", ")}` : "";
+        throw new HostError(CODES.INVALID, `there is no sheet “${requestedSheet}”${list}`);
+      }
       throw asHostError(err);
     }
   };
@@ -190,7 +206,19 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
   // reading `ws.name` without this throws *after* the change has already been made, so
   // the pane would call an applied change a failure.
   const sheetOf = (ctx, name) => {
-    const ws = name ? ctx.workbook.worksheets.getItem(name) : ctx.workbook.worksheets.getActiveWorksheet();
+    if (name) {
+      ctx.__trackSheet?.(name);
+      try {
+        const ws = ctx.workbook.worksheets.getItem(name);
+        ws.load("name");
+        return ws;
+      } catch {
+        const sheets = (ctx.workbook.worksheets.items ?? []).map((s) => s.name);
+        const list = sheets.length ? `; this workbook has: ${sheets.join(", ")}` : "";
+        throw new HostError(CODES.INVALID, `there is no sheet “${name}”${list}`);
+      }
+    }
+    const ws = ctx.workbook.worksheets.getActiveWorksheet();
     ws.load("name");
     return ws;
   };
@@ -512,6 +540,58 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     }
   }
 
+  /** Every write/append requires a non-empty 2D array of rows so an omitted values arg never blanks a cell. */
+  function guardValues(values, name = "values") {
+    if (!Array.isArray(values) || !values.length) {
+      throw new HostError(CODES.INVALID, `${name} must be a non-empty 2D array of rows, e.g. [["Region", "Sales"], ["North", 100]]`);
+    }
+    const maxRowWidth = Math.max(...values.map((r) => (Array.isArray(r) ? r.length : r === undefined ? 0 : 1)), 0);
+    if (!maxRowWidth) {
+      throw new HostError(CODES.INVALID, `${name} must be a non-empty 2D array of rows, e.g. [["Region", "Sales"], ["North", 100]]`);
+    }
+  }
+
+  /** Excel sheet-name rules: 1–31 chars, none of : \ / ? * [ ], not starting/ending with ', not "History". */
+  function guardSheetName(name, { required = false } = {}) {
+    if (name === undefined || name === null) {
+      if (required) throw new HostError(CODES.INVALID, "sheet name is required (1–31 characters, none of : \\ / ? * [ ])");
+      return;
+    }
+    const s = String(name).trim();
+    if (!s) throw new HostError(CODES.INVALID, "sheet name cannot be empty (use 1–31 characters, none of : \\ / ? * [ ])");
+    if (s.length > 31) throw new HostError(CODES.INVALID, `sheet name “${clip(s, 36)}” is ${s.length} characters; Excel's limit is 31`);
+    if (/[:\\/?*[\]]/.test(s)) throw new HostError(CODES.INVALID, `sheet name “${s}” contains a character Excel refuses (none of : \\ / ? * [ ] are allowed)`);
+    if (s.startsWith("'") || s.endsWith("'")) throw new HostError(CODES.INVALID, `sheet name “${s}” cannot start or end with an apostrophe`);
+    if (s.toLowerCase() === "history") throw new HostError(CODES.INVALID, 'sheet name “History” is reserved by Excel');
+  }
+
+  /** Excel defined-name rules: 1–255 chars, starts with letter/_/\\, no spaces or illegal chars, not A1/R1C1/TRUE/FALSE. */
+  function guardDefinedName(name) {
+    if (typeof name !== "string" || !name.trim()) {
+      throw new HostError(CODES.INVALID, "name must be a non-empty Excel defined name (e.g. TaxRate or Q1_Sales)");
+    }
+    const s = name.trim();
+    if (s.length > 255) throw new HostError(CODES.INVALID, `defined name is ${s.length} characters; Excel's limit is 255`);
+    if (!/^[A-Za-z_\\][A-Za-z0-9_.\\?]*$/.test(s)) {
+      throw new HostError(CODES.INVALID, `“${clip(s, 30)}” is not a valid Excel defined name: start with a letter or underscore and use only letters, digits, underscores, or dots (no spaces or : / * [ ])`);
+    }
+    const upper = s.toUpperCase();
+    if (upper === "TRUE" || upper === "FALSE" || upper === "C" || upper === "R") {
+      throw new HostError(CODES.INVALID, `“${s}” is reserved by Excel and cannot be used as a defined name`);
+    }
+    const cellRef = /^([A-Za-z]{1,3})(\d{1,7})$/.exec(s);
+    if (cellRef) {
+      const col = columnToNumber(cellRef[1]);
+      const row = Number(cellRef[2]);
+      if (col >= 1 && col <= 16384 && row >= 1 && row <= 1048576) {
+        throw new HostError(CODES.INVALID, `“${s}” looks like a cell reference; Excel defined names cannot match an A1 cell address`);
+      }
+    }
+    if (/^R\d*C\d*$/i.test(s)) {
+      throw new HostError(CODES.INVALID, `“${s}” looks like an R1C1 reference; choose a descriptive name like TaxRate`);
+    }
+  }
+
   const impl = {
     // ─────────────────────────────────────────────────────────────── reads
     async "excel.list_sheets"() {
@@ -698,7 +778,10 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     // ────────────────────────────────────────────────────────────── writes
     async "excel.write_range"(args = {}) {
       guardAddress(args.address);
-      const matrix = toMatrix(args.values, Array.isArray(args.values) ? Math.max(args.values.length, 1) : 1, widthOf(Array.isArray(args.values) ? args.values : [args.values]));
+      guardValues(args.values, args._valuesLabel ?? "values");
+      const asText = asBoolean(args.as_text, "as_text") === true;
+      const asFormulas = asBoolean(args.as_formulas, "as_formulas") === true;
+      const matrix = toMatrix(args.values, args.values.length, widthOf(args.values));
       if (matrix.length * widthOf(matrix) > LIMITS.writeCells) {
         throw new HostError(CODES.TOO_LARGE, `that is ${matrix.length * widthOf(matrix)} cells; the limit for one write is ${LIMITS.writeCells}`);
       }
@@ -708,10 +791,9 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
       // reads as a formula is written as one; "=see the note" stays text, and as_text puts
       // everything into a cell as text, for a value copied out of a document that must not
       // start calculating.
-      const asText = args.as_text === true;
       const formulas = []; // {r, c, formula}
       const textCells = [];
-      if (!args.as_formulas) {
+      if (!asFormulas) {
         matrix.forEach((row, r) =>
           row.forEach((value, c) => {
             if (typeof value !== "string" || !value.startsWith("=")) return;
@@ -720,7 +802,7 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
           }),
         );
       }
-      const local = (args.as_formulas ? matrix.flat() : formulas.map((f) => f.formula)).find(localSeparatorIn);
+      const local = (asFormulas ? matrix.flat() : formulas.map((f) => f.formula)).find(localSeparatorIn);
       if (local) {
         throw new HostError(CODES.INVALID, `${clip(local, 80)} has ";" between arguments, which is how a non-English Excel displays a formula. Write formulas in English syntax — commas between arguments and English function names, e.g. =SUM(A1,B1) — and Excel shows them in the user's own language.`);
       }
@@ -732,7 +814,7 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
       return run(async (ctx) => {
         const ws = ctx.workbook.worksheets.getItem(where.sheet);
         const range = ws.getRange(where.address);
-        if (args.as_formulas) {
+        if (asFormulas) {
           range.formulas = matrix;
         } else {
           // Excel reads any string that starts with "=" as a formula, whichever property it
@@ -763,11 +845,12 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     },
 
     async "excel.write_formulas"(args = {}) {
-      return impl["excel.write_range"]({ ...args, values: args.formulas, as_formulas: true });
+      return impl["excel.write_range"]({ ...args, values: args.formulas, _valuesLabel: "formulas", as_formulas: true });
     },
 
     async "excel.append_rows"(args = {}) {
-      const matrix = toMatrix(args.values, Array.isArray(args.values) ? args.values.length : 1, widthOf(Array.isArray(args.values) ? args.values : [args.values]));
+      guardValues(args.values, "values");
+      const matrix = toMatrix(args.values, args.values.length, widthOf(args.values));
       if (args.table) {
         return run(async (ctx) => {
           const ws = sheetOf(ctx, args.sheet);
@@ -805,23 +888,48 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
 
     async "excel.format_range"(args = {}) {
       guardAddress(args.address);
-      // A colour is normalised before anything is written: a refusal half way through a
-      // format has already changed the range (the Word table that came out half-coloured,
-      // 2026-12-01), so a colour that is not one stops the whole call.
+      // Every formatting argument is validated before anything is written so a refusal
+      // never leaves the range half-formatted and mis-typed arguments are never silently dropped.
+      const bold = asBoolean(args.bold, "bold");
+      const italic = asBoolean(args.italic, "italic");
+      const wrapText = asBoolean(args.wrap_text, "wrap_text");
       const fill = normaliseColour(args.fill, "fill");
       const fontColour = normaliseColour(args.font_color, "font_color");
+      let fontSize;
+      if (args.font_size !== undefined && args.font_size !== null && args.font_size !== "") {
+        fontSize = typeof args.font_size === "string" ? Number(args.font_size.trim()) : args.font_size;
+        if (typeof fontSize !== "number" || !Number.isFinite(fontSize) || fontSize <= 0 || fontSize > 96) {
+          throw new HostError(CODES.INVALID, `font_size is a number of points between 1 and 96, and “${clip(args.font_size, 20)}” is not`);
+        }
+      }
+      let numberFormat;
+      if (args.number_format !== undefined && args.number_format !== null && args.number_format !== "") {
+        if (typeof args.number_format !== "string") {
+          throw new HostError(CODES.INVALID, `number_format must be a format string like "#,##0.00" or "0.0%", not ${typeof args.number_format}`);
+        }
+        numberFormat = args.number_format;
+      }
+      let alignment;
+      if (args.horizontal_alignment !== undefined && args.horizontal_alignment !== null && args.horizontal_alignment !== "") {
+        const ALIGN = { left: "Left", center: "Center", centre: "Center", right: "Right" };
+        alignment = typeof args.horizontal_alignment === "string" ? ALIGN[args.horizontal_alignment.trim().toLowerCase()] : null;
+        if (!alignment) {
+          throw new HostError(CODES.INVALID, `horizontal_alignment must be Left, Center, or Right, and “${clip(args.horizontal_alignment, 20)}” is not`);
+        }
+      }
       const changed = [];
       let resolvedSheet = args.sheet;
       await run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const range = ws.getRange(args.address);
-        if (args.bold !== undefined && args.bold !== null) { range.format.font.bold = Boolean(args.bold); changed.push("bold"); }
-        if (args.italic !== undefined && args.italic !== null) { range.format.font.italic = Boolean(args.italic); changed.push("italic"); }
-        if (args.number_format) { range.numberFormat = args.number_format; changed.push("number format"); }
+        if (bold !== undefined) { range.format.font.bold = bold; changed.push("bold"); }
+        if (italic !== undefined) { range.format.font.italic = italic; changed.push("italic"); }
+        if (fontSize !== undefined) { range.format.font.size = fontSize; changed.push("font size"); }
+        if (numberFormat !== undefined) { range.numberFormat = numberFormat; changed.push("number format"); }
         if (fill) { range.format.fill.color = fill; changed.push("fill"); }
         if (fontColour) { range.format.font.color = fontColour; changed.push("font colour"); }
-        if (args.wrap_text !== undefined && args.wrap_text !== null) { range.format.wrapText = Boolean(args.wrap_text); changed.push("wrap"); }
-        if (args.horizontal_alignment) { range.format.horizontalAlignment = args.horizontal_alignment; changed.push("alignment"); }
+        if (wrapText !== undefined) { range.format.wrapText = wrapText; changed.push("wrap"); }
+        if (alignment) { range.format.horizontalAlignment = alignment; changed.push("alignment"); }
         await ctx.sync();
         resolvedSheet = ws.name;
       });
@@ -843,11 +951,13 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
 
     // ─────────────────────────────────────────────────────────── structure
     async "excel.add_sheet"(args = {}) {
+      guardSheetName(args.name, { required: false });
+      const activate = asBoolean(args.activate, "activate") === true;
       return run(async (ctx) => {
         const ws = ctx.workbook.worksheets.add(args.name);
         ws.load("name");
         await ctx.sync();
-        if (args.activate) { ws.activate(); await ctx.sync(); }
+        if (activate) { ws.activate(); await ctx.sync(); }
         return { sheet: ws.name };
       });
     },
@@ -884,7 +994,7 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
   // One verb calling another does not care which file it is in.
   const every = new Proxy(impl, { get: (base, name) => base[name] ?? extra?.[name] });
   const loadExtra = async () => (extra ??= (await import("./extra.js")).extraVerbs(helpers()));
-  const helpers = () => ({ Excel, run, sheetOf, tableOf, pivotOf, describePivot, fieldNamer, bareAddress, usedRangeOf, describeTarget, wholeColumns, splitAddress, commentOn, wholeRows, guardAddress, impl: every, aggregation, summaryName, ERROR_VALUE, CHART_TYPES, chartType, LIMITS, toMatrix, widthOf });
+  const helpers = () => ({ Excel, run, sheetOf, tableOf, pivotOf, describePivot, fieldNamer, bareAddress, usedRangeOf, describeTarget, wholeColumns, splitAddress, commentOn, wholeRows, guardAddress, guardSheetName, guardDefinedName, impl: every, aggregation, summaryName, ERROR_VALUE, CHART_TYPES, chartType, LIMITS, toMatrix, widthOf });
 
   async function execute({ verb, args = {} }) {
     let fn = impl[verb];

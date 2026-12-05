@@ -340,9 +340,31 @@ export function compactRecord(record, { maxBytes = MAX_IDB_RECORD_BYTES } = {}) 
   while (copy.messages.length > 4 && sizeOf(copy) > maxBytes) {
     copy.messages.splice(0, 2);
   }
-  // 5. Last resort: keep the most recent transcript entries.
+  // 5. Keep the most recent transcript entries.
   while (copy.transcript.length > 2 && sizeOf(copy) > maxBytes) {
     copy.transcript.shift();
+  }
+  // 6. Past the soft floor: drop down to the single newest message / transcript entry
+  // and clip oversized text payloads so one giant exchange cannot blow a store's quota.
+  while (copy.messages.length > 1 && sizeOf(copy) > maxBytes) {
+    copy.messages.shift();
+  }
+  while (copy.transcript.length > 1 && sizeOf(copy) > maxBytes) {
+    copy.transcript.shift();
+  }
+  if (sizeOf(copy) > maxBytes) {
+    for (const cap of [800, 240, 80, 24]) {
+      if (sizeOf(copy) <= maxBytes) break;
+      copy.messages = copy.messages.map((m) =>
+        typeof m?.content === "string" && m.content.length > cap ? { ...m, content: clipText(m.content, cap) } : m,
+      );
+      copy.transcript = copy.transcript.map((e) => ({
+        ...e,
+        ...(e.text && e.text.length > cap ? { text: clipText(e.text, cap) } : {}),
+        ...(e.thinking ? { thinking: "" } : {}),
+        ...(e.rawPrompt && e.rawPrompt.length > cap ? { rawPrompt: clipText(e.rawPrompt, cap) } : {}),
+      }));
+    }
   }
   return copy;
 }

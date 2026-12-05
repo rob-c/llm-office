@@ -83,7 +83,8 @@ export function planUndo({ journal = [], kind = "all", changeId = null } = {}) {
     const names = blocked.map((b) => b.preview || b.verb).slice(0, 3).join("; ");
     return {
       ok: false,
-      entries: target,
+      entries: [],
+      considered: target,
       inverseChanges: [],
       blocked,
       reason: `${blocked.length} change${blocked.length === 1 ? "" : "s"} cannot be undone (${names}). Ask the assistant to redo the rest, or use the app's own undo.`,
@@ -144,7 +145,8 @@ export function planRedo({ journal = [], kind = "one", changeId = null } = {}) {
   if (blocked.length) {
     return {
       ok: false,
-      entries: target,
+      entries: [],
+      considered: target,
       changes: [],
       blocked,
       reason: `${blocked.length} change${blocked.length === 1 ? "" : "s"} cannot be redone after reopening the file — ask the assistant to repeat it.`,

@@ -7,11 +7,12 @@
 
 import { HostError, CODES, asHostError } from "../../core/errors.js";
 import { normaliseColour } from "../../core/colour.js";
+import { asBoolean } from "../../core/verbs.js";
 import { parseRange, formatRange, formatCell, columnToNumber, numberToColumn, qualifyFormula, quoteSheet, formulaReferences } from "../../core/a1.js";
 import { excelAnchor, parseAnchor } from "../../core/citations.js";
 
 export function extraVerbs(h) {
-  const { Excel, run, sheetOf, tableOf, pivotOf, describePivot, fieldNamer, bareAddress, usedRangeOf, describeTarget, wholeColumns, splitAddress, commentOn, wholeRows, guardAddress, impl, aggregation, summaryName, ERROR_VALUE, chartType, LIMITS, toMatrix, widthOf } = h;
+  const { Excel, run, sheetOf, tableOf, pivotOf, describePivot, fieldNamer, bareAddress, usedRangeOf, describeTarget, wholeColumns, splitAddress, commentOn, wholeRows, guardAddress, guardSheetName, guardDefinedName, impl, aggregation, summaryName, ERROR_VALUE, chartType, LIMITS, toMatrix, widthOf } = h;
   return {
     /** Render a range as an image, so a model that can see is shown the formatting. */
     async "excel.capture_range"(args = {}) {
@@ -74,6 +75,7 @@ export function extraVerbs(h) {
     },
 
     async "excel.fill_down"(args = {}) {
+      if (!args.address) throw new HostError(CODES.INVALID, "fill_down needs an address covering at least two rows, e.g. B2:B20");
       const parsed = parseRange(args.address);
       if (parsed.end.row <= parsed.start.row) {
         throw new HostError(CODES.INVALID, `${args.address} is one row; fill_down needs at least two`);
@@ -92,22 +94,24 @@ export function extraVerbs(h) {
     },
 
     async "excel.hide_rows"(args = {}) {
+      const hidden = asBoolean(args.hidden, "hidden") ?? true;
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const range = ws.getRange(args.address);
-        range.rowHidden = args.hidden !== false;
+        range.rowHidden = hidden;
         await ctx.sync();
-        return { sheet: ws.name, address: args.address, hidden: args.hidden !== false, dimension: "rows" };
+        return { sheet: ws.name, address: args.address, hidden, dimension: "rows" };
       });
     },
 
     async "excel.hide_columns"(args = {}) {
+      const hidden = asBoolean(args.hidden, "hidden") ?? true;
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const range = ws.getRange(args.address);
-        range.columnHidden = args.hidden !== false;
+        range.columnHidden = hidden;
         await ctx.sync();
-        return { sheet: ws.name, address: args.address, hidden: args.hidden !== false, dimension: "columns" };
+        return { sheet: ws.name, address: args.address, hidden, dimension: "columns" };
       });
     },
 
@@ -132,24 +136,26 @@ export function extraVerbs(h) {
     },
 
     async "excel.duplicate_sheet"(args = {}) {
+      guardSheetName(args.new_name, { required: false });
       return run(async (ctx) => {
-        const ws = ctx.workbook.worksheets.getItem(args.sheet);
+        const ws = sheetOf(ctx, args.sheet);
         // copy() takes where to put the copy, not what to call it: the name is set after.
         const copy = ws.copy("End");
         if (args.new_name) copy.name = args.new_name;
         copy.load("name");
         await ctx.sync();
-        return { from: args.sheet, to: copy.name };
+        return { from: ws.name, to: copy.name };
       });
     },
 
     async "excel.protect_sheet"(args = {}) {
+      const protect = asBoolean(args.protect, "protect") ?? true;
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
-        if (args.protect === false) ws.protection.unprotect();
+        if (!protect) ws.protection.unprotect();
         else ws.protection.protect();
         await ctx.sync();
-        return { sheet: ws.name, protected: args.protect !== false };
+        return { sheet: ws.name, protected: protect };
       });
     },
 
@@ -157,19 +163,21 @@ export function extraVerbs(h) {
       // The type takes the same names as create_chart, since a model changing a chart's type
       // writes the same thing it wrote when making one.
       const type = args.chart_type === undefined ? null : chartType(args.chart_type);
+      const showLegend = asBoolean(args.show_legend, "show_legend");
+      const dataLabels = asBoolean(args.data_labels, "data_labels");
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const chart = ws.charts.getItem(args.chart);
         if (type) chart.chartType = type;
         if (args.title) chart.title.text = args.title;
-        if (args.show_legend !== undefined) chart.legend.visible = Boolean(args.show_legend);
+        if (showLegend !== undefined) chart.legend.visible = showLegend;
         const axisTitle = (axis, text) => {
           axis.title.visible = Boolean(text);
           if (text) axis.title.text = text;
         };
         if (args.x_axis_title !== undefined) axisTitle(chart.axes.categoryAxis, args.x_axis_title);
         if (args.y_axis_title !== undefined) axisTitle(chart.axes.valueAxis, args.y_axis_title);
-        if (args.data_labels !== undefined) chart.dataLabels.showValue = Boolean(args.data_labels);
+        if (dataLabels !== undefined) chart.dataLabels.showValue = dataLabels;
         await ctx.sync();
         return { chart: args.chart, title: args.title ?? null, ...(type ? { chart_type: type } : {}) };
       });
@@ -369,10 +377,11 @@ export function extraVerbs(h) {
           const data = pivot.dataHierarchies.add(pivot.hierarchies.getItem(v.field));
           if (v.by) data.summarizeBy = aggregation(v.by);
         }
-        if (args.refresh) pivot.refresh();
+        const refresh = asBoolean(args.refresh, "refresh") ?? false;
+        if (refresh) pivot.refresh();
         await ctx.sync();
         const after = await describePivot(ctx, pivot);
-        return { ...after, refreshed: Boolean(args.refresh) };
+        return { ...after, refreshed: refresh };
       });
     },
 
@@ -895,6 +904,9 @@ export function extraVerbs(h) {
     },
 
     async "excel.copy_range"(args = {}) {
+      if (!args.source || !args.dest) {
+        throw new HostError(CODES.INVALID, 'copy_range needs both source and dest addresses, e.g. source: "A1:B10", dest: "D1"');
+      }
       return run(async (ctx) => {
         const src = sheetOf(ctx, args.sheet);
         const srcRange = src.getRange(args.source);
@@ -940,8 +952,9 @@ export function extraVerbs(h) {
     },
 
     async "excel.rename_sheet"(args = {}) {
+      guardSheetName(args.new_name, { required: true });
       return run(async (ctx) => {
-        const ws = ctx.workbook.worksheets.getItem(args.sheet);
+        const ws = sheetOf(ctx, args.sheet);
         ws.name = args.new_name;
         await ctx.sync();
         return { from: args.sheet, to: args.new_name };
@@ -950,7 +963,7 @@ export function extraVerbs(h) {
 
     async "excel.delete_sheet"(args = {}) {
       return run(async (ctx) => {
-        const ws = ctx.workbook.worksheets.getItem(args.sheet);
+        const ws = sheetOf(ctx, args.sheet);
         ws.delete();
         await ctx.sync();
         return { deleted: args.sheet };
@@ -978,10 +991,11 @@ export function extraVerbs(h) {
     },
 
     async "excel.create_table"(args = {}) {
+      const hasHeaders = asBoolean(args.has_headers, "has_headers") ?? true;
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const range = ws.getRange(args.address);
-        const table = ws.tables.add(range, Boolean(args.has_headers ?? true));
+        const table = ws.tables.add(range, hasHeaders);
         if (args.name) table.name = args.name;
         table.load("name");
         await ctx.sync();
@@ -999,21 +1013,31 @@ export function extraVerbs(h) {
     },
 
     async "excel.sort_range"(args = {}) {
+      if (!args.address) throw new HostError(CODES.INVALID, "sort_range needs an address to sort, e.g. A1:D50");
+      guardAddress(args.address);
+      const keys = Array.isArray(args.keys) ? args.keys : [];
+      if (!keys.length) {
+        throw new HostError(CODES.INVALID, "sort_range needs keys: [{ column: 2, ascending: true }] — column numbers count from 1 inside the range");
+      }
+      const hasHeader = asBoolean(args.has_header, "has_header") ?? true;
+      const fields = keys.map((k) => ({
+        key: Math.max(0, Number(k.column ?? 1) - 1),
+        ascending: asBoolean(k.ascending, "ascending") ?? true,
+      }));
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const range = ws.getRange(args.address);
         // The catalogue counts columns from 1 within the range; Excel counts from 0.
-        const fields = (args.keys ?? []).map((k) => ({ key: Math.max(0, Number(k.column ?? 1) - 1), ascending: k.ascending !== false }));
-        range.sort.apply(fields, false, args.has_header !== false);
+        range.sort.apply(fields, false, hasHeader);
         await ctx.sync();
         return { sheet: ws.name, address: args.address, sorted_by: fields.length };
       });
     },
 
     async "excel.freeze_panes"(args = {}) {
+      const freeze = asBoolean(args.freeze, "freeze") ?? true;
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
-        const freeze = args.freeze !== false;
         if (freeze) ws.freezePanes.freezeAt(ws.getRange(args.address ?? "A2"));
         else ws.freezePanes.unfreeze();
         await ctx.sync();
@@ -1022,6 +1046,7 @@ export function extraVerbs(h) {
     },
 
     async "excel.set_named_range"(args = {}) {
+      guardDefinedName(args.name);
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const existing = ctx.workbook.names.getItemOrNullObject(args.name);
@@ -1040,6 +1065,7 @@ export function extraVerbs(h) {
     },
 
     async "excel.delete_named_range"(args = {}) {
+      guardDefinedName(args.name);
       return run(async (ctx) => {
         ctx.workbook.names.getItem(args.name).delete();
         await ctx.sync();
@@ -1091,13 +1117,14 @@ export function extraVerbs(h) {
     },
 
     async "excel.respond_to_comment"(args = {}) {
+      const resolve = asBoolean(args.resolve, "resolve") ?? false;
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const target = await commentOn(ctx, ws, args.cell);
         if (args.text) target.replies.add(args.text);
-        if (args.resolve) target.resolved = true;
+        if (resolve) target.resolved = true;
         await ctx.sync();
-        return { cell: args.cell, replied: Boolean(args.text), resolved: Boolean(args.resolve) };
+        return { cell: args.cell, replied: Boolean(args.text), resolved: resolve };
       });
     },
 
@@ -1190,9 +1217,11 @@ export function extraVerbs(h) {
         target.load("isNullObject,address");
         await ctx.sync();
         if (target.isNullObject) return { sheet: ws.name, replaced: 0 };
+        const matchCase = asBoolean(args.match_case, "match_case") ?? false;
+        const completeMatch = asBoolean(args.complete_match, "complete_match") ?? false;
         const count = target.replaceAll(String(args.query), String(args.replace ?? ""), {
-          matchCase: Boolean(args.match_case),
-          completeMatch: Boolean(args.complete_match),
+          matchCase,
+          completeMatch,
         });
         await ctx.sync();
         return { sheet: ws.name, address: bareAddress(target.address), replaced: count.value ?? 0 };
@@ -1200,7 +1229,9 @@ export function extraVerbs(h) {
     },
 
     async "excel.remove_duplicates"(args = {}) {
+      if (!args.address) throw new HostError(CODES.INVALID, "remove_duplicates needs an address covering the table or range, e.g. A1:D50");
       guardAddress(args.address);
+      const hasHeader = asBoolean(args.has_header, "has_header") ?? true;
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
         const range = ws.getRange(args.address);
@@ -1218,7 +1249,7 @@ export function extraVerbs(h) {
         } else {
           cols = Array.from({ length: range.columnCount }, (_, i) => i);
         }
-        const res = range.removeDuplicates(cols, args.has_header !== false);
+        const res = range.removeDuplicates(cols, hasHeader);
         res.load(["removed", "uniqueRemaining"]);
         await ctx.sync();
         return { sheet: ws.name, address: bareAddress(range.address), removed: res.removed, remaining: res.uniqueRemaining };
@@ -1239,7 +1270,11 @@ export function extraVerbs(h) {
     },
 
     async "excel.set_internal_link"(args = {}) {
+      if (!args.cell) throw new HostError(CODES.INVALID, 'cell is the cell that receives the link, e.g. "A1"');
       guardAddress(args.cell);
+      if (typeof args.target_sheet !== "string" || !args.target_sheet.trim()) {
+        throw new HostError(CODES.INVALID, 'target_sheet is the sheet the link goes to, e.g. "Sheet2"');
+      }
       const targetCell = bareAddress(args.target_cell ?? "A1");
       const targetRef = `${quoteSheet(args.target_sheet)}!${targetCell}`;
       return run(async (ctx) => {
@@ -1362,7 +1397,7 @@ export function extraVerbs(h) {
         slice.load("address,values");
         await ctx.sync();
 
-        const hasHeader = args.has_header !== false;
+        const hasHeader = asBoolean(args.has_header, "has_header") ?? true;
         const headers = hasHeader ? slice.values[0] : Array.from({ length: cCount }, (_, i) => `Column ${i + 1}`);
         const dataRows = hasHeader ? slice.values.slice(1) : slice.values;
         const columns = [];
@@ -1454,7 +1489,7 @@ export function extraVerbs(h) {
       return run(async (ctx) => {
         const { table } = await tableOf(ctx, args);
         table.load(["name", "worksheet/name"]);
-        const show = args.show !== false;
+        const show = asBoolean(args.show, "show") ?? true;
         table.showTotals = show;
         await ctx.sync();
         if (show && args.totals && typeof args.totals === "object") {
@@ -1620,8 +1655,8 @@ export function extraVerbs(h) {
 
     async "excel.clean_range"(args = {}) {
       if (!args.address) throw new HostError(CODES.INVALID, "address is required");
-      const doTrim = args.trim !== false;
-      const doCoerce = args.coerce_numbers !== false;
+      const doTrim = asBoolean(args.trim, "trim") ?? true;
+      const doCoerce = asBoolean(args.coerce_numbers, "coerce_numbers") ?? true;
       const textCase = String(args.text_case ?? "none").toLowerCase();
       if (!["none", "title", "upper", "lower"].includes(textCase)) {
         throw new HostError(CODES.INVALID, `text_case must be none, title, upper, or lower; got ${JSON.stringify(args.text_case)}`);
@@ -1788,7 +1823,8 @@ export function extraVerbs(h) {
           series.format?.fill?.setSolidColor?.(color);
           if (series.format?.line) series.format.line.color = color;
         }
-        if (args.show_data_labels !== undefined) series.hasDataLabels = Boolean(args.show_data_labels);
+        const showDataLabels = asBoolean(args.show_data_labels, "show_data_labels");
+        if (showDataLabels !== undefined) series.hasDataLabels = showDataLabels;
         if (series.dataLabels) {
           if (typeof args.show_percentage === "boolean") series.dataLabels.showPercentage = args.show_percentage;
           if (typeof args.show_category === "boolean") series.dataLabels.showCategoryName = args.show_category;

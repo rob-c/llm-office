@@ -300,10 +300,10 @@ function installByHand({ a, home, platform, xml, url }) {
  * Where the pane will be fetched from, and why that address: an explicit --url, then
  * --self-hosted, then the address remembered from the last install, then GitHub Pages.
  */
-export function resolveSource({ args, state, fallback = null }) {
-  if (args.url) return { raw: args.url, how: args.selfHosted ? "self-hosted, --url" : "--url" };
-  if (args.selfHosted) return { raw: SELF_HOSTED_URL, how: "self-hosted, the default address of npm run serve" };
-  if (state.pagesUrl) return { raw: state.pagesUrl, how: "remembered from the last install" };
+export function resolveSource({ args, state, fallback = null } = {}) {
+  if (args?.url) return { raw: args.url, how: args.selfHosted ? "self-hosted, --url" : "--url" };
+  if (args?.selfHosted) return { raw: SELF_HOSTED_URL, how: "self-hosted, the default address of npm run serve" };
+  if (state?.pagesUrl) return { raw: state.pagesUrl, how: "remembered from the last install" };
   if (fallback?.url) return { raw: fallback.url, how: `the default: ${fallback.source}` };
   return null;
 }

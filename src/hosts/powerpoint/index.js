@@ -6,7 +6,7 @@
 
 import { HostError, CODES, asHostError } from "../../core/errors.js";
 import { normaliseColour, normaliseColours } from "../../core/colour.js";
-import { VERBS } from "../../core/verbs.js";
+import { VERBS, asBoolean } from "../../core/verbs.js";
 import { refuseExternalWrite } from "../../core/external.js";
 import "./verbs.js"; // this host's part of the catalogue
 import { pptAnchor, parseAnchor } from "../../core/citations.js";
@@ -721,14 +721,16 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
 
     async "ppt.format_shape"(args = {}) {
       const colour = normaliseColour(args.color, "color");
+      const bold = asBoolean(args.bold, "bold");
+      const italic = asBoolean(args.italic, "italic");
       return run(async (ctx) => {
         const shape = await shapeOn(ctx, args.slide, args.shape);
         shape.load("textFrame/textRange/font/bold,textFrame/textRange/font/italic,textFrame/textRange/font/size,textFrame/textRange/font/color");
         await ctx.sync();
         const font = shape.textFrame.textRange.font;
         const before = { bold: font.bold, italic: font.italic, size: font.size, color: font.color };
-        if (args.bold !== undefined) font.bold = Boolean(args.bold);
-        if (args.italic !== undefined) font.italic = Boolean(args.italic);
+        if (bold !== undefined) font.bold = bold;
+        if (italic !== undefined) font.italic = italic;
         if (args.size !== undefined) font.size = args.size;
         if (colour !== undefined) font.color = colour;
         // Alignment belongs to the text's paragraphs, not to the frame around them.

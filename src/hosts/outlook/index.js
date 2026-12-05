@@ -5,7 +5,7 @@
 // Calendar Invite window for the user to inspect and send manually.
 
 import { HostError, CODES, asHostError } from "../../core/errors.js";
-import { VERBS } from "../../core/verbs.js";
+import { VERBS, asBoolean } from "../../core/verbs.js";
 import { refuseExternalWrite } from "../../core/external.js";
 import { fitToBudget, snapshotText, clip } from "../../core/snapshot.js";
 import "./verbs.js";
@@ -270,13 +270,15 @@ export function createOutlookAdapter({ Office = globalThis.Office } = {}) {
       const it = item();
       const body = String(args.body ?? "");
       if (!body.trim()) throw new HostError(CODES.INVALID, "body is required for open_reply_draft");
-      const htmlBody = args.html ? body : escapeHtml(body);
-      const fn = args.reply_all ? it.displayReplyAllForm : it.displayReplyForm;
+      const html = asBoolean(args.html, "html") ?? false;
+      const replyAll = asBoolean(args.reply_all, "reply_all") ?? false;
+      const htmlBody = html ? body : escapeHtml(body);
+      const fn = replyAll ? it.displayReplyAllForm : it.displayReplyForm;
       if (typeof fn !== "function") {
         throw new HostError(CODES.UNSUPPORTED, "open_reply_draft is only available when reading an email (in compose mode, edit the draft directly with outlook.set_body)");
       }
       fn.call(it, { htmlBody });
-      return { ok: true, reply_all: Boolean(args.reply_all), note: "Reply draft opened for review — nothing was sent." };
+      return { ok: true, reply_all: replyAll, note: "Reply draft opened for review — nothing was sent." };
     },
 
     async "outlook.create_meeting_draft"(args = {}) {
@@ -474,8 +476,9 @@ export function createOutlookAdapter({ Office = globalThis.Office } = {}) {
         return { verb: "outlook.set_subject", args: { subject: await readSubject(it) } };
       }
       if (verb === "outlook.set_body") {
-        const before = await asyncResult((cb) => it.body.getAsync(args.html ? "html" : "text", cb));
-        return { verb: "outlook.set_body", args: { body: String(before ?? ""), mode: "replace", html: Boolean(args.html) } };
+        const html = asBoolean(args.html, "html") ?? false;
+        const before = await asyncResult((cb) => it.body.getAsync(html ? "html" : "text", cb));
+        return { verb: "outlook.set_body", args: { body: String(before ?? ""), mode: "replace", html } };
       }
       if (verb === "outlook.set_categories") {
         return { verb: "outlook.set_categories", args: { add: args.remove ?? [], remove: args.add ?? [] } };

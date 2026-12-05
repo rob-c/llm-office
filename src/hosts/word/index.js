@@ -6,7 +6,7 @@
 
 import { HostError, CODES, asHostError } from "../../core/errors.js";
 import { normaliseColour } from "../../core/colour.js";
-import { VERBS } from "../../core/verbs.js";
+import { VERBS, asBoolean } from "../../core/verbs.js";
 import { refuseExternalWrite } from "../../core/external.js";
 import "./verbs.js"; // this host's part of the catalogue
 import { wordAnchor, hashText, parseAnchor } from "../../core/citations.js";
@@ -675,8 +675,8 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       if (size !== undefined && !(size > 0 && size <= 400)) {
         throw new HostError(CODES.INVALID, `size is a font size in points (1–400), and ${JSON.stringify(args.size)} is not`);
       }
-      const bold = args.bold === undefined || args.bold === null ? undefined : Boolean(args.bold);
-      const italic = args.italic === undefined || args.italic === null ? undefined : Boolean(args.italic);
+      const bold = asBoolean(args.bold, "bold");
+      const italic = asBoolean(args.italic, "italic");
       const fontName = args.font === undefined || args.font === null ? undefined : String(args.font).trim();
       if (fontName !== undefined && !fontName) throw new HostError(CODES.INVALID, "font is a font name, e.g. \"Calibri\"");
       if ([colour, size, bold, italic, fontName].every((v) => v === undefined)) {
@@ -716,8 +716,14 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     },
 
     async "word.insert_table"(args = {}) {
-      const rows = Number(args.rows ?? 1);
-      const cols = Number(args.cols ?? 1);
+      const rows = Number(args.rows ?? (Array.isArray(args.cells) ? args.cells.length : 1));
+      const cols = Number(args.cols ?? (Array.isArray(args.cells) && Array.isArray(args.cells[0]) ? args.cells[0].length : 1));
+      if (!Number.isInteger(rows) || rows < 1 || rows > 100) {
+        throw new HostError(CODES.INVALID, `rows must be an integer between 1 and 100, and “${clip(args.rows, 20)}” is not`);
+      }
+      if (!Number.isInteger(cols) || cols < 1 || cols > 20) {
+        throw new HostError(CODES.INVALID, `cols must be an integer between 1 and 20, and “${clip(args.cols, 20)}” is not`);
+      }
       return run(async (ctx) => {
         const values = args.cells ?? Array.from({ length: rows }, () => Array(cols).fill(""));
         // A table goes in at the end of the body: the paragraph index is where it starts, so
@@ -757,6 +763,7 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     },
 
     async "word.reply_comment"(args = {}) {
+      const resolve = asBoolean(args.resolve, "resolve") ?? false;
       return run(async (ctx) => {
         const comments = ctx.document.body.getComments();
         comments.load("items/id");
@@ -764,9 +771,9 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         const target = comments.items.find((c) => String(c.id) === String(args.comment_id));
         if (!target) throw new HostError(CODES.INVALID, `there is no comment ${args.comment_id}`);
         target.reply(args.text ?? "");
-        if (args.resolve) target.resolved = true;
+        if (resolve) target.resolved = true;
         await ctx.sync();
-        return { comment_id: String(args.comment_id), replied: true, resolved: Boolean(args.resolve) };
+        return { comment_id: String(args.comment_id), replied: true, resolved: resolve };
       });
     },
 
@@ -817,10 +824,11 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         const before = cell.value;
         // Shading is the cell's own property; the text's colour and weight are the font's.
         // Two cell colours, not a whole table rebuilt to recolour them (seen live, 2026-12-01).
+        const bold = asBoolean(args.bold, "bold");
         cell.value = String(args.text ?? "");
         if (fill !== undefined) cell.shadingColor = fill;
         if (textColor !== undefined) cell.body.font.color = textColor;
-        if (args.bold !== undefined) cell.body.font.bold = Boolean(args.bold);
+        if (bold !== undefined) cell.body.font.bold = bold;
         await ctx.sync();
         return {
           table: args.table,
@@ -830,8 +838,8 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
           text: String(args.text ?? ""),
           ...(fill !== undefined ? { fill } : {}),
           ...(textColor !== undefined ? { text_color: textColor } : {}),
-          ...(args.bold !== undefined ? { bold: Boolean(args.bold) } : {}),
-          changed: ["text", ...(fill !== undefined ? ["fill"] : []), ...(textColor !== undefined ? ["text colour"] : []), ...(args.bold !== undefined ? ["bold"] : [])],
+          ...(bold !== undefined ? { bold } : {}),
+          changed: ["text", ...(fill !== undefined ? ["fill"] : []), ...(textColor !== undefined ? ["text colour"] : []), ...(bold !== undefined ? ["bold"] : [])],
         };
       });
     },
@@ -955,9 +963,10 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         const target = comments.items.find((c) => String(c.id) === String(args.comment_id));
         if (!target) throw new HostError(CODES.INVALID, `there is no comment ${args.comment_id}`);
         const before = Boolean(target.resolved);
-        target.resolved = args.resolved !== false;
+        const resolved = asBoolean(args.resolved, "resolved") ?? true;
+        target.resolved = resolved;
         await ctx.sync();
-        return { comment_id: String(args.comment_id), resolved: args.resolved !== false, before };
+        return { comment_id: String(args.comment_id), resolved, before };
       });
     },
 

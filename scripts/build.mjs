@@ -40,6 +40,7 @@ export const MANIFEST_HOSTS = ["Workbook", "Document", "Presentation"];
 
 const STATIC_IMPORT = /^[ \t]*import\s*\{([\s\S]*?)\}[ \t]*from[ \t]*(["'])([^"']+)\2[ \t]*;?/gm;
 const BARE_IMPORT = /^[ \t]*import[ \t]*(["'])([^"']+)\1[ \t]*;?/gm;
+const EXPORT_REEXPORT = /^[ \t]*export[ \t]*\{([^}]*)\}[ \t]*from[ \t]*(["'])([^"']+)\2[ \t]*;?/gm;
 const EXPORT_LIST = /^[ \t]*export[ \t]*\{([^}]*)\}[ \t]*;?/gm;
 const EXPORT_STAR = /^[ \t]*export[ \t]*\*[ \t]*from[ \t]*(["'])([^"']+)\1[ \t]*;?/gm;
 const EXPORT_DECL = /^[ \t]*export[ \t]+(async[ \t]+function[ \t]*\*?|function[ \t]*\*?|class|const|let|var)[ \t]+([A-Za-z_$][\w$]*)/gm;
@@ -70,11 +71,18 @@ const bindings = (list) =>
 export function transformModule(source, key) {
   const exported = new Map();
   const stars = [];
+  let reexports = 0;
   let body = source;
 
   body = body.replace(EXPORT_STAR, (_whole, _quote, spec) => {
     const name = `__llmStar${stars.length}`;
     stars.push(name);
+    return `const ${name} = await __llmRequire(${JSON.stringify(resolveSpecifier(spec, key))});`;
+  });
+  body = body.replace(EXPORT_REEXPORT, (_whole, list, _quote, spec) => {
+    const name = `__llmRe${reexports}`;
+    reexports += 1;
+    for (const { from, to } of bindings(list)) exported.set(to, `${name}.${from}`);
     return `const ${name} = await __llmRequire(${JSON.stringify(resolveSpecifier(spec, key))});`;
   });
   body = body.replace(STATIC_IMPORT, (_whole, list, _quote, spec) => {
@@ -118,7 +126,7 @@ export function bundle(entry = "src/ui/app.js", root = ROOT) {
     seen.add(key);
     const source = readFileSync(join(root, key), "utf8");
     const deps = [];
-    for (const pattern of [STATIC_IMPORT, BARE_IMPORT, EXPORT_STAR]) {
+    for (const pattern of [STATIC_IMPORT, BARE_IMPORT, EXPORT_STAR, EXPORT_REEXPORT]) {
       pattern.lastIndex = 0;
       for (const match of source.matchAll(pattern)) deps.push(resolveSpecifier(match[match.length - 1], key));
     }

@@ -13,6 +13,8 @@
 // are in hosts/<host>/verbs.js and register themselves here when that adapter loads, so
 // a pane carries one host's catalogue, not three. core/catalogue.js is all of them.
 
+import { HostError, CODES } from "./errors.js";
+
 /** Kept in step with core/vision.js; the schema text needs a number. */
 export const MAX_WIDTH_HINT = 1024;
 
@@ -46,6 +48,23 @@ export const grid = (values) => {
   const cols = Math.max(...values.map((r) => (Array.isArray(r) ? r.length : 1)));
   return `${rows}×${cols}`;
 };
+
+/**
+ * Strict boolean argument parser: real booleans, common stringified booleans ("true"/"false",
+ * "yes"/"no", "1"/"0"), and 1/0 are accepted; undefined/null/"" mean "not provided"; anything
+ * else is refused instead of silently turning on via truthiness (`Boolean("false") === true`).
+ */
+export function asBoolean(value, name = "value") {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const t = value.trim().toLowerCase();
+    if (t === "true" || t === "yes" || t === "1") return true;
+    if (t === "false" || t === "no" || t === "0") return false;
+  }
+  if (value === 1 || value === 0) return Boolean(value);
+  throw new HostError(CODES.INVALID, `${name} is true or false, and “${clip(value, 20)}” is neither`);
+}
 
 /** @type {Record<string, object>} */
 const RAW = {};

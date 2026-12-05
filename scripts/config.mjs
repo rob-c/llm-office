@@ -216,15 +216,15 @@ export function readHostSettings({ home, host, origin }) {
     return { status: "missing-container", settings: null, mtimeMs: 0, dbPath: null };
   }
   const dir = locateHostOriginDir({ home, host, origin, create: false });
-  if (!dir) return { status: "empty", settings: null, mtimeMs: 0, dbPath: null };
+  if (!dir) return { status: "absent", settings: null, mtimeMs: 0, dbPath: null };
   const dbPath = join(dir, "LocalStorage", "localstorage.sqlite3");
-  if (!existsSync(dbPath)) return { status: "empty", settings: null, mtimeMs: 0, dbPath };
+  if (!existsSync(dbPath)) return { status: "absent", settings: null, mtimeMs: 0, dbPath };
 
   let db;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
     const row = db.prepare("SELECT value FROM ItemTable WHERE key = ?").get(STORAGE_KEY);
-    if (!row || !row.value) return { status: "empty", settings: null, mtimeMs: 0, dbPath };
+    if (!row || !row.value) return { status: "absent", settings: null, mtimeMs: 0, dbPath };
     const text = Buffer.from(row.value).toString("utf16le");
     const settings = normalise(JSON.parse(text));
     const walPath = `${dbPath}-wal`;
@@ -290,7 +290,7 @@ export function writeHostSettings({ home, host, origin, settings, dryRun = false
 export function deleteHostSettings({ home, host, origin, dryRun = false }) {
   const existing = readHostSettings({ home, host, origin });
   if (existing.status === "missing-container") return { status: "missing-container", dbPath: null };
-  if (existing.status !== "present") return { status: "empty", dbPath: existing.dbPath };
+  if (existing.status !== "present") return { status: "absent", dbPath: existing.dbPath };
   if (dryRun) return { status: "would-clear", dbPath: existing.dbPath };
   let db;
   try {
