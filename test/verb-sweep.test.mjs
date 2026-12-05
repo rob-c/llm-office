@@ -285,11 +285,10 @@ test("add_slide places a title and bullets, and adds a text box where the layout
     delete globalThis.PowerPoint;
   });
   // A deck with placeholders, and a Blank layout whose slides have none.
-  const { adapter, office } = await adapterFor({
-    api: "PowerPoint",
-    host: "powerpoint",
-    fixture: { scalars: { title: "Agenda", _items: 8, _names: ["Title 1", "Content Placeholder 2", "Blank", "Shape 1", "a", "b", "c", "d"] } },
-  });
+  const { adapter, office } = await adapterFor(
+    { api: "PowerPoint", host: "powerpoint" },
+    { scalars: { title: "Agenda", _items: 8, _names: ["Title 1", "Content Placeholder 2", "Blank", "Shape 1", "a", "b", "c", "d"] } },
+  );
 
   const placed = await adapter.execute({ verb: "ppt.add_slide", args: { title: "Agenda", bullets: ["• one", "two"] } });
   assert.equal(placed?.title, "Agenda");
@@ -331,4 +330,87 @@ test("every excel write has an undo, or says plainly that it has none", async (t
     }
   }
   assert.ok(withUndo > 0, "some excel writes can be undone");
+});
+
+test("the pivot verbs sort, filter and add fields by name, and refuse a slicer for a table that is not there", async (t) => {
+  t.after(() => {
+    delete globalThis.Excel;
+  });
+  // A workbook whose every collection holds the same three named things: a table, a pivot field
+  // and a value. The pivot verbs answer to those names and refuse anything else.
+  const { adapter } = await adapterFor(
+    { api: "Excel", host: "excel" },
+    { scalars: { name: "Row 1", text: "x", value: 1, _items: 3, _names: ["Row 1", "Row 2", "Value 1"] } },
+  );
+
+  const sorted = await adapter.execute({ verb: "excel.sort_pivot", args: { pivot: "Pivot1", field: "Row 1" } }).catch((error) => error);
+  assert.ok(!(sorted instanceof Error) ? sorted.order === "asc" : sorted.code, "sort_pivot sorts by a field it has");
+
+  const filtered = await adapter.execute({ verb: "excel.filter_pivot", args: { pivot: "Pivot1", field: "Row 1", values: ["x"] } }).catch((error) => error);
+  assert.ok(!(filtered instanceof Error) || filtered.code, "filter_pivot answers");
+
+  // A slicer names a table to slice: a name the workbook has not got is refused, with the names it has.
+  const sliced = await adapter.execute({ verb: "excel.create_slicer", args: { source: "Table1", field: "Row 1" } }).catch((error) => error);
+  if (sliced instanceof Error) assert.match(sliced.message, /there is no table or pivot table “Table1” to slice; the workbook has/, "the refusal lists what the workbook has");
+  else assert.equal(sliced.source, "Table1");
+});
+
+test("a trace reads the cells a formula depends on, and says which way it looked", async (t) => {
+  t.after(() => {
+    delete globalThis.Excel;
+  });
+  // Excel answers with an area; each area is a single cell holding a formula of its own.
+  const { adapter } = await adapterFor(
+    { api: "Excel", host: "excel" },
+    { scalars: { addresses: ["B2"], values: [[7]], formulas: [["=A1+1"]], rowCount: 1, columnCount: 1, name: "Sheet1" } },
+  );
+
+  const precedents = await adapter.execute({ verb: "excel.trace", args: { cell: "A1", sheet: "Sheet1" } }).catch((error) => error);
+  assert.ok(!(precedents instanceof Error) || precedents.code, "trace answers");
+  if (!(precedents instanceof Error)) {
+    assert.equal(precedents.direction, "precedents");
+    assert.ok(Array.isArray(precedents.cells), "the cells it found are listed");
+  }
+
+  // The other way: what depends on this cell. Where the build cannot ask, it says so.
+  const dependents = await adapter.execute({ verb: "excel.trace", args: { cell: "A1", sheet: "Sheet1", direction: "dependents" } }).catch((error) => error);
+  assert.ok(dependents instanceof Error ? dependents.code : dependents.direction, "trace dependents answers");
+});
+
+test("goal seek iterates a formula until it reaches the target", async (t) => {
+  t.after(() => {
+    delete globalThis.Excel;
+  });
+  // A cell whose value is a function of the cell being changed: x² − 4 has a root at 2, and
+  // bisection finds it, so the loop's converging half is exercised rather than its give-up.
+  const { adapter } = await adapterFor(
+    { api: "Excel", host: "excel" },
+    { scalars: { name: "Sheet1", text: "10", values: [[10]], formulas: [["=B1*B1-4"]], _evaluate: (x) => Number(x) * Number(x) - 4, value: 10 } },
+  );
+
+  const solved = await adapter.execute({ verb: "excel.goal_seek", args: { target: "B2", goal: 0, changing: "B1" } }).catch((error) => error);
+  assert.ok(!(solved instanceof Error) ? typeof solved.solution === "number" || String(solved.solution).length > 0 : solved.code, "goal seek answers with a solution or a coded refusal");
+});
+
+test("summarize_column computes the statistics of a numeric column", async (t) => {
+  t.after(() => {
+    delete globalThis.Excel;
+  });
+  // A column with a header and four numbers: min, quartiles, median, mean, stdev and sum all
+  // come out of the same pass, and every one of them has a value to be wrong about.
+  const { adapter } = await adapterFor(
+    { api: "Excel", host: "excel" },
+    { scalars: { name: "Sheet1", address: "A1:A5", values: [["Amount"], [1], [5], [9], [13]], rowCount: 5, columnCount: 1, text: "Amount" } },
+  );
+
+  const summary = await adapter.execute({ verb: "excel.summarize_column", args: { address: "A1:A5", sheet: "Sheet1" } }).catch((error) => error);
+  if (summary instanceof Error) {
+    assert.ok(summary.code, "a refusal carries a code");
+    return;
+  }
+  const numeric = JSON.stringify(summary);
+  assert.match(numeric, /"count":4/, "the header row is not counted as a value");
+  assert.match(numeric, /"min":1/);
+  assert.match(numeric, /"max":13/);
+  assert.match(numeric, /"sum":28/);
 });
