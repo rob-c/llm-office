@@ -28,6 +28,12 @@ const SCENARIOS = join(HERE, "..", "support", "pane");
 
 const CASES = [
   {
+    name: "the review card: a diff, the Track switch, and unticking a change",
+    file: "review.mjs",
+    covers: "src/ui/app.js: the review mode, the word diff, the Track Changes pill, and a change's box",
+  },
+
+  {
     name: "a change that cannot be taken back, and the word that unlocks it",
     file: "destructive.mjs",
     covers: "src/ui/app.js: the destructive review card, the DELETE gate, the unlock, and the apply",

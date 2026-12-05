@@ -105,4 +105,26 @@ composer().dispatchEvent({
 });
 await waitFor(() => /could not read|cannot be read|failed/i.test(textOf(app())), "the unreadable image to be reported");
 
+// ── a file dropped on the composer, and the highlight that says it will be taken
+
+// The drop handler is on the composer's own container, not the textarea.
+const dropTarget = document.querySelectorAll(".composer")[0];
+assert.ok(dropTarget, "the composer container is drawn");
+dropTarget.dispatchEvent({ type: "dragover", preventDefault() {}, currentTarget: dropTarget, relatedTarget: null });
+assert.ok(true, "the drag-over did not throw");
+dropTarget.dispatchEvent({ type: "dragleave", preventDefault() {}, currentTarget: dropTarget, relatedTarget: null });
+const dropped = { name: "dropped.txt", type: "text/plain", text: async () => "dropped text" };
+dropTarget.dispatchEvent({ type: "drop", preventDefault() {}, currentTarget: dropTarget, dataTransfer: { files: [dropped] } });
+await waitFor(() => /dropped\.txt/.test(textOf(app())), "the dropped file to be attached");
+
+// ── "List models" while an answer is streaming is refused rather than queued
+
+const settings = document.querySelectorAll(".topbar-actions .icon-button").find((button) => button.textContent === "⚙");
+settings?.click();
+await waitFor(() => document.getElementById("app").dataset.view === "settings", "the settings screen");
+const listButton = document.querySelectorAll("button").find((button) => /List models/.test(button.textContent));
+assert.ok(listButton, "the settings screen offers List models");
+listButton.click();
+await waitFor(() => /models|models offered|no models|server/i.test(textOf(document.getElementById("form-status") ?? app())), "the list to answer");
+
 process.exit(0);

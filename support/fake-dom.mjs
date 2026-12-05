@@ -293,6 +293,14 @@ class FakeElement extends FakeNodeBase {
 
   // ── a very small selector engine: #id, .class, tag, and descendant combinators
 
+  /** Does this element contain that one? A drag-leave asks, so a drag between children is not
+   *  reported as leaving the parent. */
+  contains(node) {
+    if (!node) return false;
+    for (let at = node; at; at = at.parentElement ?? at.parentNode) if (at === this) return true;
+    return false;
+  }
+
   matches(selector) {
     return String(selector)
       .split(",")
