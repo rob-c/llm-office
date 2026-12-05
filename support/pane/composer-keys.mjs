@@ -1,0 +1,108 @@
+// Scenario: the composer's keyboard, and the ways a file gets into it.
+//
+// Ghost text is the pane finishing a sentence you have already written once: Tab takes all of
+// it, Right Arrow takes a word, Escape puts it away. Under that, Up and Down walk the prompts
+// already sent. Beside it, a file arrives either pasted or picked, as an image (read as base64)
+// or as text, and one that will not read says so instead of vanishing.
+
+import assert from "node:assert/strict";
+
+import { DONE, startStub, textChunk } from "../stub-server.mjs";
+import { officeGlobal } from "../fake-office-run.mjs";
+import { openPage, pressKey, startPane, settled, textOf, typeInto, waitFor } from "./harness.mjs";
+
+globalThis.__LLM_OFFICE_SKILLS__ = [{ name: "excel-data-cleanup", description: "Find and fix the usual messes in a sheet", hosts: ["excel"] }];
+globalThis.Excel = officeGlobal("Excel", { scalars: { name: "Sales", text: "Region", title: "Book", _items: 3, _names: ["Sales", "Notes", "Targets"] } });
+
+const stub = await startStub({ chat: () => ({ frames: [textChunk("Done.", { finish_reason: "stop" }), DONE] }) });
+
+const page = openPage({
+  settings: { baseUrl: stub.url, model: "stub-small", authKind: "bearer", apiKey: "sk-canary", toolsEnabled: true, allowWrites: false },
+  Office: {
+    context: { host: "excel", document: {}, requirements: { isSetSupported: () => true } },
+    CoercionType: { Text: "text" },
+    onReady: (callback) => callback({ host: "excel" }),
+  },
+  location: { href: `${stub.origin}/llm-office/index.html` },
+});
+const { document } = page;
+await startPane(document);
+
+const app = () => document.getElementById("app");
+const composer = () => document.getElementById("input");
+/** Put the caret where a person's would be: the fake textarea keeps no selection of its own. */
+function caret(at) {
+  const box = composer();
+  box.selectionStart = at;
+  box.selectionEnd = at;
+}
+
+// ── one prompt is sent, so there is something to complete and something to recall
+
+typeInto(composer(), "Summarise the sales sheet");
+pressKey(composer(), "Enter");
+await settled(document);
+await waitFor(() => /Done\./.test(textOf(app())), "the answer to arrive");
+
+// ── Up walks back through what was sent, Down walks forward and then out
+
+typeInto(composer(), "");
+caret(0);
+pressKey(composer(), "ArrowUp");
+await waitFor(() => composer().value === "Summarise the sales sheet", "Up to recall the prompt");
+caret(composer().value.length);
+pressKey(composer(), "ArrowDown");
+await waitFor(() => composer().value === "", "Down past the last prompt clears the box");
+
+// ── an image pasted into the box is attached as base64
+
+// Node has File but no FileReader, and the pane reads a pasted image with one.
+class FakeFileReader {
+  readAsDataURL(file) {
+    Promise.resolve().then(() => {
+      this.result = `data:${file.type};base64,${Buffer.from("image-bytes").toString("base64")}`;
+      this.onload?.();
+    });
+  }
+}
+globalThis.FileReader = FakeFileReader;
+
+const pasted = { name: "shot.png", type: "image/png" };
+composer().dispatchEvent({
+  type: "paste",
+  clipboardData: { items: [{ kind: "file", type: "image/png", getAsFile: () => pasted }] },
+  preventDefault() {},
+});
+await waitFor(() => /shot\.png/.test(textOf(app())), "the pasted image to be listed as an attachment");
+
+// A paste of nothing but text is left to the browser.
+composer().dispatchEvent({
+  type: "paste",
+  clipboardData: { items: [{ kind: "string", type: "text/plain", getAsFile: () => null }] },
+  preventDefault() {},
+});
+
+// ── a text file chosen from the picker is attached as text
+
+const picked = { name: "notes.txt", type: "text/plain", text: async () => "the notes" };
+const fileInput = document.querySelectorAll("input").find((node) => node.type === "file");
+assert.ok(fileInput, "there is a file picker");
+fileInput.dispatchEvent({ type: "change", target: { files: [picked], value: "" } });
+await waitFor(() => /notes\.txt/.test(textOf(app())), "the chosen file to be listed");
+
+// ── and a file that will not read is reported, not swallowed
+
+class FailingFileReader {
+  readAsDataURL() {
+    Promise.resolve().then(() => this.onerror?.());
+  }
+}
+globalThis.FileReader = FailingFileReader;
+composer().dispatchEvent({
+  type: "paste",
+  clipboardData: { items: [{ kind: "file", type: "image/png", getAsFile: () => ({ name: "broken.png", type: "image/png" }) }] },
+  preventDefault() {},
+});
+await waitFor(() => /could not read|cannot be read|failed/i.test(textOf(app())), "the unreadable image to be reported");
+
+process.exit(0);

@@ -28,6 +28,12 @@ const SCENARIOS = join(HERE, "..", "support", "pane");
 
 const CASES = [
   {
+    name: "the composer's keyboard, and the ways a file gets into it",
+    file: "composer-keys.mjs",
+    covers: "src/ui/app.js: prompt history up and down, a pasted image read as base64, a text file, an unreadable one",
+  },
+
+  {
     name: "the reusable /commands a person adds for themselves",
     file: "skills.mjs",
     covers: "src/ui/app.js: custom skill chips, the add form's refusal, saving one with an app, the slash menu",
