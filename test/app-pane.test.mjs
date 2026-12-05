@@ -28,6 +28,23 @@ const SCENARIOS = join(HERE, "..", "support", "pane");
 
 const CASES = [
   {
+    name: "the reusable /commands a person adds for themselves",
+    file: "skills.mjs",
+    covers: "src/ui/app.js: custom skill chips, the add form's refusal, saving one with an app, the slash menu",
+  },
+
+  {
+    name: "the config copied between apps, pasted, exported, and refused",
+    file: "config-io.mjs",
+    covers: "src/ui/app.js: the copy/paste/export panel, includeSecrets, the JSON that will not parse",
+  },
+  {
+    name: "switching model server from the header",
+    file: "profiles.mjs",
+    covers: "src/ui/app.js: the model pill's popover, choosing a profile, and the way to Manage",
+  },
+
+  {
     file: "settings.mjs",
     what: "a first run with no Office: the settings screen, saved profiles, listing models, a refused save, clearing, the network panel",
   },
