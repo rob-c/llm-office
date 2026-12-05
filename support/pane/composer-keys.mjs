@@ -46,6 +46,29 @@ pressKey(composer(), "Enter");
 await settled(document);
 await waitFor(() => /Done\./.test(textOf(app())), "the answer to arrive");
 
+// ── ghost text: the pane finishes a sentence it has seen before, and hands it over three ways
+
+const ghostLayer = () => textOf(document.getElementById("ghost-layer"));
+
+typeInto(composer(), "Summ");
+await waitFor(() => /arise the sales sheet/.test(ghostLayer()), "the ghost suggestion");
+pressKey(composer(), "Tab");
+await waitFor(() => composer().value === "Summarise the sales sheet", "Tab takes the whole suggestion");
+
+// Right Arrow takes one word, not the sentence, and only with the caret at the end.
+typeInto(composer(), "Summ");
+caret(composer().value.length);
+await waitFor(() => /arise the sales sheet/.test(ghostLayer()), "the ghost again");
+pressKey(composer(), "ArrowRight");
+await waitFor(() => composer().value.length > "Summ".length, "Right Arrow to take the next word");
+assert.ok(composer().value.startsWith("Summ"), "and to keep what was typed in front of it");
+
+// Escape puts it away, so a person is not told what to write.
+typeInto(composer(), "Summ");
+await waitFor(() => /arise the sales sheet/.test(ghostLayer()), "the ghost one more time");
+pressKey(composer(), "Escape");
+await waitFor(() => !/arise the sales sheet/.test(ghostLayer()), "Escape to put it away");
+
 // ── Up walks back through what was sent, Down walks forward and then out
 
 typeInto(composer(), "");

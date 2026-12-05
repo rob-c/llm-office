@@ -28,6 +28,12 @@ const SCENARIOS = join(HERE, "..", "support", "pane");
 
 const CASES = [
   {
+    name: "a mailbox, and the handoffs out of it",
+    file: "outlook.mjs",
+    covers: "src/ui/app.js: the Outlook host, the bubble's Copy and the three cross-app handoff prompts",
+  },
+
+  {
     name: "the history view, and opening a saved conversation from it",
     file: "history-load.mjs",
     covers: "src/ui/app.js: refreshSavedHistory, the history rows, loadConversationIntoState, and deleting one",
