@@ -1360,10 +1360,10 @@ function settingsView() {
         if (fieldModel) fieldModel.value = models[0].id;
       }
     } catch (error) {
-      messages.replaceChildren(
-        h("p", { class: "field-error" }, error?.message ?? String(error)),
-        hintFor(error) ? h("p", { class: "field-hint warn" }, hintFor(error)) : null,
-      );
+      // Spread, not a null child: replaceChildren renders null as the word "null", so a server
+      // error with no remedy printed "The server answered 500 when asked for its models.null".
+      const hint = hintFor(error);
+      messages.replaceChildren(...[h("p", { class: "field-error" }, error?.message ?? String(error)), hint ? h("p", { class: "field-hint warn" }, hint) : null].filter(Boolean));
     } finally {
       // Restore the guard to the persisted settings until the user presses Save.
       connect();
@@ -2288,17 +2288,25 @@ async function handleComposerPaste(event) {
 async function handleAttachmentFiles(fileList) {
   for (const file of Array.from(fileList ?? []).slice(0, 4)) {
     const name = file.name || `pasted-${Date.now().toString(36)}.png`;
-    if (file.type.startsWith("image/")) {
-      const base64 = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result ?? "").replace(/^data:[^;]+;base64,/, ""));
-        reader.onerror = () => reject(new Error("could not read image"));
-        reader.readAsDataURL(file);
-      });
-      state.attachments.push({ name, kind: "image", mime: file.type, base64 });
-    } else {
-      const text = await file.text();
-      state.attachments.push({ name, kind: "text", text: text.slice(0, 24000) });
+    // A file that will not read — an evicted blob, a corrupt image, a pasted item whose bytes
+    // the browser has already let go — used to reject out of here and become an unhandled
+    // rejection: the pane stopped listening and said nothing. It says what happened instead,
+    // and the other files in the same paste still arrive.
+    try {
+      if (file.type.startsWith("image/")) {
+        const base64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result ?? "").replace(/^data:[^;]+;base64,/, ""));
+          reader.onerror = () => reject(new Error("could not read image"));
+          reader.readAsDataURL(file);
+        });
+        state.attachments.push({ name, kind: "image", mime: file.type, base64 });
+      } else {
+        const text = await file.text();
+        state.attachments.push({ name, kind: "text", text: text.slice(0, 24000) });
+      }
+    } catch (error) {
+      state.transcript.push({ kind: "warning", text: `${name} could not be read: ${error?.message ?? String(error)}` });
     }
   }
   render();

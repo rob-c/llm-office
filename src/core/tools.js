@@ -413,7 +413,8 @@ export async function runTurn({
         const entry = accumulator.get(event.index) ?? { id: "", name: "", arguments: "" };
         if (event.id) entry.id = event.id;
         if (event.name) entry.name = event.name;
-        entry.arguments += event.args ?? "";
+        // core/sse.js always sets `args` on a tool_call_delta, empty when the server sent none.
+        entry.arguments += event.args;
         accumulator.set(event.index, entry);
       } else if (event.type === "finish") {
         onEvent(event);
@@ -424,7 +425,9 @@ export async function runTurn({
     }
 
     if (failure) {
-      throw Object.assign(new Error(failure.message || "The server reported an error."), {
+      // core/sse.js gives an error event a message, falling back to "upstream error" when the
+      // server sent none of its own, so there is always one to throw with.
+      throw Object.assign(new Error(failure.message), {
         status: failure.status ?? 0,
         code: "UPSTREAM",
       });

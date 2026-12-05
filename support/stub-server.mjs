@@ -120,3 +120,63 @@ export async function startStub({ models = ["stub-small", "stub-large"], chat = 
     close: () => new Promise((resolve) => server.close(resolve)),
   };
 }
+
+// ───────────────────────────────── two more servers the pane's own tests need
+
+/**
+ * A server that answers whatever is asked with one status, so every error the pane can show
+ * can be produced on purpose: 401 with a refused key, 404 for the wrong path, and so on.
+ */
+export async function startStatusServer(status, { body = { error: { message: `status ${status}` } }, headers = {} } = {}) {
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push({ method: req.method, url: req.url });
+    req.on("data", () => {});
+    res.setHeader("access-control-allow-origin", "*");
+    for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
+    res.statusCode = status;
+    res.setHeader("content-type", typeof body === "string" ? "text/plain" : "application/json");
+    res.end(typeof body === "string" ? body : JSON.stringify(body));
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const { port } = server.address();
+  return {
+    origin: `http://127.0.0.1:${port}`,
+    url: `http://127.0.0.1:${port}/v1`,
+    requests,
+    close: () => new Promise((done) => server.close(done)),
+  };
+}
+
+/** A server that answers the model list and then holds a chat request open until released. */
+export async function startHeldChat() {
+  const release = [];
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push({ method: req.method, url: req.url });
+    res.setHeader("access-control-allow-origin", "*");
+    req.on("data", () => {});
+    req.on("end", () => {
+      if (req.method === "GET") {
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ data: [{ id: "held-model" }] }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "half an answer" } }] })}\n\n`);
+      release.push(() => {
+        res.write("data: [DONE]\n\n");
+        res.end();
+      });
+    });
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const { port } = server.address();
+  return {
+    origin: `http://127.0.0.1:${port}`,
+    url: `http://127.0.0.1:${port}/v1`,
+    requests,
+    release: () => release.forEach((done) => done()),
+    close: () => new Promise((done) => server.closeAllConnections?.() ?? server.close(done)),
+  };
+}

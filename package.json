@@ -12,6 +12,7 @@
     "build": "node scripts/build.mjs",
     "preview": "node scripts/preview.mjs",
     "test": "node --test",
+    "coverage": "node --test --experimental-test-coverage --test-coverage-include='src/**' --test-coverage-include='scripts/**' --test-coverage-include-all --test-coverage-lines=100 --test-coverage-branches=100 --test-coverage-functions=100",
     "verify": "node scripts/build.mjs --check",
     "sideload": "node scripts/sideload.mjs",
     "config": "node scripts/config.mjs",

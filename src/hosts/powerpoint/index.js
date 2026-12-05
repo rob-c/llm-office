@@ -2044,7 +2044,10 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
     // An OOXML fragment or a linked part could point at a web address: refused before
     // anything is written (core/external.js).
     if (VERBS[verb]?.risk !== "read") refuseExternalWrite({ host: "powerpoint", verb, args });
-    const result = await fn(args);
+    // asHostError: an argument that would not parse is a HostError with a code, not a bare Error.
+    const result = await fn(args).catch((error) => {
+      throw asHostError(error);
+    });
     // The adapter owns its version counter: every mutating execute moves it, once.
     // Doing this at the call sites meant the auto-apply path forgot, and a document
     // that had just been written to looked unchanged to the drift detector.

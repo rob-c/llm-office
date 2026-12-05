@@ -169,3 +169,45 @@ test("the tool-results-to-keep count is the caller's to set", () => {
   const result = trimForContext({ messages: conversation(), contextTokens: 2000, summarise: false, keepToolResults: 1 });
   assert.equal(result.trimmedToolResults, 9);
 });
+
+test("the system prompt survives summarising, and the last exchange is kept whole", () => {
+  // A long conversation with a system prompt in front: after the tool results are trimmed away,
+  // the head is summarised — the system prompt stays first, the summary follows it, and the last
+  // exchange is untouched.
+  const messages = [{ role: "system", content: "You are llm-office." }, { role: "user", content: "first question" }, { role: "assistant", content: "first answer ".repeat(300) }, { role: "user", content: "second question" }, { role: "assistant", content: "second answer ".repeat(300) }, { role: "user", content: "the one I am asking now" }];
+  // The budget floors at 1024 tokens, so the history has to be bigger than that to be trimmed.
+  const fitted = trimForContext({ messages, contextTokens: 100, keepToolResults: 6 });
+  assert.equal(fitted.messages[0].role, "system");
+  assert.equal(fitted.messages[0].content, "You are llm-office.", "the system prompt is not summarised away");
+  assert.ok(fitted.messages.some((message) => message.role === "system" && /Earlier in this session/.test(message.content)), "and the head becomes a system summary");
+  assert.equal(fitted.messages.at(-1).content, "the one I am asking now", "the last exchange is kept as it was");
+  assert.ok(fitted.summarised > 0);
+});
+
+test("a conversation inside the budget is returned as it came", () => {
+  const messages = [{ role: "user", content: "hello" }, { role: "assistant", content: "hi" }];
+  const fitted = trimForContext({ messages, contextTokens: 100_000 });
+  assert.equal(fitted.trimmed, false);
+  assert.equal(fitted.summarised, 0);
+  assert.deepEqual(fitted.messages, messages);
+  assert.equal(fitted.note, "", "and says nothing about a trim that did not happen");
+});
+
+test("a history with no head to summarise is returned unchanged, and still reports the trim it did", () => {
+  // One enormous system message and the question: there is nothing between them to summarise, so
+  // the tool-result trim is all the help there is.
+  const messages = [{ role: "system", content: "context ".repeat(4000) }, { role: "user", content: "the question" }];
+  const fitted = trimForContext({ messages, contextTokens: 100 });
+  assert.equal(fitted.summarised, 0, "nothing was summarised");
+  assert.equal(fitted.messages.length, 2);
+  assert.equal(fitted.messages.at(-1).content, "the question", "and the question is still there");
+});
+
+test("a history with no user message at all has no last exchange, and is not cut in the middle", () => {
+  const messages = [{ role: "system", content: "rules ".repeat(3000) }, { role: "assistant", content: "an answer with no question" }];
+  const fitted = trimForContext({ messages, contextTokens: 100 });
+  // With no user message the "last exchange" is the end of the list, so the head is everything
+  // after the system prompt — which is summarised rather than dropped.
+  assert.ok(fitted.messages.length >= 1, "something is returned");
+  assert.ok(fitted.messages.some((message) => /Earlier in this session: \(no user turns\)/.test(message.content)), "the head becomes a summary that says there were no user turns");
+});

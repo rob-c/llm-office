@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { join, relative } from "node:path";
 import { tmpdir } from "node:os";
 import { ROOT, renderManifest } from "../scripts/manifest.mjs";
-import { INSTALLED_NAME, REGISTRY_KEY, main, readState, statefilePath } from "../scripts/sideload.mjs";
+import { INSTALLED_NAME, REGISTRY_KEY, actions, main, readState, statefilePath } from "../scripts/sideload.mjs";
 
 const SCRIPT = join(ROOT, "scripts", "sideload.mjs");
 const URL = "https://you.github.io/llm-office/";
@@ -283,4 +283,336 @@ test("the command line entry point runs as a program: package.json's bin, a sheb
   assert.equal(fromTempHome.status, 0, fromTempHome.stderr);
   assert.ok(existsSync(wefPath(home, "com.microsoft.Excel")));
   assert.ok(relative(home, wefPath(home, "com.microsoft.Excel")).startsWith("Library"), "everything under --home, never the real one");
+});
+
+// ──────────────────────────────────────── the command line, in this process
+
+test("no command at all prints the usage and exits 2; --help exits 0", () => {
+  const nothing = runCli([]);
+  assert.equal(nothing.code, 2, "a bare command line is not a successful run");
+  assert.match(nothing.out, /llm-office sideloader/);
+  const help = runCli(["--help"]);
+  assert.equal(help.code, 0);
+  assert.match(help.out, /--self-hosted/);
+  const shortHelp = runCli(["-h"]);
+  assert.equal(shortHelp.code, 0, "-h is --help");
+});
+
+test("a flag with no value is a problem, and problems go to stderr", () => {
+  const missing = runCli(["install", "--url"]);
+  assert.equal(missing.code, 2);
+  assert.match(missing.err, /--url needs a value/);
+  // A value may not be the next flag either: --url --dry-run is a mistake, not a URL.
+  const swapped = runCli(["install", "--url", "--dry-run"]);
+  assert.equal(swapped.code, 2);
+  assert.match(swapped.err, /--url needs a value/);
+  const unknownFlag = runCli(["install", "--frobnicate"]);
+  assert.equal(unknownFlag.code, 2);
+  assert.match(unknownFlag.err, /unknown option --frobnicate/);
+  // --flag=value is the same as --flag value.
+  const home = fakeHome();
+  assert.equal(runCli([`--home=${home}`, "status", "--platform=darwin"]).code, 0);
+});
+
+test("every action a run prints is real, and a command that will not run is reported", () => {
+  const lines = [];
+  const a = actions({ out: { write: (line) => lines.push(line) } });
+  const ok = a.exec(process.execPath, ["-e", "0"]);
+  assert.equal(ok.status, 0);
+  assert.equal(ok.dryRun, false);
+  assert.match(lines.join(""), /^ran /m);
+  // A program that is not there is a status, not a crash: install reports it and stops.
+  const missing = a.exec("reg.exe", ["add"]);
+  assert.equal(missing.status, -1);
+  assert.match(missing.stderr, /reg\.exe|ENOENT/);
+  assert.match(lines.join(""), /failed to run reg\.exe add/);
+  // The quoting is only there when a value needs it.
+  a.exec("/bin/echo", ["plain", "two words"]);
+  assert.match(lines.join(""), /\/bin\/echo plain "two words"/m);
+});
+
+test("installing on Windows and failing to register says so, and exits 1", () => {
+  const home = fakeHome([]);
+  // reg.exe does not exist on this machine, so the registration cannot succeed.
+  const result = runCli(["install", "--home", home, "--platform", "win32", "--url", URL]);
+  assert.equal(result.code, 1, result.out);
+  assert.match(result.out, /install failed: reg\.exe exited -1/);
+  assert.ok(existsSync(join(home, ".llm-office", "manifest.xml")), "the manifest is still written for a hand install");
+  assert.deepEqual(readState(home).files, [], "nothing is remembered as installed when the registry write failed");
+});
+
+test("with no Office container at all, nothing is placed and the run says why", () => {
+  const home = fakeHome([]);
+  const result = runCli(["install", "--home", home, "--platform", "darwin", "--url", URL]);
+  assert.equal(result.code, 1);
+  assert.match(result.out, /Nothing was installed\. On macOS, launch each app once/);
+});
+
+test("status and uninstall tell the truth about files that have gone, or have never been", () => {
+  const home = fakeHome();
+  const nothing = runCli(["uninstall", "--home", home, "--platform", "darwin"]);
+  assert.equal(nothing.code, 0);
+  assert.match(nothing.out, /Nothing to remove/);
+
+  assert.equal(runCli(["install", "--home", home, "--platform", "darwin", "--url", URL]).code, 0);
+  rmSync(wefPath(home, "com.microsoft.Excel"));
+  const status = runCli(["status", "--home", home, "--platform", "darwin"]);
+  assert.match(status.out, /Excel: missing — .* is gone \(uninstall again to forget it\)/);
+
+  const uninstall = runCli(["uninstall", "--home", home, "--platform", "darwin"]);
+  assert.equal(uninstall.code, 0);
+  assert.match(uninstall.out, /Excel: already gone —/);
+  assert.match(uninstall.out, /Removed 2 items/);
+});
+
+// ────────────────────────────────────── the Windows registry, with a reg.exe of our own
+
+/**
+ * A reg.exe that behaves like the real one for the three commands this tool uses, so the
+ * Windows path can be run on any machine. It answers `query` from a file it keeps, and its
+ * exit code for `delete` is whatever that file says.
+ */
+function fakeRegHome(state) {
+  const bin = mkdtempSync(join(tmpdir(), "llm-office-reg-"));
+  homes.push(bin);
+  const store = join(bin, "store.json");
+  writeFileSync(store, JSON.stringify(state), "utf8");
+  const script = `#!/bin/sh
+case "$1" in
+  query)  node -e 'const s=require(process.argv[1]); if (!s.present) process.exit(1); process.stdout.write(s.data+"\\n")' "${store}" ;;
+  delete) node -e 'const s=require(process.argv[1]); process.exit(s.deleteStatus)' "${store}" ;;
+  add)    node -e 'const s=require(process.argv[1]); process.exit(s.addStatus ?? 0)' "${store}" ;;
+  *) exit 9 ;;
+esac
+`;
+  writeFileSync(join(bin, "reg.exe"), script, { mode: 0o755, encoding: "utf8" });
+  return bin;
+}
+
+/** Run the CLI with our reg.exe first on PATH, and put PATH back afterwards. */
+function withRegOnPath(bin, run) {
+  const before = process.env.PATH;
+  process.env.PATH = `${bin}:${before}`;
+  try {
+    return run();
+  } finally {
+    process.env.PATH = before;
+  }
+}
+
+test("on Windows, status checks the registry value and says whether it is still ours", () => {
+  const home = fakeHome([]);
+  mkdirSync(join(home, ".llm-office"), { recursive: true });
+  writeFileSync(
+    statefilePath(home),
+    `${JSON.stringify({ version: 1, pagesUrl: URL, platform: "win32", files: [], registry: { key: REGISTRY_KEY, value: "id-1", data: "/some/where/manifest.xml", sha256: "abc" } })}\n`,
+    "utf8",
+  );
+  const ours = fakeRegHome({ present: true, data: "/some/where/manifest.xml", deleteStatus: 0 });
+  const found = withRegOnPath(ours, () => runCli(["status", "--home", home, "--platform", "win32"]));
+  assert.match(found.out, new RegExp(`registry:  ${REGISTRY_KEY.replaceAll("\\", "\\\\")}\\\\id-1 = /some/where/manifest\.xml`));
+
+  const theirs = fakeRegHome({ present: true, data: "/another/manifest.xml", deleteStatus: 0 });
+  const changed = withRegOnPath(theirs, () => runCli(["status", "--home", home, "--platform", "win32"]));
+  assert.match(changed.out, /is not set to this tool's manifest/);
+
+  const dry = runCli(["status", "--home", home, "--platform", "win32", "--dry-run"]);
+  assert.match(dry.out, /\[dry-run\] registry: would check/);
+
+  // On a platform that has no registry, the record is reported as what it is.
+  const elsewhere = runCli(["status", "--home", home, "--platform", "linux"]);
+  assert.match(elsewhere.out, /\(recorded on Windows\)/);
+});
+
+test("on Windows, uninstall deletes the registry value only when it is still this tool's", () => {
+  const stored = {
+    version: 1,
+    pagesUrl: URL,
+    platform: "win32",
+    files: [],
+    // No sha256: an older install did not record one, so the kept record carries "".
+    registry: { key: REGISTRY_KEY, value: "id-2", data: "/some/where/manifest.xml" },
+  };
+  const seed = () => {
+    const home = fakeHome([]);
+    mkdirSync(join(home, ".llm-office"), { recursive: true });
+    writeFileSync(statefilePath(home), `${JSON.stringify(stored)}\n`, "utf8");
+    return home;
+  };
+
+  // A dry run runs both commands and prints them, deleting nothing.
+  const dryHome = seed();
+  const dry = runCli(["uninstall", "--home", dryHome, "--platform", "win32", "--dry-run"]);
+  assert.equal(dry.code, 0);
+  assert.match(dry.out, /\[dry-run\] would run reg\.exe query/);
+  assert.match(dry.out, /\[dry-run\] would run reg\.exe delete/);
+
+  // The value is ours and deletes cleanly.
+  const goodHome = seed();
+  const good = withRegOnPath(fakeRegHome({ present: true, data: stored.registry.data, deleteStatus: 0 }), () =>
+    runCli(["uninstall", "--home", goodHome, "--platform", "win32"]),
+  );
+  assert.equal(good.code, 0, good.out);
+  assert.match(good.out, /removed registry value/);
+  assert.equal(readState(goodHome).registry, null, "the record is gone once the value is");
+
+  // reg.exe refuses to delete it: it is kept, and the run says which value it was.
+  const stuckHome = seed();
+  const stuck = withRegOnPath(fakeRegHome({ present: true, data: stored.registry.data, deleteStatus: 3 }), () =>
+    runCli(["uninstall", "--home", stuckHome, "--platform", "win32"]),
+  );
+  assert.equal(stuck.code, 0);
+  assert.match(stuck.out, /could not remove registry value id-2: reg\.exe exited 3/);
+  assert.deepEqual(readState(stuckHome).files, [{ host: "windows-registry", path: stored.registry.data, sha256: "" }]);
+
+  // Somebody else's value: left alone.
+  const otherHome = seed();
+  const other = withRegOnPath(fakeRegHome({ present: true, data: "/another/manifest.xml", deleteStatus: 0 }), () =>
+    runCli(["uninstall", "--home", otherHome, "--platform", "win32"]),
+  );
+  assert.match(other.out, /registry value id-2 is not this tool's any more — left in place/);
+  assert.equal(readState(otherHome).registry.value, "id-2");
+});
+
+test("--self-hosted points Office at this machine, and says to keep the server running", () => {
+  const home = fakeHome(["com.microsoft.Excel"]);
+  const result = runCli(["install", "--home", home, "--platform", "darwin", "--self-hosted"]);
+  assert.equal(result.code, 0, result.out);
+  assert.match(result.out, /pages url: https:\/\/localhost:8443\/ \(self-hosted, the default address of npm run serve\)/);
+  assert.match(result.out, /self-hosted on this machine: keep `npm run serve` running while Office is open/);
+  assert.ok(readFileSync(wefPath(home, "com.microsoft.Excel"), "utf8").includes("https://localhost:8443/index.html"));
+  // --url wins over --self-hosted, so a self-hosted server on another address is possible.
+  const named = runCli(["install", "--home", home, "--platform", "darwin", "--self-hosted", "--url", URL]);
+  assert.equal(named.code, 0, named.out);
+  assert.match(named.out, /pages url: https:\/\/you\.github\.io\/llm-office\/ \(self-hosted, --url\)/);
+});
+
+test("a checkout that cannot render its manifest says so instead of installing a broken one", () => {
+  const home = fakeHome();
+  // The template's own placeholder cannot survive into the manifest; a Pages URL that
+  // contains it makes the renderer refuse, which is the whole point of the check.
+  const result = runCli(["install", "--home", home, "--platform", "darwin", "--url", "https://you.github.io/__PAGES_URL__/"]);
+  assert.equal(result.code, 1);
+  assert.match(result.out, /the manifest still contains __PAGES_URL__ after rendering/);
+  assert.deepEqual(readState(home).files, [], "nothing was recorded as installed");
+});
+
+test("help as a command, and an unknown one, are two different answers", () => {
+  const help = runCli(["help"]);
+  assert.equal(help.code, 0);
+  assert.match(help.out, /--dry-run/);
+  const unknown = runCli(["frobnicate"]);
+  assert.equal(unknown.code, 2);
+  assert.match(unknown.err, /unknown command frobnicate/);
+  assert.match(unknown.err, /llm-office sideloader/, "the usage follows the complaint");
+});
+
+test("the command line guesses home and platform only when nobody said, and refuses a second command", () => {
+  const extra = runCli(["status", "install"]);
+  assert.equal(extra.code, 2);
+  assert.match(extra.err, /unexpected argument install/);
+
+  // No --home: the home directory this process can see. HOME is pointed at a temp folder for
+  // the duration, so the real one is never read and never written.
+  const home = fakeHome();
+  const before = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const byEnvironment = runCli(["status"], { env: { LLM_OFFICE_SIDELOAD_PLATFORM: "darwin" } });
+    assert.equal(byEnvironment.code, 0, byEnvironment.err);
+    assert.match(byEnvironment.out, /platform:  darwin/, "the variable is used when there is no --platform");
+    assert.match(byEnvironment.out, new RegExp(`${home.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/\\.llm-office/sideload\\.json`), "and the home directory is this one");
+
+    const byProcess = runCli(["status"]);
+    assert.equal(byProcess.code, 0);
+    assert.match(byProcess.out, new RegExp(`platform:  ${process.platform}`), "neither flag nor variable: the platform this is running on");
+  } finally {
+    process.env.HOME = before;
+  }
+});
+
+test("a state file written by something else is read for what it says and nothing more", () => {
+  const home = fakeHome();
+  mkdirSync(join(home, ".llm-office"), { recursive: true });
+  writeFileSync(
+    statefilePath(home),
+    JSON.stringify({ pagesUrl: 42, platform: null, files: ["not a record", { path: "/tmp/manifest.xml", host: "excel" }], registry: { key: "k" } }),
+    "utf8",
+  );
+  const state = readState(home);
+  assert.equal(state.pagesUrl, null, "a Pages URL that is not a string is not one");
+  assert.equal(state.platform, null);
+  assert.deepEqual(state.files, [{ path: "/tmp/manifest.xml", host: "excel" }], "a file with no path is dropped");
+  assert.equal(state.registry, null, "a registry record with no value is not one");
+
+  // A files list that is not a list at all is empty, not a crash.
+  writeFileSync(statefilePath(home), JSON.stringify({ files: "not a list" }), "utf8");
+  assert.deepEqual(readState(home).files, []);
+  writeFileSync(
+    statefilePath(home),
+    JSON.stringify({ pagesUrl: 42, platform: null, files: ["not a record", { path: "/tmp/manifest.xml", host: "excel" }], registry: { key: "k" } }),
+    "utf8",
+  );
+
+  // And status still runs, saying what it can and no more.
+  const status = runCli(["status", "--home", home, "--platform", "darwin"]);
+  assert.equal(status.code, 0);
+  assert.match(status.out, /\(nothing installed yet\)/);
+});
+
+test("a dry run by hand installs nothing, and says what it would have done", () => {
+  const home = fakeHome([]);
+  const dry = runCli(["install", "--home", home, "--platform", "linux", "--url", URL, "--dry-run"]);
+  assert.equal(dry.code, 0, dry.out);
+  assert.match(dry.out, /\[dry-run\] would write .*manifest\.xml/);
+  assert.match(dry.out, /Upload My Add-in/);
+  assert.equal(readState(home).files.length, 0, "a dry run installs nothing, even by hand");
+});
+
+test("with nothing said, the address is GitHub Pages — the variable if there is one", () => {
+  const home = fakeHome();
+  const fromEnvironment = runCli(["install", "--home", home, "--platform", "darwin"], { env: { LLM_OFFICE_PAGES_URL: URL } });
+  assert.equal(fromEnvironment.code, 0, fromEnvironment.out);
+  assert.match(fromEnvironment.out, new RegExp(`pages url: ${URL.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(the default: LLM_OFFICE_PAGES_URL\\)`));
+  assert.ok(existsSync(wefPath(home, "com.microsoft.Excel")));
+});
+
+test("status says when a manifest has changed since this tool wrote it, and uninstall names a record it does not know", () => {
+  const home = fakeHome();
+  assert.equal(runCli(["install", "--home", home, "--platform", "darwin", "--url", URL]).code, 0);
+  const mine = wefPath(home, "com.microsoft.Excel");
+  writeFileSync(mine, "<!-- edited -->", "utf8");
+  const status = runCli(["status", "--home", home, "--platform", "darwin"]);
+  assert.match(status.out, /Excel: installed — .* \(edited since this tool wrote it\)/);
+  assert.match(status.out, /Word: installed — .*wef\/llm-office\.xml(\n|$)/, "an untouched one has nothing to add");
+
+  // A record whose host this version of the tool does not know: it is still named and still kept.
+  const state = readState(home);
+  writeFileSync(statefilePath(home), `${JSON.stringify({ ...state, files: [...state.files, { host: "somewhere", path: mine, sha256: "other" }] })}\n`, "utf8");
+  const uninstall = runCli(["uninstall", "--home", home, "--platform", "darwin"]);
+  assert.equal(uninstall.code, 0, uninstall.out);
+  assert.match(uninstall.out, /somewhere: left in place — .* has changed since this tool wrote it/);
+});
+
+test("a command ended by a signal is not a verdict, and says so", () => {
+  const lines = [];
+  const a = actions({ out: { write: (line) => lines.push(line) } });
+  const killed = a.exec(process.execPath, ["-e", 'process.kill(process.pid, "SIGKILL")']);
+  assert.equal(killed.status, -1, "a killed command has no exit code to report");
+  assert.equal(killed.stdout, "");
+  assert.equal(killed.stderr, "");
+});
+
+test("on Windows with a reg.exe that works, the install is recorded and remembered", () => {
+  const home = fakeHome([]);
+  const bin = fakeRegHome({ present: true, data: "", deleteStatus: 0, addStatus: 0 });
+  const result = withRegOnPath(bin, () => runCli(["install", "--home", home, "--platform", "win32", "--url", URL]));
+  assert.equal(result.code, 0, result.out);
+  assert.match(result.out, /ran reg\.exe add /);
+  assert.match(result.out, /Windows has one sideload key rather than one folder per app/);
+  const state = readState(home);
+  assert.deepEqual(state.files, [{ host: "windows", path: join(home, ".llm-office", "manifest.xml"), sha256: state.registry.sha256 }]);
+  assert.equal(state.registry.key, REGISTRY_KEY);
+  assert.equal(state.registry.data, join(home, ".llm-office", "manifest.xml"));
+  assert.match(state.registry.value, /^[0-9a-f-]{36}$/, "the registry value is the add-in's own Id");
 });

@@ -12,11 +12,13 @@ import {
   authHeaders,
   clearSettings,
   endpoint,
+  isLoopbackHost,
   loadSettings,
   normalise,
   normaliseBaseUrl,
   originOf,
   redact,
+  requestHeaders,
   saveSettings,
   validate,
 } from "../src/core/settings.js";
@@ -193,4 +195,79 @@ test("settings are kept for the session when the browser refuses to store them",
 
   // No storage object at all is the same answer as a refusing one, not a success.
   assert.equal(saveSettings(undefined, FILLED).stored, false);
+});
+
+// ─────────────────────────────── the edges: broken storage, a host that is not a URL
+
+test("a storage that throws is the same as a storage with nothing in it", () => {
+  const broken = {
+    getItem() {
+      throw new Error("SecurityError: access to storage is denied");
+    },
+    setItem() {},
+    removeItem() {},
+  };
+  assert.deepEqual(loadSettings(broken), { ...DEFAULTS }, "a browser that refuses to be read is not a failure to start");
+  assert.equal(clearSettings(broken), false, "and clearing it reports nothing was there");
+  // No storage at all is the same answer, on every one of the three calls.
+  assert.deepEqual(loadSettings(undefined), { ...DEFAULTS });
+  assert.equal(clearSettings(undefined), false);
+  assert.deepEqual(saveSettings(undefined, FILLED).settings, normalise(FILLED));
+});
+
+test("a base URL that is not a URL has no origin and is not a loopback host", () => {
+  assert.equal(originOf("not a url"), "");
+  assert.equal(originOf(""), "");
+  assert.equal(isLoopbackHost("not a url"), false);
+  assert.equal(isLoopbackHost(""), false);
+  assert.equal(isLoopbackHost("http://localhost:11434/v1"), true);
+  assert.equal(isLoopbackHost("http://127.0.0.1:11434/v1"), true);
+  assert.equal(isLoopbackHost("http://[::1]:11434/v1"), false, "an IPv6 loopback literal is not one of the two allowed hosts");
+});
+
+test("basic auth with only one half still sends what it has", () => {
+  assert.deepEqual(authHeaders({ ...FILLED, authKind: "basic", username: "me", password: "" }), {
+    authorization: `Basic ${Buffer.from("me:", "utf8").toString("base64")}`,
+  });
+  assert.deepEqual(authHeaders({ ...FILLED, authKind: "header", headerName: "", headerValue: "x" }), {}, "a header with no name sends nothing");
+  assert.deepEqual(authHeaders({ ...FILLED, authKind: "bearer", apiKey: "" }), {}, "and neither does a key with no value");
+});
+
+test("redacting settings that hold no secrets leaves nothing to redact", () => {
+  const nothing = redact({ ...DEFAULTS });
+  assert.equal(nothing.apiKey, "");
+  assert.equal(nothing.password, "");
+  assert.equal(nothing.headerValue, "");
+});
+
+test("a base URL that is not a URL, and a scheme that is neither http nor https", () => {
+  const nonsense = validate({ ...FILLED, baseUrl: "not a url" });
+  assert.equal(nonsense.ok, false);
+  assert.match(nonsense.errors.baseUrl, /That is not a URL/);
+
+  const ftp = validate({ ...FILLED, baseUrl: "ftp://files.example/v1" });
+  assert.equal(ftp.ok, false);
+  assert.match(ftp.errors.baseUrl, /Only http and https are supported, not ftp/);
+});
+
+test("request headers carry the JSON type, one credential and whatever else is asked for", () => {
+  const headers = requestHeaders({ ...FILLED, authKind: "bearer", apiKey: "abc" });
+  assert.deepEqual(headers, { "content-type": "application/json", authorization: "Bearer abc" });
+  // A caller's own header wins over one of the same name, and nothing else is added.
+  assert.deepEqual(requestHeaders({ ...FILLED, authKind: "none" }, { "x-extra": "1" }), { "content-type": "application/json", "x-extra": "1" });
+});
+
+test("settings built from nothing at all are the defaults, and an unknown method is not kept", () => {
+  assert.deepEqual(normalise(undefined), { ...DEFAULTS });
+  assert.deepEqual(normalise(null), { ...DEFAULTS });
+  // An authKind that is not one of the four is not carried through: it falls back to the default,
+  // because a settings screen must never store something the request code cannot act on.
+  assert.equal(normalise({ ...FILLED, authKind: "magic" }).authKind, "bearer");
+  assert.equal(normalise({ ...FILLED, authKind: "basic" }).authKind, "basic");
+  // A base URL of nothing is nothing, not the string "undefined".
+  assert.equal(normaliseBaseUrl(null), "");
+  assert.equal(normaliseBaseUrl(undefined), "");
+  // endpoint() takes a settings object or a bare base URL, and both mean the same endpoint.
+  assert.equal(endpoint({ ...FILLED }, "chat/completions"), "http://127.0.0.1:11434/v1/chat/completions");
+  assert.equal(endpoint(FILLED.baseUrl, "chat/completions"), "http://127.0.0.1:11434/v1/chat/completions");
 });

@@ -70,6 +70,29 @@ export function ooxmlPackage(fragment) {
 // One XML tag: a name, its attributes (quotes respected) and whether it closes itself.
 const XML_TAG = /<(\/?)([^\s/>]+)([^>]*?)(\/?)>/g;
 
+/**
+ * The first tag that is left open, or opened and never closed in the right order, as a sentence.
+ * Comments and CDATA are skipped: their contents are not tags, and a `<!-- -->` around a fragment
+ * would otherwise read as a tag called `!--`.
+ */
+function unbalancedTag(text) {
+  const bare = text.replace(/<!--[\s\S]*?-->/g, "").replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, "");
+  const stack = [];
+  for (const m of bare.matchAll(XML_TAG)) {
+    const closing = m[1] === "/";
+    const name = elementName(m[2]);
+    if (m[4] === "/" || /\?$/.test(name)) continue; // self-closing, or a processing instruction
+    if (!closing) {
+      stack.push(name);
+      continue;
+    }
+    if (stack.length === 0) return `</${m[2]}> closes nothing`;
+    const opened = stack.pop();
+    if (opened !== name) return `</${m[2]}> closes <${opened}>, which is still open`;
+  }
+  return stack.length ? `<${stack[stack.length - 1]}> is never closed` : "";
+}
+
 /** A tag's name without its namespace prefix: `w:pStyle` and `pStyle` are the same element here. */
 const elementName = (name) => (name.includes(":") ? name.slice(name.indexOf(":") + 1) : name);
 
@@ -173,6 +196,10 @@ export function asOoxmlPackage(xml) {
       `ooxml must be XML: a WordprocessingML fragment such as <w:p>…</w:p>, <w:tbl>…</w:tbl> or <w:sdt>…</w:sdt>, or a whole <pkg:package>. This is not XML: “${clip(text, 40)}”`,
     );
   }
+  // Well-formed, or refused here: an unclosed tag reads as XML to a person and as a corrupt
+  // part to Word, whose error arrives as "the OOXML is not valid" with nothing to act on.
+  const unclosed = unbalancedTag(text);
+  if (unclosed) throw new HostError(CODES.INVALID, `ooxml must be well-formed XML: ${unclosed}`);
   // A package is the author's own document part: nothing in it is rewritten.
   if (root === "pkg:package") return { xml: text, wrapped: false, paragraphs: 0, styled: 0 };
   const styled = explicitParagraphStyles(text);
@@ -1832,7 +1859,15 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     // anywhere: refused before anything is written (core/external.js).
     if (VERBS[verb]?.risk !== "read") refuseExternalWrite({ host: "word", verb, args });
     const tracked = tracksThis(verb);
-    const result = tracked ? await withTracking(() => fn(args)) : await fn(args);
+    // asHostError: an argument that would not parse is a HostError with a code, not a bare Error.
+    const call = async () => {
+      try {
+        return await fn(args);
+      } catch (error) {
+        throw asHostError(error);
+      }
+    };
+    const result = tracked ? await withTracking(call) : await call();
     // The adapter owns its version counter: every mutating execute moves it, once.
     // Doing this at the call sites meant the auto-apply path forgot, and a document
     // that had just been written to looked unchanged to the drift detector.

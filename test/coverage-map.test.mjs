@@ -63,9 +63,7 @@ const REACHED = reachable();
 const rel = (path) => relative(ROOT, path);
 
 /** Modules that are deliberately not imported by any test, and why. */
-const NOT_REACHED = {
-  "src/ui/app.js": "the pane's 3,000-line DOM controller: it needs a document and Office.js, so it is exercised piecewise through the core modules it calls",
-};
+const NOT_REACHED = {};
 
 test("the import graph was actually walked, rather than returning nothing", () => {
   const files = [...REACHED].filter((p) => rel(p).startsWith("src/"));
