@@ -89,6 +89,27 @@ buttonSaying("Apply JSON").click();
 await waitFor(() => /json|JSON/i.test(status()), "the refusal to be shown");
 assert.doesNotMatch(status(), /Loaded shared config/, "a config that will not parse is not applied");
 
+// ── copy: a browser with no clipboard at all falls back to execCommand, and reports the result
+
+Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
+let execCommandAnswer = true;
+document.execCommand = () => execCommandAnswer;
+buttonSaying("Copy config").click();
+await waitFor(() => /Config copied|blocked|Ctrl\+C/.test(status()), "the fallback to answer");
+execCommandAnswer = false;
+buttonSaying("Copy config").click();
+await waitFor(() => /blocked|Ctrl\+C/.test(status()), "a fallback that fails to say so");
+
+// ── paste: a clipboard that can be read straight into the config
+
+Object.defineProperty(globalThis, "navigator", {
+  value: { clipboard: { readText: async () => JSON.stringify({ baseUrl: "http://127.0.0.1:8/v1", model: "from-clipboard", profiles: [] }) } },
+  configurable: true,
+});
+buttonSaying("Paste config").click();
+await waitFor(() => /Loaded shared config/.test(status()), "the clipboard to be read and applied");
+assert.equal(JSON.parse(storage.getItem("llm-office.settings.v1")).model, "from-clipboard");
+
 // ── export: the file, or the box to copy it from
 
 buttonSaying("Export JSON").click();

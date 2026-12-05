@@ -28,6 +28,12 @@ const SCENARIOS = join(HERE, "..", "support", "pane");
 
 const CASES = [
   {
+    name: "watching an answer arrive, after a refused attempt",
+    file: "streaming.mjs",
+    covers: "src/ui/app.js: the live bubble's timer and phase labels, a retry, the trace drawer, the finished bubble's Copy/Retry",
+  },
+
+  {
     name: "the composer's keyboard, and the ways a file gets into it",
     file: "composer-keys.mjs",
     covers: "src/ui/app.js: prompt history up and down, a pasted image read as base64, a text file, an unreadable one",

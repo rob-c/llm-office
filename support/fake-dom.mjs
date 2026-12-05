@@ -263,6 +263,18 @@ class FakeElement extends FakeNodeBase {
     this.ownerDocument.activeElement = this;
   }
 
+  /** A text field's select(): everything, with the caret at the end. The pane copies a config by
+   *  selecting a textarea and asking the document to copy it, so the fake needs the same call. */
+  select() {
+    this.selectionStart = 0;
+    this.selectionEnd = String(this.value ?? "").length;
+  }
+
+  setSelectionRange(start, end) {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+  }
+
   blur() {
     if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body ?? null;
   }
