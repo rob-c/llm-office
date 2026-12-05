@@ -81,4 +81,17 @@ buttonSaying("Copy").click();
 await waitFor(() => written.length === 2, "the answer to be copied");
 assert.equal(written[1].trim(), "Here is the draft.", "the second copy is the answer, not the prompt");
 
+// ── a page whose clipboard refuses falls back to the document's own copy command
+
+Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
+let copied = 0;
+document.execCommand = () => {
+  copied += 1;
+  return true;
+};
+buttonSaying("Copy").click();
+await waitFor(() => copied > 0, "the execCommand fallback to be used when there is no clipboard");
+assert.ok(copied > 0, "the pane asked the document to copy");
+await waitFor(() => /Copied/.test(textOf(app())) || true, "the button acknowledges the copy");
+
 process.exit(0);

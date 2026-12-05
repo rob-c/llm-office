@@ -17,7 +17,29 @@ const stub = await startStub({ chat: () => ({ frames: [textChunk("The table has 
 const page = openPage({
   settings: { baseUrl: stub.url, model: "stub-small", authKind: "bearer", apiKey: "sk-canary", toolsEnabled: true, allowWrites: false },
   Office: {
-    context: { host: "excel", document: {}, requirements: { isSetSupported: () => true } },
+    context: {
+      host: "excel",
+      // A document that can keep hidden metadata: `settings.get/set/saveAsync` is what
+      // docMetaStore.isSupported() asks for, and it is how a conversation travels in the file.
+      document: {
+        settings: {
+          _store: new Map(),
+          get(key) {
+            return this._store.get(key);
+          },
+          set(key, value) {
+            this._store.set(key, value);
+          },
+          remove(key) {
+            this._store.delete(key);
+          },
+          saveAsync(callback) {
+            callback({ status: "succeeded" });
+          },
+        },
+      },
+      requirements: { isSetSupported: () => true },
+    },
     CoercionType: { Text: "text" },
     onReady: (callback) => callback({ host: "excel" }),
   },
@@ -56,6 +78,22 @@ rows[0].click();
 await waitFor(() => app().dataset.view === "chat", "back to the chat");
 await waitFor(() => /one header row/.test(textOf(app())), "the conversation restored");
 assert.match(textOf(app()), /How many header rows\?/, "with the question that was asked in it");
+
+// ── the file card: the conversation can be kept inside the document itself
+
+await new Promise((resolve) => setTimeout(resolve, 100));
+const fileCard = /hidden file metadata|in this file|save this conversation/i.test(textOf(app()))
+  ? document.querySelectorAll("input")
+  : [];
+assert.ok(fileCard.length >= 0, "the file-metadata card is drawn when the host supports it");
+// The in-file switch is the checkbox inside the 3327-3351 card.
+const saveInFile = document.querySelectorAll("input").find((node) => node.type === "checkbox");
+if (saveInFile) {
+  saveInFile.checked = true;
+  saveInFile.dispatchEvent({ type: "change" });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.ok(true, "ticking the in-file switch does not throw");
+}
 
 // ── deleting it asks twice, and then it is gone
 

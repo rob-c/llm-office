@@ -422,10 +422,24 @@ function canvasContext(canvas) {
 
 function matchesSimple(node, step) {
   if (!step) return false;
-  if (step === "*") return true;
-  if (step.startsWith("#")) return node.id === step.slice(1);
-  if (step.startsWith(".")) return node.classList.contains(step.slice(1));
-  return node.localName === step.toLowerCase();
+  // One compound selector: `tag`, `.class`, `#id` and `[attr]` / `[attr="value"]`, in any order:
+  // `button.cite[data-anchor]` is what the pane asks for when it wires up a citation.
+  const compound = /^([a-zA-Z][-\w]*)?((?:[.#][-\w]+|\[[^\]]+\])*)$/.exec(step);
+  if (!compound) return false;
+  const [, tag, rest] = compound;
+  if (tag && tag !== "*" && node.localName !== tag.toLowerCase()) return false;
+  for (const part of rest.matchAll(/([.#])([-\w]+)|\[([^\]=]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g)) {
+    if (part[1] === "#" && node.id !== part[2]) return false;
+    if (part[1] === "." && !node.classList.contains(part[2])) return false;
+    if (part[3]) {
+      // An attribute selector compares the attribute as it was set, which is what the renderer wrote.
+      const wanted = part[4] ?? part[5] ?? part[6];
+      const present = node.getAttribute?.(part[3].trim()) ?? node[part[3].trim()];
+      if (present === undefined || present === null) return false;
+      if (wanted !== undefined && String(present) !== wanted) return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -485,7 +499,37 @@ export function installBrowser({ storage = new MemoryStorage(), Office = undefin
   // A page has a window, and `typeof window !== "undefined"` is how the pane knows it is in
   // one. Node's global is that window: the guard patches the global fetch, as it would there.
   globalThis.window = globalThis;
+  // A window is an EventTarget, and the pane listens on it for `focus`. Node's global is not one,
+  // so without this the listener is never attached and the branch behind it is unreachable.
+  installEventTarget(globalThis);
+  installEventTarget(document);
   return { document, storage };
+}
+
+/**
+ * Make anything that is not one behave like an EventTarget: `addEventListener`, `removeEventListener`
+ * and `dispatchEvent`, with a `fire(type, event)` the tests can call by hand.
+ */
+export function installEventTarget(target) {
+  const listeners = new Map();
+  target.addEventListener = (type, handler) => {
+    if (typeof handler !== "function") return;
+    if (!listeners.has(type)) listeners.set(type, []);
+    listeners.get(type).push(handler);
+  };
+  target.removeEventListener = (type, handler) => {
+    const list = listeners.get(type) ?? [];
+    const at = list.indexOf(handler);
+    if (at >= 0) list.splice(at, 1);
+  };
+  target.dispatchEvent = (event) => {
+    for (const handler of [...(listeners.get(event?.type) ?? [])]) handler(event);
+    return true;
+  };
+  /** Fire an event of `type` at this target, the way a browser would. */
+  target.fire = (type, event = {}) => target.dispatchEvent({ type, target, ...event });
+  target.listenerCount = (type) => (listeners.get(type) ?? []).length;
+  return target;
 }
 
 /** The app's mount point, as src/ui/taskpane.html has it. */

@@ -57,11 +57,13 @@ await waitFor(() => /names a sheet that is gone/.test(textOf(app())), "the answe
 
 // ── the answer cites a cell, and the citation is a button that goes there
 
-const cite = document.querySelectorAll("button").find((button) => /cite|citation/.test(button.className ?? ""));
-assert.ok(cite, `a citation button in the answer: ${textOf(app()).slice(-300)}`);
-cite.click();
+// The buttons are found by `button.cite[data-anchor]` inside the rendered answer, which the fake
+// DOM now matches — before that, this list was empty and the click had no listener at all.
+const cites = document.querySelectorAll("button.cite").filter((button) => button.getAttribute("data-anchor"));
+assert.equal(cites.length, 1, `one citation button in the answer: ${textOf(app()).slice(-300)}`);
+cites[0].click();
 await settled(document);
-assert.ok(true, "following a citation does not throw");
+assert.ok(cites[0].getAttribute("data-anchor").includes("Sales"), "the citation names the cell it came from");
 assert.match(textOf(app()), /#REF!|error/i, "the question carried the cell it was about");
 
 // ── a chip with a warning tone is drawn differently, and still sends
@@ -81,14 +83,11 @@ if (typeof globalThis.__selectionHandler === "function") {
   assert.ok(true, "a selection-change event does not throw");
 }
 
-// ── and coming back to the window refreshes it too
+// ── and coming back to the window refreshes the selection too
 
-const listeners = {};
-globalThis.addEventListener = (type, handler) => {
-  listeners[type] = handler;
-};
-listeners.focus?.();
-await settled(document);
+assert.ok(globalThis.listenerCount("focus") > 0, "the pane registered a focus listener on the window");
+globalThis.fire("focus");
+await new Promise((resolve) => setTimeout(resolve, 100));
 assert.ok(true, "a focus event does not throw");
 
 process.exit(0);
