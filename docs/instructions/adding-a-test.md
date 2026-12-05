@@ -4,40 +4,60 @@ kind: "instruction"
 summary: "Put new tests in test/<module>.test.mjs, table-driven where a table exists; test/coverage-map.test.mjs fails if a new src/core or src/hosts module is never imported by a test."
 tags: [tests, conventions, coverage, node-test, fakes]
 created: "2026-12-04T00:45:20.852Z"
-updated: "2026-12-04T10:57:02.364Z"
+updated: "2026-12-05T16:05:34.241Z"
 ---
-The suite runs on `node --test` with no dependencies, discovers any `test/*.test.mjs` automatically, and is meant to read as the specification of the module it names. `npm test` is the whole suite (66 files, ~2,070 tests at the time of writing); a single file is `node --test test/policy.test.mjs`.
+The suite runs on `node --test` with no dependencies, discovers any `test/*.test.mjs` automatically, and is meant to read as the specification of the module it names. `npm test` is the whole suite (85 files, ~5,090 tests at the time of writing, about 12 s); one file is `node --test test/policy.test.mjs`.
 
 ## Where a test goes
 
-- One file per module, named after the module: `src/core/policy.js` → `test/policy.test.mjs`. A file may instead name the *idea* when one module is a format or a subsystem: `test/a1-notation.test.mjs`, `test/sse-parsing.test.mjs`, `test/verb-previews.test.mjs`, `test/rule-tables.test.mjs`.
-- Scripts are tested the same way, against a temporary home or output directory: `test/config-tool.test.mjs`, `test/sideload-state.test.mjs`, `test/build-and-audit.test.mjs`, `test/serve-audit.test.mjs`.
-- Keep the project's conventions: `import assert from "node:assert/strict"`, `import test from "node:test"`, a header comment saying what claim the file makes and why it matters, then tests grouped under `// ─── section` rules.
-- Where a table exists, loop over it and declare a `test()` per row. That is how each case is reported separately, and why ~1,900 `test(` call sites produce more tests than that.
+- One module, one file: `src/core/policy.js` → `test/policy.test.mjs`. A file may instead name the *idea* when one module is a format or a subsystem (`test/a1-notation.test.mjs`, `test/verb-contract.test.mjs`, `test/rule-tables.test.mjs`), or the *surface* when the point is a whole host (`test/outlook-adapter.test.mjs`).
+- Scripts get the same treatment against a temporary home or output directory: `test/config-tool.test.mjs`, `test/sideload-state.test.mjs`, `test/build-and-audit.test.mjs`, `test/serve-audit.test.mjs`.
+- Header comment saying what claim the file makes, `// ─── section` rules, table-driven loops so each case is reported separately (~2,000 `test(` call sites produce more tests than that).
 
 ```mermaid
 flowchart TD
-  A["test/*.test.mjs<br/>one file per module (or per idea)"] --> B["node --test<br/>npm test"]
+  A["test/*.test.mjs<br/>module, idea or surface"] --> B["node --test"]
   C["test/coverage-map.test.mjs"] -->|"walks imports from every test file"| D{"src/core or src/hosts<br/>module reached?"}
-  D -->|yes| E["suite passes"]
+  D -->|yes| E["passes"]
   D -->|"no, and not src/ui/app.js"| F["fails, naming the module"]
-  A --> G["pure module: values in, values out"]
-  A --> H["clock, network or host: pass now / sleep / chat / runTool / adapter in"]
-  A --> I["script: temp home or temp dist, never the real ones"]
+  A --> G["pure: values in, values out"]
+  A --> H["host: support/fake-hosts.mjs"]
+  A --> I["script: temp home or temp dist"]
+  H --> J["Excel workbook · Word document · PowerPoint deck · Outlook mailbox"]
 ```
 
-## The guard that keeps it honest
+## Faking a host: `support/fake-hosts.mjs`
 
-`test/coverage-map.test.mjs` walks the import graph out of every test file and fails when a module under `src/core` or `src/hosts` is never reached. Adding `src/core/newthing.js` therefore requires a test that imports it, directly or through an already-imported module. The one deliberate exception, `src/ui/app.js`, is listed there with its reason: it needs a document and Office.js, and is exercised piecewise through the core modules it calls.
+One shared fake per Office app, in the batched shape Office uses (`load(...)`, then one `sync()`):
 
-## Faking the host
+- `fakeExcel()` — a workbook with one sheet, ranges (values, formulas, `format`, `dataValidation`, `conditionalFormats`, `sort`), tables, charts, pivots, slicers, named ranges, comments. `sheet.name` changes when a sheet is renamed, and `worksheets.getItem(name)` throws `ItemNotFound` for anything else, so the adapter's own lookups are exercised.
+- `fakeWord()` — body, paragraphs (with `insertText` returning a range whose `style` can be set), tables, selection, fields, sections, comments. A stub that returns `undefined` from `insertParagraph` breaks six verbs with "cannot set properties of undefined (setting 'style')" — that is what the plot needs to return.
+- `fakePpt()` — a deck with slides, shapes (text frame, fill, line), a master with layouts, notes and a canvas of 960 × 540.
+- `fakeOffice` for the Outlook mailbox is in `test/outlook-adapter.test.mjs`: compose fields are objects whose `getAsync` takes `(cb)` **or** `(coercionType, cb)`, so the fake must read the last argument as the callback.
 
-- Excel: `test/excel-document-bridge.test.mjs` builds a fake workbook (worksheets, ranges with `load()` and `format`, tables) and an `Excel.run` that hands it to the body — enough for reads, writes, formatting, clearing and sheet actions.
-- Word: `test/word-document-bridge.test.mjs` fakes `body`, `paragraphs`, `tables` and `getSelection()`.
-- Outlook: `test/outlook-adapter.test.mjs` fakes `Office.context.mailbox` — compose fields are objects with `getAsync`/`setAsync`, and **Office calls them as either `(cb)` or `(coercionType, cb)`**: take the last argument as the callback or the fake throws "cb is not a function".
-- Serving and bundling: `test/serve-audit.test.mjs` starts a real HTTP listener on port 0 and fetches from it; `test/build-and-audit.test.mjs` builds into a temp directory and serves those bytes back to the auditor.
+Anything an adapter asks for that the fake does not provide should throw loudly: a fake that answers everything hides the bug it exists to catch.
+
+## Property tests: a seeded generator, one test per case
+
+For a layer whose input comes from the model — addresses, formulas, prose — the examples you think
+of are not the interesting ones. Two files do it this way and are the model to copy:
+`test/address-properties.test.mjs`, `test/text-properties.test.mjs`, `test/settings-properties.test.mjs`,
+`test/history-context-properties.test.mjs`, `test/suggestion-properties.test.mjs`,
+`test/changeset-properties.test.mjs`, `test/plan-properties.test.mjs` and
+`test/fence-and-media-properties.test.mjs`.
+
+- Generate the inputs once at module level from a **seeded** generator (`mulberry32`, about six lines,
+  no dependency), so a failure names an input you can paste back into a one-liner.
+- Declare **one `test()` per generated case** (`for (const [index, pair] of CASES.entries()) test(...)`),
+  not one test looping forty cases: the failing name should be the input, not "the diff is wrong".
+- Assert a *property*, not an output: `same+del === before` and `same+ins === after`; `overwritten <=
+  changed`; no `<` in rendered HTML except the module's own tags; `bounds` and `fromBounds` are
+  inverses. Each is a claim that survives a change of implementation.
+- Keep the generator's alphabet full of the shapes that break renderers: `<script>`, an unclosed
+  fence, a bare `&`, zero-width characters, emoji, a right-to-left mark.
 
 ## Two traps worth knowing
 
 - A bare `{}` argument is a legitimate preview input (the model sends optional arguments only), so preview tests must not demand every placeholder be filled.
 - `src/core/apiIndex.js` caches its index in a module-level variable, and `node --test` runs each file in its own process: a test that fills the cache belongs at the end of its file.
+- `createActionRunner` needs the catalogue imported (`import "../src/core/catalogue.js"`) or every verb looks unknown; the same applies to any test that drives the runner rather than a module directly.

@@ -2,7 +2,7 @@
 name: word-plain-english
 description: Rewrite a section in plain English without losing styles, numbering or tracked changes.
 hosts: [word]
-keywords: ["plain english", "plainer", "simplify", "simpler", "clearer", "readable", "readability", "easier to read", "jargon", "sentences", "too long", "wording", "rewrite"]
+keywords: ["plain english", "plainer", "simplify", "simpler", "clearer", "readable", "readability", "easier to read", "jargon", "sentences", "too long", "rewrite"]
 version: 1
 ---
 

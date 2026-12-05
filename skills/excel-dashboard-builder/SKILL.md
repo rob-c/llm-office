@@ -2,7 +2,7 @@
 name: excel-dashboard-builder
 description: Build a clean executive KPI summary sheet with live formulas, structured tables, accounting borders, charts, tab colours, and print setup.
 hosts: [excel]
-keywords: [dashboard, kpi, executive, summary, board, report, chart, print]
+keywords: [dashboard, kpi, executive, summary, board, report, print]
 version: 1
 ---
 
