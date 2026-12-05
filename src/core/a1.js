@@ -206,9 +206,6 @@ function closing(text, open) {
 function isOperand(text) {
   const s = text.trim();
   if (LITERAL_NUMBER.test(s) || CELL_REF.test(s) || SHEET_REF.test(s) || /^"[^"]*"$/.test(s)) return true;
-  // A quoted string that is not the whole operand has to be a pair, or what follows cannot be
-  // scanned for brackets: a half-written string is text, whatever it looks like.
-  if ((s.match(/"/g) ?? []).length % 2) return false;
   const open = s.indexOf("(");
   if (open < 0 || closing(s, open) !== s.length - 1) return false;
   if (FORMULA_CALL.test(s)) return true;

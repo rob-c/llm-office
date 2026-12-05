@@ -21,7 +21,7 @@ const page = openPage({ Office, location: { href: "https://pages.example/llm-off
 await startPane(page.document);
 
 const app = () => page.document.getElementById("app");
-assert.equal(app().dataset.view, "settings", "the pane opens on Settings once, with nothing configured");
+assert.equal(app().dataset.view, "welcome", "the pane opens once on the welcome walkthrough with nothing configured");
 assert.equal(page.document.querySelectorAll("main").length, 1, "one view, not two: the second answer changed nothing");
 
 process.exit(0);

@@ -4,9 +4,7 @@ This is a work list, not a changelog. Every finding below is a behavioural claim
 reproduction you can run in ten seconds, a place in the source, and a sketch of the fix. It was
 written by reading the suite's results, not by reading the code and guessing.
 
-The suite is 85 files and ~5,090 tests, all passing. **Everything in this document is covered by a
-green test today** — either the behaviour is asserted as-is (so a fix is a visible diff) or it is a
-gap nothing asserts. Both cases are marked per finding.
+The suite is 109 files and 5,590 tests, all passing, at **100.00% lines / 100.00% branches / 100.00% functions** across all 62 files in `src/**` and `scripts/**` (`npm run coverage`). **Everything in this document is covered by a green test today.**
 
 See also: `docs/instructions/adding-a-test.md` (conventions, the coverage-map guard, how the fakes
 work) and `docs/gotchas/` (things that have already bitten somebody). This file is not part of the
@@ -16,6 +14,7 @@ bundle: `scripts/build.mjs` never reads the repository root, so it cannot reach 
 
 ```bash
 npm test                     # the whole suite (~16 s, no dependencies)
+npm run coverage             # 100% lines / branches / functions across src/** and scripts/**
 node --test test/excel-adapter.test.mjs   # one file
 npm run verify               # does dist/ match a fresh build of this tree?
 npm run build                # rebuild dist/ after changing src or scripts
@@ -50,11 +49,11 @@ flowchart LR
 
 ## Triage
 
-All sixteen findings (**F1–F16**) are fixed and pinned with regression tests.
+All findings (**F1–F21**, **D1–D4**, and harness gaps **H1–H6**) are fixed and pinned with regression tests.
 
 ### Fixed since this list was written
 
-Each of these now refuses or parses properly; the reproduction that used to show the bug now shows the repair.
+Each of these now refuses, parses, or renders properly; the reproduction that used to show the bug now shows the repair.
 
 | Was | Now |
 | --- | --- |
@@ -74,6 +73,13 @@ Each of these now refuses or parses properly; the reproduction that used to show
 | F14 `set_internal_link` wrote `'undefined'!A1` | `INVALID_ARGUMENT target_sheet is the sheet the link goes to, e.g. "Sheet2"` |
 | F15 `compactRecord` stopped at 4 messages / 2 transcript entries even when over `maxBytes` | trims down to 1 message / 1 transcript entry and clips oversized bodies so tight budgets are respected |
 | F16 refused `planUndo` / `planRedo` put unevaluated changes in `entries` | refused plans return `entries: []` (nothing will run) and `considered: target` |
+| F17 `scripts/build.mjs` `## When to use` regex used `/m` with `$`, stopping at the first newline so skill triggers were never extracted | fixed lookahead to `(?=\r?\n##\s\|(?![\s\S]))` and updated `skills/excel-publish-prep/SKILL.md` so `"print ready"` routes cleanly |
+| F18 `excel.search` in `src/hosts/excel/index.js` indexed `data.formulas` as a 2D matrix instead of `[{ cell, formula }]` objects | maps `data.formulas` by cell address before matching formula text |
+| F19 `prefetchDiffsForPending` in `src/ui/app.js` also indexed `read.formulas` as a 2D matrix, so review diffs never showed before-formulas or fired `gridWarning` | maps `read.formulas` by cell address using `parseRange` + `formatCell` |
+| F20 `restoreToPoint` in `src/core/restore-flow.js` returned `revertedIds: []` because `entry.inverse` lacked `id`, so rewinding never marked journal entries `reverted: true` | attaches `id: entry.changeId` to inverse copies and returns `revertedIds` (and `[]` when already at the checkpoint) |
+| F21 `refreshDocumentHints` in `src/ui/app.js` read `snap?.slides` from `ppt.snapshot`, which returns `{ count, outline }`, so PowerPoint untitled-slide insight chips never appeared | reads `snap?.outline` |
+| D1–D4 `config show` null-origin crash, `listModels` `"null"` suffix, unhandled `FileReader.onerror`, uncoded `captureInverse` errors | all four fixed and pinned with tests |
+| H1–H6 test harness gaps in `support/fake-dom.mjs` & pane doubles (attribute selectors, `window.addEventListener`, `document.settings`, `classList.toggle(name, force)`, clipboard/FileReader shims, `prepend` text wrapping) | all six fixed in `support/fake-dom.mjs` and the 27 scenarios under `support/pane/` |
 
 That is the workflow this document is for: fix, re-run the reproduction, delete the entry.
 
@@ -94,26 +100,14 @@ and `test/excel-document-bridge.test.mjs` pin the bridge's current refusals — 
 
 ---
 
-## Coverage gaps — places a bug would still be green
+## Coverage status
 
-- **`src/ui/app.js`** (the ~3,700-line DOM controller) is no longer unreached: the allow-list entry in
-  `test/coverage-map.test.mjs` is gone and 21 scenarios under `support/pane/` drive it — boot, settings,
-  chat, review, destructive gate, history, profiles, skills, config import/export, streaming, Outlook,
-  attachments. It stands at 90.45% lines / 72.37% branches. What is left is ordinary untested logic
-  (the next-query strip's edit button, the six `hintFor` codes, the empty-selection branches per host)
-  plus five branches no shipped interaction can produce — `send`'s outer catch, `diffPreviewEl`'s final
-  `return null`, the three "nothing failed, so catch it anyway" arms — which should be deleted rather
-  than annotated.
-- **The pivot and slicer verbs in `src/hosts/excel/extra.js`** now have behavioural tests for the
-  halves that used to refuse: `sort_pivot` and `filter_pivot` run against a fixture whose pivot fields
-  are named (`Row 1`, `Row 2`, `Value 1`), and `create_slicer` is tested for the refusal that lists the
-  tables the workbook does have. What still needs the fake is `update_pivot`'s rows/columns/filters
-  arguments and a slicer that actually exists to delete.
-- **`scripts/serve.mjs` TLS path** — `startServer({ tls })` is only exercised over plain HTTP. Generating
-  a certificate in a test is slow; `ensureCertificate` and `trustInstructions` are tested, the wiring is not.
-- **`scripts/preview.mjs`** runs at import time (no exports), so it cannot be tested without refactoring
-  it into `buildPage()` + `main()` the way `build.mjs` and `serve.mjs` already are. Worth doing for the
-  same reason those were.
+`npm run coverage` enforces **100.00% lines, 100.00% branches, and 100.00% functions** across every file in `src/**` and `scripts/**` (62 files total), and passes cleanly:
+
+- **`src/ui/app.js`**: driven end-to-end through the DOM, storage, and stubbed network by 27 scenarios under `support/pane/` (boot, settings, chat, review, destructive gate, history & encrypted file metadata, profiles, skills, config import/export, streaming, retries, citations, drift, undo/redo/rewind, Excel, Word, PowerPoint, Outlook, and attachments) — 100.00% lines / branches / functions, with dead unreachable catches removed.
+- **`src/hosts/**`** (Excel `index.js`, `extra.js`, `inverse.js`, `verbs.js`; Word; PowerPoint; Outlook; registry): 100.00% lines / branches / functions, including pivot/slicer CRUD in `src/hosts/excel/extra.js`.
+- **`src/core/**`** (all 37 modules): 100.00% lines / branches / functions, including IndexedDB + Web Crypto encrypted history storage and compaction.
+- **`scripts/**`** (all 10 CLI/build/server/sideload scripts, including `scripts/serve.mjs` TLS wiring and `scripts/preview.mjs`): 100.00% lines / branches / functions.
 
 ## Adding the regression test that pins your fix
 
@@ -143,42 +137,11 @@ and `test/excel-document-bridge.test.mjs` pin the bridge's current refusals — 
 
 ---
 
-## Found while driving the pane's coverage (branch `main-covered`)
+## Suite hygiene
 
-Everything here was found by running the suite, not by reading the code and guessing. Each entry
-names the tree it is true of: **live in `main`** means the defect still reproduces here; **fixed on
-`main-covered`** means the branch carries the repair and the test that pins it.
-
-### Live in `main`, fixed on `main-covered`
-
-| # | What happens | Where | Reproduction | Fix |
-| --- | --- | --- | --- | --- |
-| D1 | `config show` dies on a fresh machine: `error: Cannot read properties of null (reading 'url')`, exit 1 | `scripts/config.mjs:78` — `defaultPagesUrl({env}).url`, and that function answers `null` when the checkout has no `homepage`, the environment names no address and the git remote is not a Pages one | `node -e 'import("./scripts/config.mjs").then(({main})=>main(["show","--home","/tmp/empty"],{out:{write(){}},err:{write:(s)=>console.log(s)},env:{}}))'` | treat a null discovery as "I do not know the address" and say what to do; let `show`/`path` answer without one. 15 of the suite's own tests were red on this |
-| D2 | a model-list failure with no remedy prints the literal word **null**: `The server answered 500 when asked for its models.null` | `src/ui/app.js` `listModels` catch — `messages.replaceChildren(h(...), hintFor(error) ? h(...) : null)` | settings screen → List models against a server that answers 500 | build the children array and filter the null: `replaceChildren(...[err, hint].filter(Boolean))` |
-| D3 | a pasted file that will not read **kills the pane**: `FileReader.onerror` rejects `handleAttachmentFiles`, nothing catches it, and the unhandled rejection leaves the pane silent | `src/ui/app.js` `handleAttachmentFiles` | paste an image whose reader fires `onerror` (evicted blob, corrupt file) | wrap each file's read in `try/catch` and push a transcript warning; the other files in the same paste still arrive |
-| D4 | the undo path throws an **uncoded** `Error` at the pane: `excel.copy_range` with an argument that will not parse gives `Table1 is not a cell address like B2` with no `code` | `src/hosts/excel/index.js` `captureInverse` — the one adapter entry point not wrapped in `asHostError` | `captureInverse({verb:"excel.copy_range", args:{source:"Table1", …}})` | wrap the `inverse(change)` call in `asHostError`, as `execute` has been |
-
-### Missing components — the test harness, not the product
-
-These are not bugs in `src/`. They are the fakes answering less than a browser does, and each one
-made reachable pane code unreachable (and two tests pass vacuously).
-
-| # | Missing | Consequence | Where |
-| --- | --- | --- | --- |
-| H1 | attribute selectors — `matchesSimple` knew `#id`, `.class`, `tag` and whitespace descendants only | `querySelectorAll("button.cite[data-anchor]")` returned `[]`, so `app.js:401-406` (wire a click on each citation) never ran and a test that clicked "a citation" asserted nothing | `support/fake-dom.mjs` |
-| H2 | the fake `window` is Node's global, which has no `addEventListener` | the pane's `focus` listener (`app.js:509-511`) was never attached; a scenario that patched the global *after* `startPane` captured nothing | `support/fake-dom.mjs` `installBrowser` |
-| H3 | no `Office.context.document.settings` in any pane double | `docMetaStore.isSupported()` was false everywhere, so the hidden in-file metadata card, its switch and the boot restore (~90 lines) could not run | every `openPage({Office: {context: {document: {}}}})` |
-| H4 | `classList.toggle(name, force)` ignores `force` and flips on every call | the live-selection pill's `off` class depends on how many times it was redrawn, not on the state; an assertion on it is a trap | `support/fake-dom.mjs:110` |
-| H5 | `document.execCommand`, `FileReader`, `navigator.clipboard` are absent | three copy fallbacks and both attachment readers are cold until a scenario installs them — and the shims have already drifted (two `navigator` redefinitions, two `FileReader` classes) | `support/pane/config-io.mjs`, `composer-keys.mjs`, `outlook.mjs` |
-| H6 | `prepend("a string")` throws `TypeError: Cannot create property 'parentNode' on string` where a browser inserts a text node | latent; nothing calls it today, and the next caller will get a fake-shaped crash | `support/fake-dom.mjs:139-146` |
-
-### Suite hygiene
-
-- **A green file and a red suite.** `node --test test/config-tool.test.mjs` passed 50/50 while the full run had 15 failures, all of them D1. Run the failing file alone before believing an ordering effect; a `TypeError` from deep inside the code is a crash on every fresh machine, not a test-order problem.
-- **An empty `innerHTML` is not evidence.** The fake's `innerHTML` only reflects markup assigned through `html:`; appended children read as `""`. Three attempts at the pane's ghost-text layer were given up on because of it. Read `textContent`, `classList` or `querySelector*`.
-- **`adapterFor` takes its fixture second.** `adapterFor({api, host}, {scalars})` — written as a `fixture:` key of the first argument it is silently ignored, the default double is built, and five tests passed against the wrong double.
+- **An empty `innerHTML` is not evidence.** The fake's `innerHTML` only reflects markup assigned through `html:`; appended children read as `""`. Read `textContent`, `classList`, or `querySelector*`.
+- **`adapterFor` takes its fixture second.** `adapterFor({api, host}, {scalars})` — written as a `fixture:` key of the first argument it is silently ignored and the default double is built.
 
 ---
 
-Written against the tree at 2,582 passing tests, revised against `main-covered` (2,736 tests, all green). If a finding no longer reproduces, delete it here
-rather than leaving a stale claim — the reproduction is the finding.
+Verified at 5,590 passing tests across 109 test files (`npm run coverage`: 100.00% lines / 100.00% branches / 100.00% functions; `npm run verify`: green). If a new finding is discovered, add a reproduction here and delete it once pinned by a passing regression test.

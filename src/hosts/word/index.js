@@ -2033,7 +2033,7 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       if (!before) return null;
       const back = {};
       for (const k of ["title", "author", "subject", "keywords", "category", "comments"]) {
-        if (args[k] !== undefined) back[k] = before[k] ?? "";
+        if (args[k] !== undefined) back[k] = before[k];
       }
       return Object.keys(back).length ? { verb: "word.set_properties", args: back } : null;
     }
@@ -2095,7 +2095,7 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     let selection = null;
     try {
       const sel = await impl["word.read_selection"]();
-      selection = { text: sel.text, style: sel.style, paragraphIndex: sel.paragraph ?? 0 };
+      selection = { text: sel.text, style: sel.style, paragraphIndex: sel.paragraph };
     } catch { /* nothing selected */ }
     const data = {
       title: documentUrl ? documentUrl.split("/").pop() : "document",

@@ -126,6 +126,80 @@ const CASES = [
     file: "office-timeout.mjs",
     what: "onReady never answers: the five-second wait, and the pane opens without a host",
   },
+  {
+    file: "file-metadata-history.mjs",
+    what: "saved history search, date buckets, rename, export markdown, and document metadata",
+  },
+  {
+    file: "host-edge-boots.mjs",
+    what: "boot edge cases: unsupported host, Word selection fallback, and document hint errors",
+  },
+  {
+    file: "settings-and-errors.mjs",
+    what: "settings validation, config drop/import errors, network guard block, and unconfigured send redirect",
+  },
+  {
+    file: "office-interactions.mjs",
+    what: "Office interactions: citations, slash skills, multi-round tools, ask_person, 7x7 diff, undo/redo, stale preflight, and YOLO expiry",
+  },
+  {
+    file: "word-edges.mjs",
+    what: "Word edge cases: isSetSupported catch, Enable edits link, info insight chip, empty selection, and empty wordDiff",
+  },
+  {
+    file: "ppt-edges.mjs",
+    what: "PowerPoint edge cases: 0/1/2 shapes and empty slide selection, snapshot error, and ppt anchor/target labels",
+  },
+  {
+    file: "explain.mjs",
+    what: "one-click Explain in Excel: enabled on selection, Alt-click edits only, single click sends and links clickable citations",
+    covers: "src/ui/app.js: #explain-selection, explainCurrentSelection, updateSelectionPillDom, <document_content> selection fence",
+  },
+  {
+    file: "explain-word.mjs",
+    what: "one-click Explain in Word: paragraph anchor ¶n, clickable citation, and hidden/disabled with no selection",
+    covers: "src/ui/app.js: Word liveSelection paragraph/anchor fields, #explain-selection empty-selection state",
+  },
+  {
+    file: "conventions.mjs",
+    what: "follow the document's conventions in Excel: format profile in system prompt, version cache, and settings switch off",
+    covers: "src/ui/app.js: refreshStyleProfile (Excel), styleProfileClause wiring in send(), #field-followConventions",
+  },
+  {
+    file: "conventions-word.mjs",
+    what: "follow the document's conventions in Word: selection paragraph style named in system prompt",
+    covers: "src/ui/app.js: refreshStyleProfile (Word), selection style override in system prompt",
+  },
+  {
+    file: "plan.mjs",
+    what: "visible plan before the first tool call: Review pause, verbatim steps, Run it, Cancel, Edit the request, and Auto grace",
+    covers: "src/ui/app.js: planCardEl, cancelPendingPlan, meta.plan runner gate in Review and Auto modes",
+  },
+  {
+    file: "plan-read.mjs",
+    what: "visible plan omitted in Read mode: meta.plan not offered and no plan card drawn",
+    covers: "src/ui/app.js: read-only offeredTools filter for meta.plan",
+  },
+  {
+    file: "onboarding.mjs",
+    what: "first-run onboarding walkthrough: boots to welcome, zero network requests, preserves inputs, Done stamps onboardedAt, Escape/Enter and replay",
+    covers: "src/ui/app.js: boot() welcome route, welcomeView, finishOnboarding, #replay-onboarding",
+  },
+  {
+    file: "onboarding-resume.mjs",
+    what: "onboarding resume: half-configured profile starts on step 3, starter prompt loads composer, and Skip finishes",
+    covers: "src/ui/app.js: nextStep resume at step 3, step 4 starter prompt handoff, #onboard-skip",
+  },
+  {
+    file: "labels.mjs",
+    what: "sensitivity labels: #label-chip shown, Auto mode blocked with banner, Review + DELETE unlocks apply, and label settings persisted",
+    covers: "src/ui/app.js: refreshLabel, currentLabelPolicy, #label-chip, reviewCardEl label gate, #field-labelThreshold, #field-unknownIsRestricted",
+  },
+  {
+    file: "labels-absent.mjs",
+    what: "sensitivity labels absent: no #label-chip, quiet Labels unavailable status, and Auto writes remain unblocked",
+    covers: "src/ui/app.js: unavailable label status badge and non-blocking default policy",
+  },
 ];
 
 for (const scenario of CASES) {

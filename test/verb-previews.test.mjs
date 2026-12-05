@@ -161,6 +161,8 @@ test("a very long question is clipped on the card", () => {
 
 test("loading a skill names the skill", () => {
   assert.equal(preview("meta.skills_load", { name: "excel-formula-debug" }), "Load skill excel-formula-debug");
+  assert.equal(preview("meta.plan", { steps: [{ what: "Read A1" }, { what: "Write B1" }] }), "Plan: 2 step(s)");
+  assert.equal(preview("meta.plan", {}), "Plan: 0 step(s)");
 });
 
 test("an API lookup shows what is being looked up", () => {
@@ -183,4 +185,79 @@ test("a preview never throws, however little the model supplied", () => {
 test("listing the skills and showing pending changes are their own sentences", () => {
   assert.match(preview("meta.skills_list"), /skills/i);
   assert.match(preview("meta.changeset_preview"), /pending changes/i);
+});
+
+test("remaining preview branches across Outlook, PowerPoint, Word, and Excel", () => {
+  // Outlook
+  assert.match(preview("outlook.set_body", { mode: "prepend", body: "Hello" }), /^Prepend to draft body/);
+
+  // PowerPoint
+  assert.match(preview("ppt.snapshot", { from: 1, to: 3 }), /on slides 2–4/);
+  assert.match(preview("ppt.snapshot", { from: 1 }), /on slides 2–end/);
+  assert.match(preview("ppt.snapshot", { to: 2 }), /on slides 1–3/);
+  assert.match(preview("ppt.add_shape", { slide: 0, shape: "ellipse", text: "Hi" }), /Add an ellipse/);
+  assert.match(preview("ppt.hide_slide", { slide: 0, hidden: false }), /Unhide slide 1/);
+
+  // Word
+  assert.match(preview("word.insert_ooxml", { ooxml: "<w:p/>", location: "replace" }), /in place of the selection/);
+  assert.match(preview("word.insert_toc", { include_page_numbers: false }), /no page numbers/);
+  assert.match(preview("word.set_style_format", { style: "Heading 1", bold: false, italic: false }), /not bold, not italic/);
+  assert.match(preview("word.set_style_format", { style: "Heading 1", italic: true }), /italic/);
+  assert.match(
+    preview("word.set_table_cell", { table: 0, row: 0, col: 0, text: "x", fill: "#eee", text_color: "#111", bold: true }),
+    /shaded #eee, text in #111, bold/,
+  );
+  assert.match(preview("word.set_table_cell", { table: 0, row: 0, col: 0, text: "x", bold: false }), /not bold/);
+  assert.match(preview("word.insert_list", { style: "number", items: ["a", "b"] }), /numbered list of 2/);
+  assert.match(preview("word.insert_image", { attachment: "pic.png", location: "after_selection" }), /attached picture pic\.png at the selection/);
+  assert.match(preview("word.resolve_comment", { comment_id: "c1", resolved: false }), /Reopen comment c1/);
+  assert.match(preview("word.delete_range", { target: "paragraph", index: 2 }), /Delete paragraph 3/);
+  assert.match(preview("word.format_paragraph", { target: "selection" }), /Format selected text/);
+  assert.match(preview("word.insert_section_break", { kind: "continuous" }), /continuous section break/);
+  assert.match(preview("word.read_tables", { index: 1 }), /Read table 2/);
+  assert.match(preview("word.read_section", { heading: "Overview" }), /Read section “Overview”/);
+  assert.match(preview("word.read_properties", {}), /Read document properties/);
+  assert.match(preview("word.set_properties", {}), /Update document properties/);
+  assert.match(preview("word.set_page_setup", { orientation: "landscape", paper_size: "a4", margins: { top: 72 } }), /margins top 72pt/);
+  assert.match(preview("word.review_matrix", {}), /matrix/i);
+
+  // Excel
+  assert.match(preview("excel.capture_range", { sheet: "S1", address: "A1:C5" }), /Look at S1!A1:C5/);
+  assert.match(preview("excel.read_cell", { sheet: "S1", cell: "B2" }), /Read S1!B2/);
+  assert.match(preview("excel.list_pivots", { sheet: "S1" }), /List pivot tables on S1/);
+  assert.match(preview("excel.list_conditional_formats", { sheet: "S1" }), /List conditional formats on S1/);
+  assert.match(preview("excel.find_errors", { sheet: "S1" }), /Find errors on S1/);
+  assert.match(preview("excel.trace", { sheet: "S1", cell: "B2", direction: "dependents" }), /Trace dependents of S1!B2/);
+  assert.match(preview("excel.inspect_formulas", { sheet: "S1", address: "A1:C5" }), /Audit formulas on S1!A1:C5/);
+  assert.match(preview("excel.summarize_column", { sheet: "S1", address: "A1:C5" }), /Profile columns in S1!A1:C5/);
+  assert.match(preview("excel.compare_ranges", { sheet_a: "S1", address_a: "A1:B2", sheet_b: "S2", address_b: "C1:D2" }), /Compare S1!A1:B2 vs S2!C1:D2/);
+  assert.match(preview("excel.list_filters", { sheet: "S1" }), /Inspect active filters on S1/);
+  assert.match(preview("excel.write_range", { sheet: "S1", address: "A1", values: [["=1+1"]], as_formulas: true }), /as formulas/);
+  assert.match(preview("excel.write_range", { address: "A1", values: [["=SUM(A2:A5)"]] }), /1 of them as formulas/);
+  assert.match(preview("excel.write_range", { address: "A1", values: [["=not a formula!"]] }), /kept as text/);
+  assert.match(preview("excel.format_range", { address: "A1", bold: false, wrap_text: false }), /not bold.*no wrap/);
+  assert.match(preview("excel.hide_rows", { sheet: "S1", address: "1:2", hidden: false }), /Show rows at S1!1:2/);
+  assert.match(preview("excel.hide_columns", { sheet: "S1", address: "A:B", hidden: false }), /Show columns at S1!A:B/);
+  assert.match(preview("excel.freeze_panes", { freeze: false }), /Unfreeze panes/);
+  assert.match(preview("excel.protect_sheet", { protect: false }), /Unprotect sheet/);
+  assert.match(
+    preview("excel.update_pivot", { pivot: "P1", rows: [], columns: ["Q"], filters: ["R"], values: ["Sales", { field: "Cost" }, { field: "Margin", summarize_by: "average" }] }),
+    /rows: none.*sum of Sales/,
+  );
+  assert.match(preview("excel.update_pivot", { pivot: "P1", values: [] }), /values: none/);
+  assert.match(preview("excel.sort_pivot", { pivot: "P1", field: "Sales", order: "desc" }), /by Sales, largest first/);
+  assert.match(preview("excel.conditional_format", { address: "A1:A5", rule: "color_scale" }), /Colour scale/);
+  assert.match(preview("excel.conditional_format", { address: "A1:A5", rule: "data_bar" }), /Data bars/);
+  assert.match(preview("excel.data_validation", { address: "A1", type: "clear" }), /Remove data validation/);
+  assert.match(preview("excel.data_validation", { address: "A1", type: "list", values: ["Yes", "No"] }), /Drop-down list.*Yes, No/);
+  assert.match(preview("excel.data_validation", { address: "A1", type: "list" }), /Drop-down list/);
+  assert.match(preview("excel.data_validation", { address: "A1", type: "number", min: 1, max: 10 }), /1–10/);
+  assert.match(preview("excel.data_validation", { address: "A1", type: "number", max: 10 }), /at most 10/);
+  assert.match(preview("excel.filter", { sheet: "S1", clear: true }), /Clear the filter on S1/);
+  assert.match(preview("excel.filter", { clear: true }), /Clear the filter$/);
+  assert.match(preview("excel.filter", { sheet: "S1", address: "A1:C5", column: 2, values: ["North"] }), /Filter S1!A1:C5 where column 2 is North/);
+  assert.match(preview("excel.filter", { criterion: ">100" }), /is >100/);
+  assert.match(preview("excel.set_tab_color", { sheet: "S1", color: "#ff0000" }), /Colour tab S1 #ff0000/);
+  assert.match(preview("excel.set_tab_color", { color: "#ff0000" }), /Colour tab active sheet #ff0000/);
+  assert.match(preview("excel.toggle_table_totals", { table: "T1", show: false }), /Hide totals row on table T1/);
 });

@@ -212,7 +212,7 @@ test("the browser half asks the page for the right things, and reads the answers
   const dir = mkdtempSync(join(tmpdir(), "llm-office-audit-"));
   homes.push(dir);
   const { writeFileSync } = await import("node:fs");
-  writeFileSync(join(dir, "index.html"), "<!doctype html><p>the pane</p>", "utf8");
+  writeFileSync(join(dir, "taskpane.html"), "<!doctype html><p>the pane</p>", "utf8");
 
   const origin = await startServer({ dir, port: 0, host: "127.0.0.1" });
   const stub = await startStub();
@@ -224,14 +224,14 @@ test("the browser half asks the page for the right things, and reads the answers
     assert.equal(result.modelServerGotKey, true, "the key really reached the model server");
     assert.equal(result.modelServerGotPrompt, true, "and so did the prompt");
     assert.deepEqual(result.probesSent, []);
-    assert.deepEqual(result.downloads, ["GET /index.html"], "the page asked its own origin for the page, and nothing else");
+    assert.deepEqual(result.downloads, ["GET /taskpane.html"], "the page asked its own origin for the page, and nothing else");
     assert.equal(result.pass, true);
 
     // The order is the audit's argument: attach, navigate, configure, reload, send, attack.
     const methods = page.client.sent.map((entry) => entry.method);
     assert.deepEqual(methods.slice(0, 5), ["Target.createTarget", "Target.attachToTarget", "Page.enable", "Page.navigate", "Runtime.evaluate"]);
     assert.ok(methods.includes("Page.reload"), "the settings are stored before the page is reloaded, as a person's would be");
-    assert.match(page.paneUrl, /^http:\/\/localhost:\d+\/index\.html$/, "the pane is loaded from localhost, not from the model server");
+    assert.match(page.paneUrl, /^http:\/\/localhost:\d+\/taskpane\.html$/, "the pane is loaded from localhost, not from the model server");
   } finally {
     await origin.close();
     await stub.close();
@@ -242,7 +242,7 @@ test("a page that does send something back is a failure, and the report names wh
   const dir = mkdtempSync(join(tmpdir(), "llm-office-audit-"));
   homes.push(dir);
   const { writeFileSync } = await import("node:fs");
-  writeFileSync(join(dir, "index.html"), "<!doctype html>", "utf8");
+  writeFileSync(join(dir, "taskpane.html"), "<!doctype html>", "utf8");
   const origin = await startServer({ dir, port: 0, host: "127.0.0.1" });
   const stub = await startStub();
   const page = scriptedPage({ refuseProbes: false });
@@ -263,7 +263,7 @@ test("a model server that never saw the key is a failure, however quiet the orig
   const dir = mkdtempSync(join(tmpdir(), "llm-office-audit-"));
   homes.push(dir);
   const { writeFileSync } = await import("node:fs");
-  writeFileSync(join(dir, "index.html"), "<!doctype html>", "utf8");
+  writeFileSync(join(dir, "taskpane.html"), "<!doctype html>", "utf8");
   const origin = await startServer({ dir, port: 0, host: "127.0.0.1" });
   // A stub that answers the preflight and the request but records the key under another name:
   // the audit is only evidence if the secret really travelled, so this has to fail.
@@ -359,7 +359,7 @@ test("the audit's own promises are in its source: one Chrome flag set, no other 
 test("a page that never comes up is a failure with a reason, not a hang", async () => {
   const dir = mkdtempSync(join(tmpdir(), "llm-office-audit-"));
   homes.push(dir);
-  writeFileSync(join(dir, "index.html"), "<!doctype html>", "utf8");
+  writeFileSync(join(dir, "taskpane.html"), "<!doctype html>", "utf8");
   const origin = await startServer({ dir, port: 0, host: "127.0.0.1" });
   const stub = await startStub();
   // A page whose readiness check never answers yes: the harness is told so rather than waited on.
@@ -555,7 +555,7 @@ test("a host that cannot be reached at all is one word, not a blank", async () =
 test("a page whose own evaluation fails is a failed run, not a silent pass", async () => {
   const dir = mkdtempSync(join(tmpdir(), "llm-office-audit-"));
   homes.push(dir);
-  writeFileSync(join(dir, "index.html"), "<!doctype html>", "utf8");
+  writeFileSync(join(dir, "taskpane.html"), "<!doctype html>", "utf8");
   const origin = await startServer({ dir, port: 0, host: "127.0.0.1" });
   const stub = await startStub();
   let evaluated = 0;
@@ -585,7 +585,7 @@ test("a page whose own evaluation fails is a failed run, not a silent pass", asy
 test("a readiness check that throws is a 'not yet', and the run gives up with a reason", async () => {
   const dir = mkdtempSync(join(tmpdir(), "llm-office-audit-"));
   homes.push(dir);
-  writeFileSync(join(dir, "index.html"), "<!doctype html>", "utf8");
+  writeFileSync(join(dir, "taskpane.html"), "<!doctype html>", "utf8");
   const origin = await startServer({ dir, port: 0, host: "127.0.0.1" });
   const stub = await startStub();
   const client = {

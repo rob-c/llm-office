@@ -11,7 +11,7 @@ version: 1
 Use this when the user says "get this ready to send", "make this client-ready", "prepare for PDF/print", or "finalise before sharing".
 
 ## When to use
-- Preparing a financial model, report, or dashboard for external recipients, PDF export, or board distribution.
+- Preparing a print-ready financial model, report, or dashboard for external recipients, PDF export, or board distribution.
 
 ## Steps
 1. Run a full health sweep first: `excel.dependency_map`, `excel.find_errors`, and `excel.inspect_formulas` on every recipient-facing sheet. Fix or report every `#REF!`, `#DIV/0!`, `#N/A`, volatile formula, or external workbook link before proceeding.

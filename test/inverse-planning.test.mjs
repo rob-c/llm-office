@@ -302,6 +302,118 @@ test("cleaning a range is undone by writing its formulas back", async () => {
   });
 });
 
+test("delete_table_row, set_named_range, set_tab_color, toggle_table_totals, and freeze_panes inverse edge cases", async () => {
+  // delete_table_row: valid row with values, valid row with missing values, and out-of-range index
+  const makeRowRun = (rowObj, count = 2) => ({
+    run: async (fn) => fn({ sync: async () => {} }),
+    tableOf: async () => ({
+      rows: count,
+      table: {
+        name: "T1",
+        showTotals: false,
+        load() {},
+        rows: { getItemAt: () => rowObj },
+      },
+    }),
+  });
+  const delInv = await inverseFor({
+    ...helpers(),
+    ...makeRowRun({ values: [["North", 10]], load() {} }),
+  })({ verb: "excel.delete_table_row", args: { sheet: "S", table: "T1", index: 1 } });
+  assert.deepEqual(delInv, { verb: "excel.add_table_row", args: { sheet: "S", table: "T1", index: 1, values: ["North", 10] } });
+
+  const delEmptyVals = await inverseFor({
+    ...helpers(),
+    ...makeRowRun({ load() {} }),
+  })({ verb: "excel.delete_table_row", args: { sheet: "S", table: "T1", index: 0 } });
+  assert.equal(delEmptyVals, null);
+
+  const delOutOfRange = await inverseFor({
+    ...helpers(),
+    ...makeRowRun({ values: [["x"]], load() {} }, 1),
+  })({ verb: "excel.delete_table_row", args: { sheet: "S", table: "T1", index: 5 } });
+  assert.equal(delOutOfRange, null);
+
+  // set_named_range with missing args.name and missing refers_to
+  const noName = await capture(
+    { verb: "excel.set_named_range", args: {} },
+    { impl: { "excel.list_named_ranges": async () => ({ names: [{ name: "X", refers_to: "=S!$A$1" }] }) } },
+  );
+  assert.equal(noName.verb, "excel.delete_named_range");
+  const noRef = await capture(
+    { verb: "excel.set_named_range", args: { name: "X" } },
+    { impl: { "excel.list_named_ranges": async () => ({ names: [{ name: "X" }] }) } },
+  );
+  assert.equal(noRef, null);
+
+  // insert_rows with and without explicit count
+  const insRows = await capture({ verb: "excel.insert_rows", args: { sheet: "S", address: "2:3", count: 2 } });
+  assert.deepEqual(insRows, { verb: "excel.delete_rows", args: { sheet: "S", address: "2:3", count: 2 } });
+  const insRowsNoCount = await capture({ verb: "excel.insert_rows", args: { sheet: "S", address: "2:3" } });
+  assert.deepEqual(insRowsNoCount, { verb: "excel.delete_rows", args: { sheet: "S", address: "2:3" } });
+
+  // freeze_panes when run throws -> falls back to unfreeze
+  const freezeCatch = await inverseFor({
+    ...helpers(),
+    run: async () => {
+      throw new Error("no freezePanes");
+    },
+  })({ verb: "excel.freeze_panes", args: { sheet: "Sheet1", address: "A2" } });
+  assert.deepEqual(freezeCatch, { verb: "excel.freeze_panes", args: { sheet: "Sheet1", freeze: false } });
+
+  // set_tab_color when ws.tabColor is undefined -> ""
+  const tabColorInv = await inverseFor({
+    ...helpers(),
+    run: async (fn) => fn({ sync: async () => {} }),
+    sheetOf: () => ({ name: "Sheet1", load() {} }),
+  })({ verb: "excel.set_tab_color", args: { sheet: "Sheet1", color: "#00ff00" } });
+  assert.deepEqual(tabColorInv, { verb: "excel.set_tab_color", args: { sheet: "Sheet1", color: "" } });
+
+  // toggle_table_totals when table.worksheet is undefined -> falls back to args.sheet, and when defined -> uses worksheet.name
+  const totalsInv = await inverseFor({
+    ...helpers(),
+    ...makeRowRun({ load() {} }),
+  })({ verb: "excel.toggle_table_totals", args: { sheet: "FallbackSheet", table: "T1", show: true } });
+  assert.deepEqual(totalsInv, { verb: "excel.toggle_table_totals", args: { sheet: "FallbackSheet", table: "T1", show: false } });
+
+  const totalsWithWs = await inverseFor({
+    ...helpers(),
+    run: async (fn) => fn({ sync: async () => {} }),
+    tableOf: async () => ({ table: { name: "T1", showTotals: true, worksheet: { name: "RealSheet" }, load() {} } }),
+  })({ verb: "excel.toggle_table_totals", args: { sheet: "Ignored", table: "T1", show: false } });
+  assert.deepEqual(totalsWithWs, { verb: "excel.toggle_table_totals", args: { sheet: "RealSheet", table: "T1", show: true } });
+
+  // resize with row_height (before.rowHeight truthy and falsy)
+  const resizeRowHeight = await inverseFor({
+    ...helpers(),
+    run: async (fn) => fn({ sync: async () => {} }),
+    sheetOf: () => ({ name: "Sheet1", getRange: () => ({ format: { columnWidth: 0, rowHeight: 24, load() {} } }) }),
+  })({ verb: "excel.resize", args: { sheet: "Sheet1", address: "A1:B2", row_height: 36 } });
+  assert.deepEqual(resizeRowHeight, { verb: "excel.resize", args: { sheet: "Sheet1", address: "A1:B2", row_height: 24 } });
+
+  const resizeNoBefore = await inverseFor({
+    ...helpers(),
+    run: async (fn) => fn({ sync: async () => {} }),
+    sheetOf: () => ({ name: "Sheet1", getRange: () => ({ format: { columnWidth: 0, rowHeight: 0, load() {} } }) }),
+  })({ verb: "excel.resize", args: { sheet: "Sheet1", address: "A1:B2", row_height: 36 } });
+  assert.equal(resizeNoBefore, null);
+
+  // freeze_panes when getLocationOrNullObject returns isNullObject: true vs active location
+  const freezeNone = await inverseFor({
+    ...helpers(),
+    run: async (fn) => fn({ sync: async () => {} }),
+    sheetOf: () => ({ name: "Sheet1", load() {}, freezePanes: { getLocationOrNullObject: () => ({ isNullObject: true, load() {} }) } }),
+  })({ verb: "excel.freeze_panes", args: { sheet: "Sheet1", address: "A2" } });
+  assert.deepEqual(freezeNone, { verb: "excel.freeze_panes", args: { sheet: "Sheet1", freeze: false } });
+
+  const freezeSome = await inverseFor({
+    ...helpers(),
+    run: async (fn) => fn({ sync: async () => {} }),
+    sheetOf: () => ({ name: "Sheet1", load() {}, freezePanes: { getLocationOrNullObject: () => ({ isNullObject: false, address: "Sheet1!$B$3", load() {} }) } }),
+  })({ verb: "excel.freeze_panes", args: { sheet: "Sheet1", freeze: false } });
+  assert.deepEqual(freezeSome, { verb: "excel.freeze_panes", args: { sheet: "Sheet1", address: "B3", freeze: true } });
+});
+
 test("converting to values is undone the same way, because the formulas are what was lost", async () => {
   const impl = { "excel.read_range": async () => ({ sheet: "S", address: "A1", formulas: [["=SUM(B1:B9)"]] }) };
   assert.deepEqual((await capture({ verb: "excel.convert_to_values", args: { sheet: "S", address: "A1" } }, { impl })).verb, "excel.write_formulas");
@@ -313,4 +425,21 @@ test("goal seek is undone by putting the input cell back to the value it had", a
     verb: "excel.write_range",
     args: { sheet: "S", address: "B1", values: [[5]] },
   });
+});
+
+test("write_formulas with a scalar formula string captures its inverse cleanly", async () => {
+  const inverse = await inverseFor({
+    ...helpers(),
+    describeTarget: async (sheet, address) => ({ sheet, address }),
+    run: async (fn) =>
+      fn({
+        workbook: {
+          worksheets: {
+            getItem: () => ({ getRange: () => ({ address: "S!A1", formulas: [["=0"]], load() {} }) }),
+          },
+        },
+        sync: async () => {},
+      }),
+  })({ verb: "excel.write_formulas", args: { sheet: "S", address: "A1", formulas: "=1+1" } });
+  assert.deepEqual(inverse, { verb: "excel.write_formulas", args: { sheet: "S", address: "A1", formulas: [["=0"]] } });
 });

@@ -262,3 +262,30 @@ test("a self-hosted install says the server has to keep running", () => {
   assert.equal(code, 0);
   assert.match(out, /keep `npm run serve` running/);
 });
+
+test("outlook writes a mailbox manifest for explicit URL, self-hosted, and refuses missing/invalid/broken URLs", () => {
+  const home = freshHome();
+
+  const missing = run(["outlook", "--home", home]);
+  assert.equal(missing.code, 2);
+  assert.match(missing.out, /outlook needs the address the pane is served from/);
+
+  const badUrl = run(["outlook", "--home", home, "--url", "http://insecure.example/"]);
+  assert.equal(badUrl.code, 2);
+  assert.match(badUrl.out, /https/i);
+
+  const brokenRender = run(["outlook", "--home", home, "--url", "https://you.github.io/__PAGES_URL__/"]);
+  assert.equal(brokenRender.code, 1);
+  assert.match(brokenRender.out, /__PAGES_URL__/);
+
+  const explicit = run(["outlook", "--home", home, "--url", "https://user.github.io/llm-office/"]);
+  assert.equal(explicit.code, 0);
+  assert.match(explicit.out, /pages url: https:\/\/user\.github\.io\/llm-office\/\n/);
+  assert.match(explicit.out, /manifest-outlook\.xml/);
+  const written = readFileSync(join(home, ".llm-office", "manifest-outlook.xml"), "utf8");
+  assert.ok(written.includes("https://user.github.io/llm-office/"));
+
+  const selfHosted = run(["outlook", "--home", home, "--self-hosted", "--dry-run"]);
+  assert.equal(selfHosted.code, 0);
+  assert.match(selfHosted.out, /pages url: https:\/\/localhost:8443\/ \(self-hosted/);
+});

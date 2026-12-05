@@ -271,3 +271,27 @@ test("settings built from nothing at all are the defaults, and an unknown method
   assert.equal(endpoint({ ...FILLED }, "chat/completions"), "http://127.0.0.1:11434/v1/chat/completions");
   assert.equal(endpoint(FILLED.baseUrl, "chat/completions"), "http://127.0.0.1:11434/v1/chat/completions");
 });
+
+test("followConventions, onboardedAt, and labelPolicy normalise cleanly and survive config export/import", async () => {
+  const { exportConfig, importConfig } = await import("../src/core/settings.js");
+  const custom = normalise({
+    ...FILLED,
+    followConventions: false,
+    onboardedAt: "2026-12-05T10:00:00.000Z",
+    labelPolicy: { threshold: "Highly Confidential", unknownIsRestricted: true },
+  });
+  assert.equal(custom.followConventions, false);
+  assert.equal(custom.onboardedAt, "2026-12-05T10:00:00.000Z");
+  assert.deepEqual(custom.labelPolicy, { threshold: "highly confidential", unknownIsRestricted: true });
+
+  const fallback = normalise({ labelPolicy: { threshold: "unknown-tier" } });
+  assert.deepEqual(fallback.labelPolicy, { threshold: "confidential", unknownIsRestricted: false });
+
+  const roundTrip = importConfig(exportConfig(custom));
+  assert.equal(roundTrip.followConventions, false);
+  assert.equal(roundTrip.onboardedAt, "2026-12-05T10:00:00.000Z");
+  assert.deepEqual(roundTrip.labelPolicy, { threshold: "highly confidential", unknownIsRestricted: true });
+
+  assert.equal(importConfig({ onboardedAt: "2026-12-05T00:00:00.000Z" }).onboardedAt, "2026-12-05T00:00:00.000Z");
+  assert.equal(importConfig({ labelPolicy: { threshold: "internal", unknownIsRestricted: true } }).labelPolicy.threshold, "internal");
+});

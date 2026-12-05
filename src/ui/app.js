@@ -14,7 +14,7 @@
 // The Network Guard installs before anything else runs, so even a bug in this file cannot
 // make an unexpected request: it is refused by name and surfaced on the header shield.
 
-import { formatRange, parseRange } from "../core/a1.js";
+import { formatCell, formatRange, parseRange } from "../core/a1.js";
 import { runAgent, sealToolCalls } from "../core/agent.js";
 import { fetchApiIndex, formatMatches, searchApi } from "../core/apiIndex.js";
 import { Changeset, applyChangeset, createActionRunner, previewForModel } from "../core/changeset.js";
@@ -24,7 +24,13 @@ import { filterTargets, findMentions, insightsFor, mentionAtCaret, mentionContex
 import { contractParagraphs } from "../core/contract.js";
 import { gridDiff, gridWarning, wordDiff } from "../core/diff.js";
 import { createDocumentState, externalChangeNote, interruptionNote } from "../core/document-state.js";
+import { explainRequest } from "../core/explain-selection.js";
 import { createNetworkGuard } from "../core/guard.js";
+import { asDocumentContent } from "../core/injection.js";
+import { DEFAULT_ORDER, labelFromOffice, labelPolicy } from "../core/labels.js";
+import { nextStep, onboardingComplete, onboardingSteps } from "../core/onboarding.js";
+import { normalisePlan, planGate } from "../core/plan.js";
+import { profileFromFacts, styleProfileClause } from "../core/style-profile.js";
 import {
   createDocumentMetadataStore,
   createLocalHistoryStore,
@@ -70,7 +76,7 @@ import {
 } from "../core/settings.js";
 import { createSkillTools } from "../core/skillTools.js";
 import { appendToJournal, describeUndo, markRedone, markReverted, planRedo, planUndo } from "../core/undo.js";
-import { VERBS, readsDocumentContent, toolDefinitions } from "../core/verbs.js";
+import { VERBS, isRead, readsDocumentContent, toolDefinitions } from "../core/verbs.js";
 import { attachedText, attachmentMessage, resolveAttachment } from "../core/vision.js";
 import { armYolo, endedBecause, formatRemaining, tickYolo } from "../core/yolo.js";
 import { createAdapterFor, detectHost, gateVerbs, hostLabel } from "../hosts/registry.js";
@@ -135,6 +141,15 @@ const state = {
   ghostDismissed: false,
   attachments: [], // { name, kind: "image"|"text", mime?, base64?, text? }
   pendingAsk: null,
+  pendingPlan: null,
+  styleProfile: null,
+  styleProfileVersion: null,
+  onboardingStep: "intro",
+  onboardingDone: {},
+  onboardingDraft: null,
+  label: null,
+  labelStatus: "unavailable",
+  labelReason: "Labels unavailable in this host.",
   dragOver: false,
   officeReady: false,
   after: [],
@@ -162,7 +177,7 @@ let selectionTimer = null;
 /** A DOM element, briefly. `text` is set as text, never as markup. */
 function h(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
-  for (const [key, value] of Object.entries(attrs ?? {})) {
+  for (const [key, value] of Object.entries(attrs)) {
     if (value == null || value === false) continue;
     if (key === "class") node.className = value;
     else if (key === "text") node.textContent = String(value);
@@ -180,6 +195,12 @@ function h(tag, attrs = {}, ...children) {
 }
 
 const root = () => document.getElementById("app");
+const noop = () => {};
+const toNull = () => null;
+
+function ensureCustomSlashCommands() {
+  if (!state.slashCommands.length && state.settings.customSkills.length) refreshSlashCommands();
+}
 
 function scrollToEnd() {
   const transcript = document.getElementById("transcript");
@@ -187,7 +208,7 @@ function scrollToEnd() {
 }
 
 function refreshSlashCommands() {
-  state.slashCommands = slashCommandsFor(state.hostKind, state.skills, state.settings.customSkills ?? []);
+  state.slashCommands = slashCommandsFor(state.hostKind, state.skills, state.settings.customSkills);
 }
 
 async function copyTextSafe(text) {
@@ -247,25 +268,21 @@ function currentOrigin() {
 }
 
 function shortModelName(id) {
-  const raw = String(id ?? "").trim();
-  if (!raw) return "Set model";
+  const raw = String(id).trim();
   const tail = raw.includes("/") ? raw.split("/").pop() : raw;
   return tail.length > 20 ? `${tail.slice(0, 19)}…` : tail;
 }
 
 function formatMs(ms) {
-  if (!Number.isFinite(ms) || ms < 0) return "";
   if (ms < 1000) return `${Math.round(ms)}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
 function friendlyVerb(name) {
-  const clean = String(name ?? "").replace(/^(excel|word|ppt|meta)\./, "");
-  return clean.replace(/_/g, " ");
+  return String(name).replace(/^(excel|word|ppt|meta)\./, "").replace(/_/g, " ");
 }
 
 function anchorOfCall(verb, args = {}) {
-  if (!verb || !args) return null;
   if (verb.startsWith("excel.")) {
     const addr = args.address || args.source || args.cell;
     if (addr) return excelAnchor(args.sheet ?? "", addr);
@@ -279,7 +296,6 @@ function anchorOfCall(verb, args = {}) {
 }
 
 function targetLabelOfCall(verb, args = {}) {
-  if (!args) return "";
   if (verb.startsWith("excel.")) {
     const addr = args.address || args.source || args.cell || "";
     if (args.sheet && addr) return `${args.sheet}!${addr}`;
@@ -374,7 +390,6 @@ function hintFor(error) {
 
 function installedSkillsFor(hostKind) {
   const all = Array.isArray(globalThis.__LLM_OFFICE_SKILLS__) ? globalThis.__LLM_OFFICE_SKILLS__ : [];
-  if (!hostKind) return [];
   return all.filter((skill) => !skill.hosts?.length || skill.hosts.includes(hostKind));
 }
 
@@ -401,7 +416,7 @@ function renderAssistantBody(node, text) {
   for (const button of node.querySelectorAll("button.cite[data-anchor], button.citation[data-anchor]")) {
     button.addEventListener("click", () => {
       const anchor = button.getAttribute("data-anchor");
-      if (anchor && state.adapter?.navigate) state.adapter.navigate(anchor).catch(() => {});
+      if (anchor && state.adapter?.navigate) state.adapter.navigate(anchor).catch(noop);
     });
   }
 }
@@ -413,51 +428,75 @@ async function refreshLiveSelection() {
   try {
     if (state.hostKind === "excel") {
       const sel = await state.adapter.execute({ verb: "excel.get_selection", args: {} });
-      const addr = sel?.address ? (sel.sheet ? `${sel.sheet}!${sel.address}` : sel.address) : "";
+      const addr = sel.address ? `${sel.sheet}!${sel.address}` : "";
       if (!addr) {
         state.liveSelection = null;
       } else {
-        const rows = Array.isArray(sel.values) ? sel.values.length : 0;
-        const cols = rows && Array.isArray(sel.values[0]) ? sel.values[0].length : 0;
+        const rows = sel.values.length;
+        const cols = sel.values[0].length;
         const cells = rows * cols;
-        const preview = rows
-          ? sel.values
-              .slice(0, 12)
-              .map((r) => r.slice(0, 10).join("\t"))
-              .join("\n")
-          : "";
+        const preview = sel.values
+          .slice(0, 12)
+          .map((r) => r.slice(0, 10).join("\t"))
+          .join("\n");
         state.liveSelection = {
+          host: "excel",
+          sheet: sel.sheet,
+          address: sel.address,
+          formula: sel.formulas?.[0]?.[0] ?? "",
           label: cells > 1 ? `${addr} (${cells} cells)` : addr,
-          anchor: excelAnchor(sel.sheet ?? "", sel.address ?? "A1"),
+          anchor: excelAnchor(sel.sheet, sel.address),
           contextText: `ACTIVE SELECTION (${addr}):\n${preview}`,
           active: wasActive,
         };
       }
     } else if (state.hostKind === "word") {
       const sel = await state.adapter.execute({ verb: "word.read_selection", args: {} });
-      const raw = String(sel?.text ?? "").trim();
+      const raw = sel.text.trim();
       if (!raw) {
         state.liveSelection = null;
       } else {
         const words = raw.split(/\s+/).length;
         state.liveSelection = {
+          host: "word",
+          text: raw,
+          paragraph: sel.paragraph,
+          style: sel.style,
           label: words === 1 ? `“${raw.slice(0, 22)}”` : `${words} words selected`,
-          anchor: null,
+          anchor: sel.anchor,
           contextText: `ACTIVE SELECTION (${words} words):\n${raw.slice(0, 4000)}`,
           active: wasActive,
         };
       }
     } else if (state.hostKind === "powerpoint") {
-      const sel = await state.adapter.execute({ verb: "ppt.get_selection", args: {} }).catch(() => null);
+      const sel = await state.adapter.execute({ verb: "ppt.get_selection", args: {} }).catch(toNull);
       if (sel?.slides?.length) {
-        const first = sel.slides[0];
-        const firstIdx = typeof first === "number" ? first : first?.index ?? 0;
-        const shapeCount = sel.shapes?.length ?? 0;
+        const firstIdx = sel.slides[0];
+        const shapeCount = sel.shapes.length;
         const label = shapeCount ? `Slide ${firstIdx + 1} · ${shapeCount} shape${shapeCount === 1 ? "" : "s"}` : `Slide ${firstIdx + 1}`;
         state.liveSelection = {
+          host: "powerpoint",
+          slides: sel.slides,
+          shapes: sel.shapes,
           label,
           anchor: pptAnchor(firstIdx),
-          contextText: `ACTIVE SELECTION: ${label}${sel.shapes?.length ? ` (${sel.shapes.map((s) => (typeof s === "string" ? s : s.name)).join(", ")})` : ""}`,
+          contextText: `ACTIVE SELECTION: ${label}${shapeCount ? ` (${sel.shapes.map((s) => s.name).join(", ")})` : ""}`,
+          active: wasActive,
+        };
+      } else {
+        state.liveSelection = null;
+      }
+    } else if (state.hostKind === "outlook") {
+      const msg = await state.adapter.execute({ verb: "outlook.read_message", args: {} }).catch(toNull);
+      if (msg && (msg.subject || msg.body)) {
+        const label = msg.subject ? msg.subject.slice(0, 32) : "Current email";
+        state.liveSelection = {
+          host: "outlook",
+          subject: msg.subject,
+          text: msg.body,
+          label,
+          anchor: null,
+          contextText: `ACTIVE MESSAGE (${label}):\n${String(msg.body || "").slice(0, 4000)}`,
           active: wasActive,
         };
       } else {
@@ -472,6 +511,12 @@ async function refreshLiveSelection() {
 
 function updateSelectionPillDom() {
   const pill = document.getElementById("selection-pill");
+  const explainBtn = document.getElementById("explain-selection");
+  const configured = Boolean(state.settings.baseUrl && state.settings.model);
+  if (explainBtn) {
+    explainBtn.hidden = !state.liveSelection;
+    explainBtn.disabled = !configured || !state.liveSelection?.active || state.streaming;
+  }
   if (!pill) return;
   if (!state.liveSelection) {
     pill.hidden = true;
@@ -486,6 +531,66 @@ function updateSelectionPillDom() {
     : "Muted — click to include your live Office selection as context";
 }
 
+function currentLabelPolicy(mode = effectiveMode()) {
+  return labelPolicy({
+    label: state.label,
+    status: state.labelStatus,
+    mode,
+    allowWrites: state.settings.allowWrites,
+    threshold: state.settings.labelPolicy?.threshold,
+    unknownIsRestricted: state.settings.labelPolicy?.unknownIsRestricted,
+  });
+}
+
+async function refreshLabel() {
+  const res = labelFromOffice(globalThis.Office);
+  const final = res.status === "pending" ? await res.promise : res;
+  state.label = final.label;
+  state.labelStatus = final.status;
+  state.labelReason = final.reason;
+}
+
+async function refreshStyleProfile(snapshot) {
+  if (!state.adapter || !state.settings.followConventions) {
+    state.styleProfile = null;
+    state.styleProfileVersion = null;
+    return;
+  }
+  const version = state.adapter.version();
+  if (state.styleProfileVersion === version) return;
+  if (state.hostKind === "excel") {
+    const sheet = state.liveSelection?.sheet;
+    const address = state.liveSelection?.address || "A1:F20";
+    const [fmt, tables] = await Promise.all([
+      state.adapter.execute({ verb: "excel.read_format", args: { sheet, address } }).catch(toNull),
+      state.adapter.execute({ verb: "excel.list_tables", args: {} }).catch(toNull),
+    ]);
+    state.styleProfile = profileFromFacts({
+      host: "excel",
+      formats: fmt?.format?.numberFormat,
+      tableStyles: tables?.tables?.map((t) => t.name),
+    });
+  } else if (state.hostKind === "word") {
+    const [listed, sel] = await Promise.all([
+      state.adapter.execute({ verb: "word.list_styles", args: {} }).catch(toNull),
+      state.liveSelection?.style
+        ? Promise.resolve({ style: state.liveSelection.style })
+        : state.adapter.execute({ verb: "word.read_selection", args: {} }).catch(toNull),
+    ]);
+    state.styleProfile = profileFromFacts({
+      host: "word",
+      styles: listed?.styles?.map((s) => s.name),
+      selectionStyle: sel?.style,
+    });
+  } else if (state.hostKind === "powerpoint") {
+    const theme = await state.adapter.execute({ verb: "ppt.read_theme", args: {} }).catch(toNull);
+    state.styleProfile = profileFromFacts({ host: "powerpoint", theme });
+  } else {
+    state.styleProfile = null;
+  }
+  state.styleProfileVersion = version;
+}
+
 function subscribeSelectionEvents() {
   const doc = globalThis.Office?.context?.document;
   const eventType = globalThis.Office?.EventType?.DocumentSelectionChanged;
@@ -494,7 +599,7 @@ function subscribeSelectionEvents() {
       doc.addHandlerAsync(eventType, () => {
         clearTimeout(selectionTimer);
         selectionTimer = setTimeout(() => {
-          refreshLiveSelection().catch(() => {});
+          void refreshLiveSelection();
         }, 350);
       });
     } catch {
@@ -502,12 +607,11 @@ function subscribeSelectionEvents() {
     }
   }
   window?.addEventListener?.("focus", () => {
-    if (state.adapter && !state.streaming) refreshLiveSelection().catch(() => {});
+    if (state.adapter && !state.streaming) void refreshLiveSelection();
   });
 }
 
 async function refreshDocumentHints() {
-  if (!state.adapter || !state.hostKind) return;
   try {
     if (typeof state.adapter.mentionables === "function") {
       const parts = await state.adapter.mentionables();
@@ -516,31 +620,26 @@ async function refreshDocumentHints() {
   } catch {
     state.mentions = [];
   }
-  try {
-    const facts = {};
-    if (state.hostKind === "excel") {
-      const errs = await state.adapter.execute({ verb: "excel.find_errors", args: { max: 10 } }).catch(() => null);
-      if (errs?.errors) facts.errors = errs.errors;
-    } else if (state.hostKind === "word") {
-      const comments = await state.adapter.execute({ verb: "word.list_comments", args: {} }).catch(() => null);
-      if (comments?.comments) facts.comments = comments.comments;
-    } else if (state.hostKind === "powerpoint") {
-      const snap = await state.adapter.execute({ verb: "ppt.snapshot", args: {} }).catch(() => null);
-      if (snap?.slides) facts.slides = snap.slides;
-    }
-    state.insights = insightsFor(state.hostKind, facts, { limit: 2 });
-  } catch {
-    state.insights = [];
+  const facts = {};
+  if (state.hostKind === "excel") {
+    const errs = await state.adapter.execute({ verb: "excel.find_errors", args: { max: 10 } }).catch(toNull);
+    if (errs?.errors) facts.errors = errs.errors;
+  } else if (state.hostKind === "word") {
+    const comments = await state.adapter.execute({ verb: "word.list_comments", args: {} }).catch(toNull);
+    if (comments?.comments) facts.comments = comments.comments;
+  } else if (state.hostKind === "powerpoint") {
+    const snap = await state.adapter.execute({ verb: "ppt.snapshot", args: {} }).catch(toNull);
+    if (snap?.outline) facts.slides = snap.outline;
   }
+  state.insights = insightsFor(state.hostKind, facts, { limit: 2 });
+  await refreshLabel();
   await refreshLiveSelection();
-  if (!state.slashCommands.length && state.settings.customSkills?.length) refreshSlashCommands();
+  ensureCustomSlashCommands();
   refreshNextQueries();
 }
 
 async function prefetchDiffsForPending() {
-  if (!state.adapter) return;
   for (const change of state.changeset.pending.slice(0, 8)) {
-    if (state.beforeCache.has(change.id)) continue;
     try {
       if ((change.verb === "excel.write_range" || change.verb === "excel.write_formulas") && change.args?.address) {
         const after = change.args.values ?? change.args.formulas;
@@ -563,9 +662,12 @@ async function prefetchDiffsForPending() {
           args: { sheet: change.args.sheet, address: readAddress, include_formulas: true },
         });
         if (Array.isArray(read?.values)) {
+          const formulaAt = new Map((read.formulas ?? []).map((item) => [item.cell, item.formula]));
+          const start = formulaAt.size ? parseRange(read.address).start : null;
           const before = read.values.map((row, r) =>
-            (row ?? []).map((val, c) => {
-              const f = read.formulas?.[r]?.[c];
+            row.map((val, c) => {
+              if (!start) return val;
+              const f = formulaAt.get(formatCell({ row: start.row + r, col: start.col + c }));
               return typeof f === "string" && f.startsWith("=") ? f : val;
             }),
           );
@@ -593,7 +695,7 @@ function pruneUnselectedChanges() {
 
 function headerEl() {
   const configured = Boolean(state.settings.baseUrl && state.settings.model);
-  const report = state.guard?.report() ?? { refused: 0, contacts: [] };
+  const report = state.guard.report();
   const hostSuffix = state.hostKind ? ` · ${hostLabel(state.hostKind)} (${state.supportedVerbs.length} tools)` : "";
   const fullStatus = configured
     ? `${state.settings.model} · ${originOf(state.settings.baseUrl)}${hostSuffix}`
@@ -648,7 +750,6 @@ function headerEl() {
                 class: `popover-item${active ? " active" : ""}`,
                 disabled: state.streaming,
                 onclick: () => {
-                  if (state.streaming) return;
                   const next = applyProfile(state.settings, p.id);
                   const saved = saveSettings(globalThis.localStorage, next);
                   state.settings = saved.settings;
@@ -699,6 +800,19 @@ function headerEl() {
     state.savedHistory.length ? `↺ ${state.savedHistory.length}` : "↺",
   );
 
+  const labelChip =
+    state.labelStatus === "available" && state.label
+      ? h(
+          "span",
+          {
+            class: `label-chip${currentLabelPolicy().restricted ? " restricted" : ""}`,
+            id: "label-chip",
+            title: state.label.tooltip || `Sensitivity label: ${state.label.name}`,
+          },
+          state.label.name,
+        )
+      : null;
+
   return h(
     "header",
     { class: "topbar" },
@@ -708,6 +822,7 @@ function headerEl() {
       h("span", { class: "brand-mark", "aria-hidden": "true", html: LOGO_MARK_SVG }),
       h("span", { class: "brand-name" }, "llm-office"),
     ),
+    labelChip,
     h("div", { class: "model-wrap" }, modelPill, profilePopover),
     h(
       "nav",
@@ -736,7 +851,6 @@ function headerEl() {
 
 function render() {
   const app = root();
-  if (!app) return;
   // Preserve any unsent composer draft & caret position across mid-chat re-renders.
   const prevInput = document.getElementById("input");
   const savedDraft = prevInput ? { value: prevInput.value, start: prevInput.selectionStart, end: prevInput.selectionEnd, focused: document.activeElement === prevInput } : null;
@@ -745,13 +859,15 @@ function render() {
   app.dataset.host = state.hostKind || "generic";
   const header = headerEl();
   const body =
-    state.view === "settings"
-      ? settingsView()
-      : state.view === "network"
-        ? networkView()
-        : state.view === "history"
-          ? historyView()
-          : chatView();
+    state.view === "welcome"
+      ? welcomeView()
+      : state.view === "settings"
+        ? settingsView()
+        : state.view === "network"
+          ? networkView()
+          : state.view === "history"
+            ? historyView()
+            : chatView();
   app.replaceChildren(header, body);
 
   if (savedDraft && state.view === "chat") {
@@ -782,10 +898,201 @@ function show(view) {
   render();
 }
 
+// ─────────────────────────────────────────────────────────────────── onboarding
+
+function finishOnboarding(promptToLoad = "") {
+  const written = saveSettings(globalThis.localStorage, {
+    ...state.onboardingDraft,
+    onboardedAt: new Date().toISOString(),
+  });
+  state.settings = written.settings;
+  state.onboardingDraft = null;
+  syncDefaultMode();
+  connect();
+  state.view = "chat";
+  render();
+  if (promptToLoad) loadIntoComposer(promptToLoad);
+}
+
+function welcomeView() {
+  const draft = state.onboardingDraft;
+  const steps = onboardingSteps({ host: state.hostKind || "generic", settings: draft });
+  const idx = steps.findIndex((s) => s.id === state.onboardingStep);
+  const step = steps[idx];
+  const isLast = idx === steps.length - 1;
+
+  const advance = () => {
+    state.onboardingDone[step.id] = true;
+    if (isLast) {
+      finishOnboarding();
+      return;
+    }
+    state.onboardingStep = steps[idx + 1].id;
+    render();
+  };
+
+  const stepContent = [];
+  if (step.id === "intro") {
+    stepContent.push(
+      h("div", { class: "welcome-hero" }, h("span", { class: "welcome-mark", "aria-hidden": "true", html: LOGO_MARK_SVG }), h("strong", {}, "llm-office")),
+      h("p", { class: "lede" }, step.body),
+    );
+  } else if (step.id === "model") {
+    const baseInput = h("input", {
+      id: "onboard-baseUrl",
+      type: "text",
+      value: draft.baseUrl,
+      placeholder: "scheme://host:port/path",
+      oninput: (e) => {
+        draft.baseUrl = e.target.value;
+      },
+    });
+    const modelInput = h("input", {
+      id: "onboard-model",
+      type: "text",
+      value: draft.model,
+      placeholder: "e.g. llama3.2, qwen2.5, gpt-4o",
+      oninput: (e) => {
+        draft.model = e.target.value;
+      },
+    });
+    const keyInput = h("input", {
+      id: "onboard-apiKey",
+      type: "password",
+      value: draft.apiKey,
+      placeholder: "Optional for local servers",
+      oninput: (e) => {
+        draft.apiKey = e.target.value;
+      },
+    });
+    stepContent.push(
+      h("p", { class: "lede" }, step.body),
+      h(
+        "div",
+        { class: "welcome-examples" },
+        ...step.examples.map((ex) =>
+          h(
+            "button",
+            {
+              type: "button",
+              class: "starter-card",
+              onclick: () => {
+                draft.baseUrl = ex.baseUrl;
+                baseInput.value = ex.baseUrl;
+              },
+            },
+            h("span", { class: "starter-title" }, ex.label),
+            h("span", { class: "starter-desc mono" }, ex.baseUrl),
+            h("span", { class: "starter-desc" }, ex.note),
+          ),
+        ),
+      ),
+      h("label", { class: "field" }, h("span", { class: "field-label" }, "Base URL"), baseInput),
+      h("label", { class: "field" }, h("span", { class: "field-label" }, "Model"), modelInput),
+      h("label", { class: "field" }, h("span", { class: "field-label" }, "API key (optional)"), keyInput),
+    );
+  } else if (step.id === "permissions") {
+    stepContent.push(
+      h("p", { class: "lede" }, step.body),
+      h(
+        "label",
+        { class: "field checkbox" },
+        h("input", {
+          type: "checkbox",
+          id: "onboard-toolsEnabled",
+          checked: draft.toolsEnabled,
+          onchange: (e) => {
+            draft.toolsEnabled = e.target.checked;
+          },
+        }),
+        h("span", {}, "Let the assistant read the open Office document"),
+      ),
+      h(
+        "label",
+        { class: "field checkbox" },
+        h("input", {
+          type: "checkbox",
+          id: "onboard-allowWrites",
+          checked: draft.allowWrites,
+          onchange: (e) => {
+            draft.allowWrites = e.target.checked;
+          },
+        }),
+        h("span", {}, "Allow edits (Review card diffs + typed DELETE gate for deletions)"),
+      ),
+    );
+  } else {
+    stepContent.push(
+      h("p", { class: "lede" }, step.body),
+      h(
+        "div",
+        { class: "starter-grid" },
+        ...step.examples.map((prompt) =>
+          h(
+            "button",
+            {
+              type: "button",
+              class: "starter-card",
+              onclick: () => finishOnboarding(prompt),
+            },
+            h("span", { class: "starter-desc" }, prompt),
+          ),
+        ),
+      ),
+    );
+  }
+
+  return h(
+    "main",
+    {
+      class: "pane welcome-pane",
+      id: "welcome-pane",
+      tabindex: "0",
+      onkeydown: (event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          finishOnboarding();
+        } else if (event.key === "Enter") {
+          event.preventDefault();
+          advance();
+        }
+      },
+    },
+    h(
+      "div",
+      { class: "card welcome-card" },
+      h("div", { class: "muted small" }, `Step ${idx + 1} of ${steps.length}`),
+      h("h2", {}, step.title),
+      ...stepContent,
+      h(
+        "div",
+        { class: "row end welcome-actions" },
+        idx > 0
+          ? h(
+              "button",
+              {
+                type: "button",
+                id: "onboard-back",
+                class: "secondary",
+                onclick: () => {
+                  state.onboardingStep = steps[idx - 1].id;
+                  render();
+                },
+              },
+              "Back",
+            )
+          : null,
+        h("button", { type: "button", id: "onboard-skip", class: "secondary", onclick: () => finishOnboarding() }, "Skip"),
+        h("button", { type: "button", id: isLast ? "onboard-done" : "onboard-next", class: "primary", onclick: advance }, isLast ? "Done" : "Next"),
+      ),
+    ),
+  );
+}
+
 // ─────────────────────────────────────────────────────────────────── the settings
 
 function settingsView() {
-  const draft = { ...state.settings, profiles: [...(state.settings.profiles ?? [])] };
+  const draft = { ...state.settings, profiles: [...state.settings.profiles] };
   const messages = h("div", { class: "form-status", id: "form-status" });
   const authGroups = {};
   let profileNameValue = "";
@@ -795,7 +1102,7 @@ function settingsView() {
       id: `field-${name}`,
       name,
       type: attrs.type ?? "text",
-      value: draft[name] ?? "",
+      value: draft[name],
       placeholder: attrs.placeholder ?? "",
       autocomplete: attrs.autocomplete ?? "off",
       spellcheck: "false",
@@ -1124,7 +1431,7 @@ function settingsView() {
   let skillHost = "all";
   let skillPrompt = "";
   const skillStatus = h("div", { class: "skill-status" });
-  const customSkills = state.settings.customSkills ?? [];
+  const customSkills = state.settings.customSkills;
   const customSkillsCard = h(
     "div",
     { class: "card skills-card" },
@@ -1255,7 +1562,7 @@ function settingsView() {
           id: "field-model",
           name: "model",
           list: "model-options",
-          value: draft.model ?? "",
+          value: draft.model,
           placeholder: "type a model id, or list models",
           autocomplete: "off",
           spellcheck: "false",
@@ -1298,7 +1605,79 @@ function settingsView() {
           refresh();
         },
       }),
-      h("span", {}, "…and let it edit this document (173 native verbs + Review, Append, timed Auto, Undo & Restore Points)"),
+      h("span", {}, "…and let it edit this document (Review, Append, timed Auto, Undo & Restore Points)"),
+    ),
+    h(
+      "label",
+      { class: "field checkbox" },
+      h("input", {
+        type: "checkbox",
+        id: "field-followConventions",
+        checked: draft.followConventions,
+        onchange: (event) => {
+          draft.followConventions = event.target.checked;
+          state.styleProfileVersion = null;
+          refresh();
+        },
+      }),
+      h("span", {}, "Follow this document's formatting (number formats, styles, theme)"),
+    ),
+    h(
+      "div",
+      { class: "card" },
+      h("h3", {}, "Documents marked confidential"),
+      h("p", { class: "muted small" }, "Local-only check using the sensitivity label exposed by Office. Never contacts any external service."),
+      h(
+        "label",
+        { class: "field" },
+        h("span", { class: "field-label" }, "Restrict automatic edits at or above"),
+        h(
+          "select",
+          {
+            id: "field-labelThreshold",
+            onchange: (event) => {
+              draft.labelPolicy = { ...draft.labelPolicy, threshold: event.target.value };
+              refresh();
+            },
+          },
+          ...DEFAULT_ORDER.map((tier) =>
+            h("option", { value: tier, selected: draft.labelPolicy?.threshold === tier }, tier),
+          ),
+        ),
+      ),
+      h(
+        "label",
+        { class: "field checkbox" },
+        h("input", {
+          type: "checkbox",
+          id: "field-unknownIsRestricted",
+          checked: Boolean(draft.labelPolicy?.unknownIsRestricted),
+          onchange: (event) => {
+            draft.labelPolicy = { ...draft.labelPolicy, unknownIsRestricted: event.target.checked };
+            refresh();
+          },
+        }),
+        h("span", {}, "Treat hosts without sensitivity labels as restricted"),
+      ),
+    ),
+    h(
+      "div",
+      { class: "row" },
+      h(
+        "button",
+        {
+          type: "button",
+          id: "replay-onboarding",
+          class: "secondary small",
+          onclick: () => {
+            state.onboardingDraft = { ...state.settings };
+            state.onboardingDone = {};
+            state.onboardingStep = "intro";
+            show("welcome");
+          },
+        },
+        "Show the walkthrough again",
+      ),
     ),
     messages,
     h(
@@ -1327,7 +1706,10 @@ function settingsView() {
       refresh();
       return false;
     }
-    const written = saveSettings(globalThis.localStorage, check.settings);
+    const written = saveSettings(globalThis.localStorage, {
+      ...check.settings,
+      onboardedAt: check.settings.onboardedAt || new Date().toISOString(),
+    });
     state.settings = written.settings;
     syncDefaultMode();
     connect();
@@ -1438,6 +1820,9 @@ function modeBarEl() {
     h("div", { class: "segmented", role: "group", "aria-label": "Editing mode" }, ...segments),
     trackToggle,
     h("span", { class: "spacer" }),
+    state.labelStatus === "unavailable"
+      ? h("span", { class: "label-status muted small", id: "label-status", title: state.labelReason }, "Labels unavailable")
+      : null,
     canEdit
       ? h("span", { class: "tools-badge", title: `${hostLabel(state.hostKind)} · ${state.supportedVerbs.length} supported tools` }, `${hostLabel(state.hostKind)} · ${state.supportedVerbs.length}`)
       : h("button", { type: "button", class: "link small", onclick: () => show("settings") }, "Enable edits"),
@@ -1458,37 +1843,34 @@ function diffPreviewEl(change) {
       ),
     );
   }
-  if (cached.kind === "grid") {
-    const diff = gridDiff(cached.before, cached.after, { maxRows: 6, maxCols: 6 });
-    const warn = gridWarning(diff);
-    return h(
-      "div",
-      { class: "diff-preview" },
-      warn ? h("div", { class: "warn" }, warn) : null,
-      h(
-        "table",
-        { class: "diff-grid" },
-        ...diff.cells.map((row) =>
-          h(
-            "tr",
-            {},
-            ...row.map((cell) => {
-              const hasBefore = cell.changed && cell.was !== "" && cell.was != null;
-              return h(
-                "td",
-                { class: `${cell.changed ? "changed" : ""} ${cell.formula ? "formula" : ""}`.trim() },
-                hasBefore ? [h("span", { class: "diff-old" }, String(cell.was)), " → "] : null,
-                cell.formula ? h("span", { class: "fx-tag" }, "fx") : null,
-                h("span", { class: cell.changed ? "diff-new" : "" }, String(cell.value ?? "")),
-              );
-            }),
-          ),
+  const diff = gridDiff(cached.before, cached.after, { maxRows: 6, maxCols: 6 });
+  const warn = gridWarning(diff);
+  return h(
+    "div",
+    { class: "diff-preview" },
+    warn ? h("div", { class: "warn" }, warn) : null,
+    h(
+      "table",
+      { class: "diff-grid" },
+      ...diff.cells.map((row) =>
+        h(
+          "tr",
+          {},
+          ...row.map((cell) => {
+            const hasBefore = cell.changed && cell.was !== "" && cell.was != null;
+            return h(
+              "td",
+              { class: `${cell.changed ? "changed" : ""} ${cell.formula ? "formula" : ""}`.trim() },
+              hasBefore ? [h("span", { class: "diff-old" }, String(cell.was)), " → "] : null,
+              cell.formula ? h("span", { class: "fx-tag" }, "fx") : null,
+              h("span", { class: cell.changed ? "diff-new" : "" }, String(cell.value ?? "")),
+            );
+          }),
         ),
       ),
-      diff.rows > diff.shownRows || diff.cols > diff.shownCols ? h("div", { class: "muted" }, `Showing ${diff.shownRows}×${diff.shownCols} of ${diff.rows}×${diff.cols}`) : null,
-    );
-  }
-  return null;
+    ),
+    diff.rows > diff.shownRows || diff.cols > diff.shownCols ? h("div", { class: "muted" }, `Showing ${diff.shownRows}×${diff.shownCols} of ${diff.rows}×${diff.cols}`) : null,
+  );
 }
 
 function reviewCardEl() {
@@ -1497,13 +1879,17 @@ function reviewCardEl() {
   pruneUnselectedChanges();
   const presented = presentChanges(pending);
   const selectedList = pending.filter((c) => !state.unselectedChanges.has(c.id));
-  const anyDestructive = pending.some((c) => c.risk === "destructive");
-  const selectedDestructive = selectedList.some((c) => c.risk === "destructive");
+  const mode = effectiveMode();
+  const lp = currentLabelPolicy(mode);
+  const labelBlocksMode = lp.restricted && !lp.allowedModes.includes(mode);
+  const labelNeedsDelete = lp.restricted && lp.requireDelete;
+  const anyDestructive = pending.some((c) => c.risk === "destructive") || labelNeedsDelete;
+  const selectedDestructive = selectedList.some((c) => c.risk === "destructive") || labelNeedsDelete;
   const deleteTyped = state.deleteConfirmText.trim().toUpperCase() === "DELETE";
 
   const renderItem = (change) => {
     const checked = !state.unselectedChanges.has(change.id);
-    const isDestructive = change.risk === "destructive";
+    const isDestructive = change.risk === "destructive" || labelNeedsDelete;
     const anchor = anchorOfCall(change.verb, change.args);
     const targetLabel = targetLabelOfCall(change.verb, change.args);
     return h(
@@ -1528,17 +1914,17 @@ function reviewCardEl() {
           "div",
           { class: "review-item-head" },
           h("span", { class: `risk-tag ${change.risk}` }, change.risk),
-          h("span", { class: "review-title" }, change.preview || friendlyVerb(change.verb)),
+          h("span", { class: "review-title" }, change.preview),
           anchor && state.adapter?.navigate
             ? h(
                 "button",
                 {
                   type: "button",
                   class: "cite",
-                  title: `Highlight ${targetLabel || anchor} in ${hostLabel(state.hostKind)}`,
-                  onclick: () => state.adapter.navigate(anchor).catch(() => {}),
+                  title: `Highlight ${targetLabel} in ${hostLabel(state.hostKind)}`,
+                  onclick: () => state.adapter.navigate(anchor).catch(noop),
                 },
-                targetLabel || "Locate",
+                targetLabel,
               )
             : null,
         ),
@@ -1550,8 +1936,8 @@ function reviewCardEl() {
         {
           type: "button",
           class: `secondary small${isDestructive ? " delete-gated" : ""}`,
-          disabled: state.applying || (isDestructive && !deleteTyped),
-          title: isDestructive && !deleteTyped ? "Type DELETE below to unlock" : "Apply this change now",
+          disabled: state.applying || labelBlocksMode || (isDestructive && !deleteTyped),
+          title: labelBlocksMode ? lp.note : isDestructive && !deleteTyped ? "Type DELETE below to unlock" : "Apply this change now",
           onclick: () => applyPending([change.id]),
         },
         "Apply",
@@ -1571,6 +1957,7 @@ function reviewCardEl() {
     "div",
     { class: `review-card${anyDestructive ? " destructive" : ""}`, id: "review-card" },
     h("div", { class: "row" }, h("strong", {}, presented.summary), h("span", { class: "spacer" }), h("span", { class: "muted small" }, `${selectedList.length}/${pending.length} selected`)),
+    lp.banner ? h("div", { class: "warning-banner", id: "label-policy-banner" }, lp.banner.text) : null,
     ...(presented.mode === "grouped"
       ? presented.groups.map((g) => h("div", {}, h("div", { class: "field-label" }, `${g.label} (${g.changes.length})`), ...g.changes.map(renderItem)))
       : pending.slice(0, 20).map(renderItem)),
@@ -1579,7 +1966,9 @@ function reviewCardEl() {
       ? h(
           "label",
           { class: "confirm-delete" },
-          "Type DELETE to unlock destructive changes:",
+          labelNeedsDelete && !pending.some((c) => c.risk === "destructive")
+            ? "Type DELETE to unlock changes on this labelled document:"
+            : "Type DELETE to unlock destructive changes:",
           h("input", {
             type: "text",
             value: state.deleteConfirmText,
@@ -1588,9 +1977,9 @@ function reviewCardEl() {
               state.deleteConfirmText = event.target.value;
               const unlocked = state.deleteConfirmText.trim().toUpperCase() === "DELETE";
               const btn = document.getElementById("apply-all-btn");
-              if (btn) btn.disabled = state.applying || !selectedList.length || (selectedDestructive && !unlocked);
+              if (btn) btn.disabled = state.applying || labelBlocksMode || !selectedList.length || (selectedDestructive && !unlocked);
               for (const gated of document.querySelectorAll("#review-card .delete-gated")) {
-                gated.disabled = state.applying || !unlocked;
+                gated.disabled = state.applying || labelBlocksMode || !unlocked;
               }
             },
           }),
@@ -1606,11 +1995,87 @@ function reviewCardEl() {
           type: "button",
           id: "apply-all-btn",
           class: selectedDestructive ? "danger" : "primary",
-          disabled: state.applying || !selectedList.length || (selectedDestructive && !deleteTyped),
+          disabled: state.applying || labelBlocksMode || !selectedList.length || (selectedDestructive && !deleteTyped),
+          title: labelBlocksMode ? lp.note : "",
           onclick: () => applyPending(selectedList.map((c) => c.id)),
         },
         applyLabel,
       ),
+    ),
+  );
+}
+
+function planCardEl() {
+  const pending = state.pendingPlan;
+  if (!pending) return null;
+  const { plan, gate } = pending;
+  return h(
+    "div",
+    { class: "review-card plan-card", id: "plan-card" },
+    h(
+      "div",
+      { class: "row" },
+      h("strong", {}, "Plan"),
+      h("span", { class: "spacer" }),
+      h("span", { class: "muted small" }, `${plan.steps.length} step${plan.steps.length === 1 ? "" : "s"}`),
+    ),
+    ...plan.steps.map((step, i) =>
+      h(
+        "div",
+        { class: "review-item" },
+        h("span", { class: "plan-num" }, `${i + 1}.`),
+        h(
+          "div",
+          { class: "review-item-main" },
+          h("span", { class: "review-title" }, step.what),
+          step.verb || step.where || step.estimate
+            ? h(
+                "div",
+                { class: "review-why" },
+                [step.where, step.verb, step.estimate].filter(Boolean).join(" · "),
+              )
+            : null,
+        ),
+      ),
+    ),
+    plan.assumptions.length ? h("div", { class: "review-why" }, `Assumptions: ${plan.assumptions.join("; ")}`) : null,
+    plan.risks.length ? h("div", { class: "review-why" }, `Risks: ${plan.risks.join("; ")}`) : null,
+    h("div", { class: "muted small" }, gate.note),
+    h(
+      "div",
+      { class: "row end" },
+      h(
+        "button",
+        {
+          type: "button",
+          id: "plan-cancel-btn",
+          class: "secondary",
+          onclick: () => cancelPendingPlan(false),
+        },
+        "Cancel",
+      ),
+      h(
+        "button",
+        {
+          type: "button",
+          id: "plan-edit-btn",
+          class: "secondary",
+          onclick: () => cancelPendingPlan(true),
+        },
+        "Edit the request",
+      ),
+      gate.wait
+        ? h(
+            "button",
+            {
+              type: "button",
+              id: "plan-run-btn",
+              class: "primary",
+              onclick: () => pending.resolve({ accepted: true }),
+            },
+            "Run it",
+          )
+        : null,
     ),
   );
 }
@@ -1670,7 +2135,7 @@ function undoBarEl() {
                 h(
                   "div",
                   { class: "timeline-row" },
-                  h("span", { class: "timeline-text" }, entry.preview || friendlyVerb(entry.verb)),
+                  h("span", { class: "timeline-text" }, entry.preview),
                   entry.inverse
                     ? h("button", { type: "button", class: "link small", disabled: state.applying || state.streaming, onclick: () => runUndo("one", entry.changeId) }, "Undo")
                     : h("span", { class: "muted small" }, "fixed"),
@@ -1692,7 +2157,7 @@ function undoBarEl() {
                     h(
                       "div",
                       { class: "timeline-row" },
-                      h("span", { class: "timeline-text" }, `Checkpoint #${idx + 1} (${pt.changeIds?.length ?? 0} prior edits)`),
+                      h("span", { class: "timeline-text" }, `Checkpoint #${idx + 1} (${pt.changeIds.length} prior edits)`),
                       h("button", { type: "button", class: "link small", disabled: state.applying || state.streaming, onclick: () => rewindToIndex(idx) }, "Restore"),
                     ),
                   ),
@@ -1722,9 +2187,9 @@ function undoBarEl() {
         `${live.length ? `${live.length} applied` : `${reverted.length} undone`} ${state.timelineOpen ? "▴" : "▾"}`,
       ),
       h("span", { class: "spacer" }),
-      last?.inverse ? h("button", { type: "button", disabled: state.applying || state.streaming, title: `Undo: ${last.preview || last.verb}`, onclick: () => runUndo("one", last.changeId) }, "Undo") : null,
+      last?.inverse ? h("button", { type: "button", disabled: state.applying || state.streaming, title: `Undo: ${last.preview}`, onclick: () => runUndo("one", last.changeId) }, "Undo") : null,
       live.length > 1 ? h("button", { type: "button", disabled: state.applying || state.streaming, onclick: () => runUndo("all") }, "Undo all") : null,
-      lastReverted?.forward ? h("button", { type: "button", disabled: state.applying || state.streaming, onclick: () => runRedo(lastReverted.changeId) }, "Redo") : null,
+      lastReverted?.forward?.verb ? h("button", { type: "button", disabled: state.applying || state.streaming, onclick: () => runRedo(lastReverted.changeId) }, "Redo") : null,
     ),
   );
 }
@@ -1732,7 +2197,6 @@ function undoBarEl() {
 function nextQueryStripEl(configured) {
   if (!configured || state.streaming || state.pendingAsk) return null;
   if (!state.transcript.length) return null; // empty state renders starter cards directly
-  if (!state.nextQueries.length) return null;
   return h(
     "div",
     { class: "next-strip", id: "next-strip" },
@@ -1785,7 +2249,7 @@ function emptyStateEl(configured) {
     );
   }
 
-  const starters = state.nextQueries.length ? state.nextQueries : [];
+  const starters = state.nextQueries;
   return h(
     "div",
     { class: "empty" },
@@ -1800,7 +2264,7 @@ function emptyStateEl(configured) {
               "button",
               {
                 type: "button",
-                class: `insight-chip${ins.tone === "warn" ? " warn" : ""}`,
+                class: "insight-chip warn",
                 onclick: () => runQuickPrompt(ins.prompt),
               },
               ins.text,
@@ -1808,24 +2272,22 @@ function emptyStateEl(configured) {
           ),
         )
       : null,
-    starters.length
-      ? h(
-          "div",
-          { class: "starter-grid" },
-          ...starters.map((item) =>
-            h(
-              "button",
-              {
-                type: "button",
-                class: "starter-card",
-                onclick: () => runQuickPrompt(item.prompt),
-              },
-              h("span", { class: "starter-title" }, item.label),
-              h("span", { class: "starter-desc" }, item.prompt),
-            ),
-          ),
-        )
-      : null,
+    h(
+      "div",
+      { class: "starter-grid" },
+      ...starters.map((item) =>
+        h(
+          "button",
+          {
+            type: "button",
+            class: "starter-card",
+            onclick: () => runQuickPrompt(item.prompt),
+          },
+          h("span", { class: "starter-title" }, item.label),
+          h("span", { class: "starter-desc" }, item.prompt),
+        ),
+      ),
+    ),
     state.slashCommands.length
       ? h("p", { class: "muted small" }, "Tip: type / for skills, @ to reference sheets/slides, or paste a screenshot.")
       : null,
@@ -1844,12 +2306,14 @@ function chatView() {
     else transcript.append(assistantBubble(item, i));
   }
 
+  const planCard = planCardEl();
+  if (planCard) transcript.append(planCard);
   const reviewCard = reviewCardEl();
   if (reviewCard) transcript.append(reviewCard);
   const askCard = askCardEl();
   if (askCard) transcript.append(askCard);
 
-  if (!state.transcript.length && !reviewCard && !askCard) {
+  if (!state.transcript.length && !planCard && !reviewCard && !askCard) {
     transcript.append(emptyStateEl(configured));
   }
 
@@ -1893,7 +2357,6 @@ function chatView() {
             ? "Included automatically as context on your next message (click to mute)"
             : "Muted — click to include your live Office selection as context",
           onclick: () => {
-            if (!state.liveSelection) return;
             state.liveSelection.active = !state.liveSelection.active;
             updateSelectionPillDom();
           },
@@ -1981,6 +2444,21 @@ function chatView() {
             "Selection",
           )
         : null,
+      state.adapter
+        ? h(
+            "button",
+            {
+              type: "button",
+              class: "tool-btn",
+              id: "explain-selection",
+              hidden: !state.liveSelection,
+              disabled: !configured || !state.liveSelection?.active || state.streaming,
+              title: "Explain the current selection with clickable citations (Alt-click to edit first)",
+              onclick: (event) => explainCurrentSelection(event),
+            },
+            "Explain",
+          )
+        : null,
       configured
         ? h(
             "button",
@@ -2015,7 +2493,6 @@ function chatView() {
 // ─────────────────────────────────────────────────────── composer, ghost text & menus
 
 function autoGrow(textarea) {
-  if (!textarea) return;
   textarea.style.height = "auto";
   const next = Math.min(144, Math.max(52, textarea.scrollHeight));
   textarea.style.height = `${next}px`;
@@ -2023,12 +2500,11 @@ function autoGrow(textarea) {
 
 function syncGhostScroll(textarea) {
   const ghost = document.getElementById("ghost-layer");
-  if (ghost && textarea) ghost.scrollTop = textarea.scrollTop;
+  if (ghost) ghost.scrollTop = textarea.scrollTop;
 }
 
 function updateGhostText(textarea) {
   const layer = document.getElementById("ghost-layer");
-  if (!layer || !textarea) return;
   if (state.ghostDismissed || state.streaming || !state.settings.baseUrl || !state.settings.model) {
     state.ghost = null;
     layer.replaceChildren();
@@ -2064,14 +2540,12 @@ function onComposerInput(textarea) {
 
 function toggleSlashPalette() {
   const input = document.getElementById("input");
-  if (!input) return;
   if (state.popup?.kind === "slash") {
     closePopup();
     input.focus();
     return;
   }
   const items = filterSlashCommands(state.slashCommands, "", 10);
-  if (!items.length) return;
   state.popup = { kind: "slash", items, index: 0, range: { start: 0, end: input.value.length } };
   renderPopupDom(input);
   input.focus();
@@ -2112,7 +2586,6 @@ function updatePopupMenu(textarea) {
 }
 
 function acceptPopupItem(textarea, item) {
-  if (!state.popup || !item) return;
   if (state.popup.kind === "slash") {
     textarea.value = item.prompt;
     closePopup();
@@ -2136,7 +2609,6 @@ function acceptPopupItem(textarea, item) {
 
 function renderPopupDom(textarea) {
   const menu = document.getElementById("popup-menu");
-  if (!menu || !state.popup) return;
   const { kind, items, index } = state.popup;
   menu.replaceChildren(
     h("div", { class: "popup-head" }, kind === "slash" ? "Skills & commands (↑↓ · Enter/Tab)" : "Mention in document (↑↓ · Enter/Tab)"),
@@ -2257,7 +2729,6 @@ function onComposerKeyDown(event) {
 
 function loadIntoComposer(prompt) {
   const input = document.getElementById("input");
-  if (!input) return;
   input.value = prompt;
   state.ghostDismissed = false;
   autoGrow(input);
@@ -2268,7 +2739,6 @@ function loadIntoComposer(prompt) {
 
 function runQuickPrompt(prompt) {
   const input = document.getElementById("input");
-  if (!input) return;
   input.value = prompt;
   send();
 }
@@ -2286,7 +2756,7 @@ async function handleComposerPaste(event) {
 }
 
 async function handleAttachmentFiles(fileList) {
-  for (const file of Array.from(fileList ?? []).slice(0, 4)) {
+  for (const file of Array.from(fileList).slice(0, 4)) {
     const name = file.name || `pasted-${Date.now().toString(36)}.png`;
     // A file that will not read — an evicted blob, a corrupt image, a pasted item whose bytes
     // the browser has already let go — used to reject out of here and become an unhandled
@@ -2342,7 +2812,7 @@ function activityDrawerEl(steps = [], durationMs = 0) {
           h("span", { class: "act-name" }, friendlyVerb(s.name)),
           target
             ? anchor && state.adapter?.navigate
-              ? h("button", { type: "button", class: "cite", onclick: () => state.adapter.navigate(anchor).catch(() => {}) }, target)
+              ? h("button", { type: "button", class: "cite", onclick: () => state.adapter.navigate(anchor).catch(noop) }, target)
               : h("span", { class: "muted mono" }, target)
             : null,
           s.ms ? h("span", { class: "act-ms muted" }, formatMs(s.ms)) : null,
@@ -2441,7 +2911,7 @@ function assistantBubble(item, index) {
 
 function findPreviousUserPrompt(index) {
   for (let i = index - 1; i >= 0; i -= 1) {
-    if (state.transcript[i]?.kind === "user") return state.transcript[i].rawPrompt ?? state.transcript[i].text;
+    if (state.transcript[i].kind === "user") return state.transcript[i].rawPrompt ?? state.transcript[i].text;
   }
   return "";
 }
@@ -2495,7 +2965,7 @@ function openBubble(initialPhase = "Thinking…") {
       liveLabel.textContent = label;
       scrollToEnd();
     },
-    resetForRetry(reason = "") {
+    resetForRetry(reason) {
       rawText = "";
       thinkingText = "";
       thinkingStart = 0;
@@ -2504,7 +2974,7 @@ function openBubble(initialPhase = "Thinking…") {
       traceDetails.hidden = true;
       traceDetails.open = false;
       liveActivity.hidden = false;
-      liveLabel.textContent = reason ? `Retrying (${reason})…` : "Retrying request…";
+      liveLabel.textContent = `Retrying (${reason})…`;
       scrollToEnd();
     },
     setMarkdown(fullText) {
@@ -2591,12 +3061,25 @@ function setStreaming(on) {
   state.streaming = on;
   const sendBtn = document.getElementById("send");
   const stopBtn = document.getElementById("stop");
+  const explainBtn = document.getElementById("explain-selection");
   if (sendBtn) sendBtn.disabled = on;
   if (stopBtn) stopBtn.hidden = !on;
+  if (explainBtn) explainBtn.disabled = on || !state.liveSelection?.active;
   if (on) {
     state.ghost = null;
     const layer = document.getElementById("ghost-layer");
     if (layer) layer.replaceChildren();
+  }
+}
+
+function cancelPendingPlan(editRequest = false) {
+  const pending = state.pendingPlan;
+  const promptToEdit = editRequest ? state.lastUserPrompt : "";
+  state.transcript.push({ kind: "warning", text: "Plan cancelled — no changes were made." });
+  pending.resolve({ accepted: false, cancelled: true });
+  state.abort?.abort();
+  if (promptToEdit) {
+    state.after.push(() => loadIntoComposer(promptToEdit));
   }
 }
 
@@ -2607,6 +3090,9 @@ function stop() {
     state.pendingAsk = null;
     render();
   }
+  if (state.pendingPlan) {
+    state.pendingPlan.resolve({ accepted: false, cancelled: true });
+  }
 }
 
 function currentConversationRecord() {
@@ -2614,7 +3100,7 @@ function currentConversationRecord() {
     id: state.conversationId,
     title: deriveTitle(state.transcript),
     host: state.hostKind || "generic",
-    docId: state.docId || "local",
+    docId: state.docId,
     createdAt: state.conversationCreatedAt,
     updatedAt: new Date().toISOString(),
     mode: state.mode,
@@ -2634,7 +3120,6 @@ async function refreshSavedHistory() {
 }
 
 async function persistConversation() {
-  if (!state.transcript.length && !state.journal.length) return;
   const record = currentConversationRecord();
   try {
     await historyStore.save(record);
@@ -2654,25 +3139,26 @@ async function persistConversation() {
 }
 
 function loadConversationIntoState(record, { fromFile = false } = {}) {
-  state.conversationId = record.id || makeConversationId();
-  state.conversationCreatedAt = record.createdAt || new Date().toISOString();
-  state.transcript = Array.isArray(record.transcript) ? record.transcript : [];
-  state.messages = Array.isArray(record.messages) ? record.messages : [];
-  state.journal = Array.isArray(record.journal) ? record.journal : [];
-  state.restorePoints = Array.isArray(record.restorePoints) ? record.restorePoints : [];
-  state.changeset = new Changeset({ documentVersion: state.adapter?.version?.() ?? 0 });
+  state.conversationId = record.id;
+  state.conversationCreatedAt = record.createdAt;
+  state.transcript = record.transcript;
+  state.messages = record.messages;
+  state.journal = record.journal;
+  state.restorePoints = record.restorePoints;
+  state.changeset = new Changeset({ documentVersion: state.adapter ? state.adapter.version() : 0 });
   state.unselectedChanges.clear();
   state.beforeCache.clear();
   state.liveBubbleNode = null;
   state.liveEntry = null;
   state.deleteConfirmText = "";
   state.pendingAsk = null;
+  state.pendingPlan = null;
   state.attachments = [];
   state.lastModelSuggestions = [];
   state.lastTurnActions = [];
   state.timelineOpen = false;
   if (fromFile) state.saveToFile = true;
-  if (!state.slashCommands.length && state.settings.customSkills?.length) refreshSlashCommands();
+  ensureCustomSlashCommands();
   refreshNextQueries();
 }
 
@@ -2683,25 +3169,25 @@ function newChat() {
   state.messages = [];
   state.journal = [];
   state.restorePoints = [];
-  state.changeset = new Changeset({ documentVersion: state.adapter?.version?.() ?? 0 });
+  state.changeset = new Changeset({ documentVersion: state.adapter ? state.adapter.version() : 0 });
   state.unselectedChanges.clear();
   state.beforeCache.clear();
   state.liveBubbleNode = null;
   state.liveEntry = null;
   state.deleteConfirmText = "";
   state.pendingAsk = null;
+  state.pendingPlan = null;
   state.attachments = [];
   state.lastModelSuggestions = [];
   state.lastTurnActions = [];
   state.lastUserPrompt = "";
   state.timelineOpen = false;
-  if (!state.slashCommands.length && state.settings.customSkills?.length) refreshSlashCommands();
+  ensureCustomSlashCommands();
   refreshNextQueries();
   render();
 }
 
 function answerAsk(answer) {
-  if (!state.pendingAsk) return;
   const { resolve } = state.pendingAsk;
   state.pendingAsk = null;
   resolve({ answer });
@@ -2715,17 +3201,21 @@ function recordRestorePoint() {
       turnIndex: state.messages.length,
       messages: state.messages,
       applied: live,
-      documentVersion: state.adapter?.version?.() ?? 0,
+      documentVersion: state.adapter.version(),
     }),
   );
   if (state.restorePoints.length > 20) state.restorePoints.shift();
 }
 
-async function applyPending(selectedIds = null) {
-  if (!state.adapter || state.applying) return;
-  const wanted = selectedIds ? new Set(selectedIds) : new Set(state.changeset.pending.map((c) => c.id));
+async function applyPending(selectedIds) {
+  const lp = currentLabelPolicy(effectiveMode());
+  if (lp.restricted && !lp.allowedModes.includes(effectiveMode())) {
+    state.transcript.push({ kind: "warning", text: lp.note });
+    render();
+    return;
+  }
+  const wanted = new Set(selectedIds);
   const targetList = state.changeset.pending.filter((c) => wanted.has(c.id));
-  if (!targetList.length) return;
 
   state.applying = true;
   render();
@@ -2751,7 +3241,7 @@ async function applyPending(selectedIds = null) {
       for (const c of targetList) {
         if (c.state === "approved") c.state = "proposed";
       }
-      state.changeset.documentVersion = state.adapter.version?.() ?? state.changeset.documentVersion;
+      state.changeset.documentVersion = state.adapter.version();
       state.transcript.push({
         kind: "warning",
         text: "The document changed since these edits were queued. Review the remaining cards and click Apply again to proceed.",
@@ -2760,20 +3250,18 @@ async function applyPending(selectedIds = null) {
     }
     // Our own partial apply bumped adapter.version(); advance the changeset baseline so
     // remaining queued cards stay valid for subsequent single or batch Applies.
-    if (typeof state.adapter.version === "function") {
-      state.changeset.documentVersion = state.adapter.version();
-    }
+    state.changeset.documentVersion = state.adapter.version();
     state.journal = appendToJournal(state.journal, state.changeset, { turnIndex: state.messages.length });
     state.deleteConfirmText = "";
-    if (state.docState) await state.docState.sync().catch(() => {});
-    refreshDocumentHints().catch(() => {});
+    await state.docState.sync().catch(noop);
+    void refreshDocumentHints();
     const summary = res.failed.length
       ? `Applied ${res.applied.length}, failed ${res.failed.length}: ${res.failed.map((f) => `${f.verb}: ${f.error?.message}`).join("; ")}`
       : `Applied ${res.applied.length} change${res.applied.length === 1 ? "" : "s"}.`;
     state.transcript.push({ kind: "assistant", text: summary, thinking: "", steps: [] });
-    if (!state.slashCommands.length && state.settings.customSkills?.length) refreshSlashCommands();
-  refreshNextQueries();
-    persistConversation().catch(() => {});
+    ensureCustomSlashCommands();
+    refreshNextQueries();
+    void persistConversation();
   } catch (error) {
     state.transcript.push({ kind: "warning", text: `Could not apply changes: ${error?.message ?? error}` });
   } finally {
@@ -2788,13 +3276,12 @@ function discardPending() {
   state.beforeCache.clear();
   state.deleteConfirmText = "";
   state.transcript.push({ kind: "assistant", text: "Discarded pending changes.", thinking: "", steps: [] });
-  if (!state.slashCommands.length && state.settings.customSkills?.length) refreshSlashCommands();
+  ensureCustomSlashCommands();
   refreshNextQueries();
   render();
 }
 
 async function runUndo(kind, changeId = null) {
-  if (!state.adapter || state.applying) return;
   const plan = planUndo({ journal: state.journal, kind, changeId });
   if (!plan.ok) {
     state.transcript.push({ kind: "warning", text: plan.reason });
@@ -2807,17 +3294,15 @@ async function runUndo(kind, changeId = null) {
     const cs = new Changeset();
     for (const inv of plan.inverseChanges) cs.add({ ...inv, state: "approved" });
     const res = await applyChangeset(state.adapter, cs, { preserveOrder: true });
-    if (typeof state.adapter.version === "function") {
-      state.changeset.documentVersion = state.adapter.version();
-    }
+    state.changeset.documentVersion = state.adapter.version();
     if (!res.failed.length) {
       state.journal = markReverted(state.journal, plan.entries);
-      if (state.docState) await state.docState.sync().catch(() => {});
-      refreshDocumentHints().catch(() => {});
+      await state.docState.sync().catch(noop);
+      void refreshDocumentHints();
       state.transcript.push({ kind: "assistant", text: describeUndo(plan).replace(/\?$/, " — done."), thinking: "", steps: [] });
-      persistConversation().catch(() => {});
+      void persistConversation();
     } else {
-      state.transcript.push({ kind: "warning", text: `Undo partially failed: ${res.failed.map((f) => f.error?.message ?? f.verb).join("; ")}` });
+      state.transcript.push({ kind: "warning", text: `Undo partially failed: ${res.failed.map((f) => f.error.message).join("; ")}` });
     }
   } finally {
     state.applying = false;
@@ -2826,30 +3311,22 @@ async function runUndo(kind, changeId = null) {
 }
 
 async function runRedo(changeId) {
-  if (!state.adapter || state.applying) return;
   const plan = planRedo({ journal: state.journal, kind: "one", changeId });
-  if (!plan.ok) {
-    state.transcript.push({ kind: "warning", text: plan.reason });
-    render();
-    return;
-  }
   state.applying = true;
   render();
   try {
     const cs = new Changeset();
     for (const ch of plan.changes) cs.add({ ...ch, state: "approved" });
     const res = await applyChangeset(state.adapter, cs, { preserveOrder: true });
-    if (typeof state.adapter.version === "function") {
-      state.changeset.documentVersion = state.adapter.version();
-    }
+    state.changeset.documentVersion = state.adapter.version();
     if (!res.failed.length) {
       state.journal = markRedone(state.journal, plan.entries);
-      if (state.docState) await state.docState.sync().catch(() => {});
-      refreshDocumentHints().catch(() => {});
-      state.transcript.push({ kind: "assistant", text: `Redid “${plan.entries[0]?.preview ?? "change"}”.`, thinking: "", steps: [] });
-      persistConversation().catch(() => {});
+      await state.docState.sync().catch(noop);
+      void refreshDocumentHints();
+      state.transcript.push({ kind: "assistant", text: `Redid “${plan.entries[0].preview}”.`, thinking: "", steps: [] });
+      void persistConversation();
     } else {
-      state.transcript.push({ kind: "warning", text: `Redo failed: ${res.failed.map((f) => f.error?.message ?? f.verb).join("; ")}` });
+      state.transcript.push({ kind: "warning", text: `Redo failed: ${res.failed.map((f) => f.error.message).join("; ")}` });
     }
   } finally {
     state.applying = false;
@@ -2858,12 +3335,11 @@ async function runRedo(changeId) {
 }
 
 async function rewindToIndex(index) {
-  if (!state.adapter || index < 0 || index >= state.restorePoints.length || state.applying) return;
   const point = state.restorePoints[index];
   state.applying = true;
   render();
   try {
-    const sync = state.docState ? await state.docState.sync().catch(() => ({ external: false })) : { external: false };
+    const sync = await state.docState.sync().catch(() => ({ external: false }));
     const res = await restoreToPoint({
       adapter: state.adapter,
       journal: state.journal,
@@ -2873,20 +3349,18 @@ async function rewindToIndex(index) {
     });
     if (res.ok && res.messages) {
       state.restorePoints = state.restorePoints.slice(0, index);
-      const revertedSet = new Set(res.revertedIds ?? []);
+      const revertedSet = new Set(res.revertedIds);
       state.journal = state.journal.map((e) => (revertedSet.has(e.changeId) ? { ...e, reverted: true } : e));
       state.messages = res.messages;
       state.changeset.discard();
       state.unselectedChanges.clear();
-      if (typeof state.adapter.version === "function") {
-        state.changeset.documentVersion = state.adapter.version();
-      }
-      if (state.docState) await state.docState.sync().catch(() => {});
-      refreshDocumentHints().catch(() => {});
+      state.changeset.documentVersion = state.adapter.version();
+      await state.docState.sync().catch(noop);
+      void refreshDocumentHints();
     }
     state.timelineOpen = false;
     state.transcript.push({ kind: res.ok ? "assistant" : "warning", text: res.message, thinking: "", steps: [] });
-    persistConversation().catch(() => {});
+    void persistConversation();
   } finally {
     state.applying = false;
     render();
@@ -2902,10 +3376,16 @@ async function useSelection() {
   }
 }
 
+function explainCurrentSelection(event) {
+  const req = explainRequest({ host: state.hostKind, selection: state.liveSelection });
+  loadIntoComposer(req.prompt);
+  if (!event?.altKey) void send();
+}
+
 async function send() {
   if (state.streaming) return;
   const input = document.getElementById("input");
-  const rawInput = String(input?.value ?? "").trim();
+  const rawInput = input.value.trim();
   if (!rawInput) return;
 
   // Expand a leading `/command` (bare or followed by free-text arguments) into its skill prompt.
@@ -2958,7 +3438,7 @@ async function send() {
       try {
         const sync = await state.docState.sync();
         if (sync.external) {
-          refreshDocumentHints().catch(() => {});
+          void refreshDocumentHints();
           driftMessages.push(externalChangeNote(sync.delta));
           if (effectiveMode() === "yolo") {
             setMode("review", { user: true, reason: endedBecause("the document changed outside the pane") });
@@ -2982,10 +3462,16 @@ async function send() {
       }
     }
 
+    if (useOfficeTools) await refreshStyleProfile(snapshot);
+
     const foundMentions = useOfficeTools ? findMentions(text, state.mentions) : [];
     const extraParts = [mentionContext(foundMentions)];
     if (useOfficeTools && state.liveSelection?.active && state.liveSelection.contextText) {
-      extraParts.push(state.liveSelection.contextText);
+      extraParts.push(asDocumentContent(state.liveSelection.contextText));
+    }
+    if (useOfficeTools && state.settings.followConventions) {
+      const styleClause = styleProfileClause(state.styleProfile);
+      if (styleClause) extraParts.push(styleClause);
     }
     const extraContext = extraParts.filter(Boolean).join("\n\n");
 
@@ -3023,7 +3509,11 @@ async function send() {
         })
       : "";
 
-    const offeredTools = useOfficeTools ? toolDefinitions({ supported: state.supportedVerbs, allowExecuteJs: false }) : [];
+    const offeredTools = useOfficeTools
+      ? toolDefinitions({ supported: state.supportedVerbs, allowExecuteJs: false }).filter(
+          (tool) => mode !== "read-only" || tool.function.name !== "meta.plan",
+        )
+      : [];
     const skillTools = createSkillTools({
       host: state.hostKind,
       skills: () => state.skills,
@@ -3039,11 +3529,16 @@ async function send() {
     const textAttachments = attached.filter((a) => a.kind === "text");
     const pendingStepStarts = new Map();
 
+    const turnLabelPolicy = useOfficeTools ? currentLabelPolicy(mode) : { restricted: false, allowedModes: MODES };
+    const labelBlocksAuto = turnLabelPolicy.restricted && !turnLabelPolicy.allowedModes.includes(mode);
+    const runnerMode = labelBlocksAuto ? "review" : mode;
+    let labelWarned = false;
+
     const runner = useOfficeTools
       ? createActionRunner({
           adapter: state.adapter,
           changeset: state.changeset,
-          mode,
+          mode: runnerMode,
           onEvent: (ev) => {
             if (ev.type === "warning" && ev.kind === "injection") {
               state.transcript.push({ kind: "warning", text: ev.message });
@@ -3067,7 +3562,7 @@ async function send() {
     const userMsg = imageAttachments.length
       ? attachmentMessage(
           textBody,
-          imageAttachments.map((img) => `data:${img.mime || "image/png"};base64,${img.base64}`),
+          imageAttachments.map((img) => `data:${img.mime};base64,${img.base64}`),
         )
       : { role: "user", content: textBody };
 
@@ -3075,7 +3570,7 @@ async function send() {
     working = systemPrompt ? [{ role: "system", content: systemPrompt }, ...baseMessages] : baseMessages.map((m) => ({ ...m }));
 
     async function runTool(name, args) {
-      let nextArgs = { ...(args ?? {}) };
+      let nextArgs = { ...args };
       turnActions.push({ name, args: nextArgs });
       if (skillTools.handles(name)) return skillTools.run(name, nextArgs);
       if (name === "meta.lookup_api") {
@@ -3083,6 +3578,25 @@ async function send() {
         return { text: formatMatches(searchApi(nextArgs.query, { host: nextArgs.host ?? null, index })) };
       }
       if (name === "meta.changeset_preview") return previewForModel(state.changeset);
+      if (name === "meta.plan") {
+        const plan = normalisePlan(nextArgs);
+        const gate = planGate({ plan, mode });
+        if (!gate.wait && gate.graceMs === 0) return { accepted: true };
+        return new Promise((resolve) => {
+          let timer = null;
+          const finish = (outcome) => {
+            clearTimeout(timer);
+            if (state.pendingPlan?.resolve === finish) state.pendingPlan = null;
+            render();
+            resolve(outcome);
+          };
+          state.pendingPlan = { plan, mode, gate, resolve: finish };
+          if (!gate.wait && gate.graceMs > 0) {
+            timer = setTimeout(() => finish({ accepted: true }), gate.graceMs);
+          }
+          render();
+        });
+      }
       if (name === "meta.ask_person") {
         return new Promise((resolve) => {
           state.pendingAsk = {
@@ -3095,6 +3609,10 @@ async function send() {
         });
       }
       if (!runner) throw new Error(`tool ${name} is not available outside Office`);
+      if (labelBlocksAuto && !isRead(name) && !labelWarned) {
+        labelWarned = true;
+        state.transcript.push({ kind: "warning", text: turnLabelPolicy.note });
+      }
       if (nextArgs.attachment !== undefined && nextArgs.attachment !== null && !nextArgs.base64) {
         nextArgs = resolveAttachment(nextArgs, working);
       }
@@ -3191,24 +3709,6 @@ async function send() {
         (m) => m.role !== "system" || String(m.content).startsWith("DOCUMENT CHANGED") || String(m.content).startsWith("The user interrupted"),
       );
     }
-  } catch (error) {
-    entry.durationMs = Date.now() - turnStart;
-    const aborted = error?.name === "AbortError" || state.abort?.signal.aborted;
-    if (aborted) {
-      entry.text += "\n(stopped)";
-      bubble.appendText("\n(stopped)");
-      sealToolCalls(working);
-      working.push(interruptionNote({ applied: appliedThisTurn, queued: state.changeset.pending.length, stage: "during-stream" }));
-      state.messages = working.filter(
-        (m) => m.role !== "system" || String(m.content).startsWith("DOCUMENT CHANGED") || String(m.content).startsWith("The user interrupted"),
-      );
-    } else {
-      const message = error?.message ?? String(error);
-      const display = message === UNREACHABLE ? "Could not reach the model server." : message;
-      entry.text = entry.text ? `${entry.text}\n${display}` : display;
-      bubble.fail(display, hintFor(error));
-      state.messages = prevMessages;
-    }
   } finally {
     bubble.done();
     state.liveBubbleNode = null;
@@ -3219,12 +3719,12 @@ async function send() {
     state.journal = appendToJournal(state.journal, state.changeset, { turnIndex: state.messages.length });
     pruneUnselectedChanges();
     if (state.changeset.pending.length) await prefetchDiffsForPending();
-    if (state.docState && appliedThisTurn > 0) await state.docState.sync().catch(() => {});
-    if (appliedThisTurn > 0) refreshDocumentHints().catch(() => {});
-    else refreshLiveSelection().catch(() => {});
-    if (!state.slashCommands.length && state.settings.customSkills?.length) refreshSlashCommands();
-  refreshNextQueries();
-    persistConversation().catch(() => {});
+    if (state.docState && appliedThisTurn > 0) await state.docState.sync().catch(noop);
+    if (appliedThisTurn > 0) void refreshDocumentHints();
+    else void refreshLiveSelection();
+    ensureCustomSlashCommands();
+    refreshNextQueries();
+    void persistConversation();
     if (state.view === "chat") render();
   }
 }
@@ -3232,13 +3732,8 @@ async function send() {
 // ───────────────────────────────────────────────────────────────────── history & changelog
 
 function formatShortTime(iso) {
-  if (!iso) return "";
-  try {
-    const d = new Date(iso);
-    return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-  } catch {
-    return String(iso).slice(0, 16);
-  }
+  const d = new Date(iso);
+  return d.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
 function historyView() {
@@ -3606,8 +4101,8 @@ function historyView() {
 // ───────────────────────────────────────────────────────────────────── the network
 
 function networkView() {
-  const report = state.guard?.report() ?? { allowed: [], contacts: [], refused: 0, refusals: [] };
-  const home = report.home ?? { origin: "", isLlmOrigin: false, contacted: 0, refused: 0 };
+  const report = state.guard.report();
+  const home = report.home;
   return h(
     "main",
     { class: "pane network" },
@@ -3633,7 +4128,7 @@ function networkView() {
         : h("p", { class: "muted" }, "No request has been made since this pane opened."),
       h("p", { class: "field-label" }, `Refused: ${report.refused}`),
       report.refusals.length
-        ? h("ul", { class: "list" }, ...report.refusals.map((entry) => h("li", { class: "mono" }, `${entry.kind}: ${entry.address || entry.url}`)))
+        ? h("ul", { class: "list" }, ...report.refusals.map((entry) => h("li", { class: "mono" }, `${entry.kind}: ${entry.address}`)))
         : h("p", { class: "muted" }, "Nothing has been refused since this pane opened."),
     ),
     ...contractParagraphs().map((part) => h("div", { class: "card" }, h("h3", {}, part.title), h("p", {}, part.body))),
@@ -3678,7 +4173,7 @@ async function boot() {
     try {
       state.adapter = await createAdapterFor(hostKind);
       state.docState = createDocumentState({ adapter: state.adapter });
-      await state.docState.sync().catch(() => {});
+      await state.docState.sync().catch(noop);
       const isSetSupported = (set, version) => {
         try {
           return Boolean(globalThis.Office?.context?.requirements?.isSetSupported?.(set, version));
@@ -3687,7 +4182,7 @@ async function boot() {
         }
       };
       const gated = gateVerbs(VERBS, { isSetSupported });
-      const caps = typeof state.adapter.capabilities === "function" ? await state.adapter.capabilities().catch(() => null) : null;
+      const caps = await state.adapter.capabilities().catch(toNull);
       if (caps?.documentId) state.docId = caps.documentId;
       const unavailable = new Set([
         ...Object.keys(state.adapter.unavailable ?? {}),
@@ -3697,6 +4192,7 @@ async function boot() {
       state.skills = installedSkillsFor(hostKind);
       refreshSlashCommands();
       subscribeSelectionEvents();
+      await refreshLabel();
       refreshDocumentHints().then(() => {
         if (state.view === "chat" && !state.transcript.length) render();
       });
@@ -3720,9 +4216,15 @@ async function boot() {
     }
   }
 
-  if (!state.slashCommands.length && state.settings.customSkills?.length) refreshSlashCommands();
+  ensureCustomSlashCommands();
   refreshNextQueries();
-  if (!state.settings.baseUrl || !state.settings.model) state.view = "settings";
+  if (!onboardingComplete(state.settings)) {
+    state.onboardingDraft = { ...state.settings };
+    state.onboardingStep = nextStep({ host: state.hostKind || "generic", settings: state.settings });
+    state.view = "welcome";
+  } else if (!state.settings.baseUrl || !state.settings.model) {
+    state.view = "settings";
+  }
   render();
 }
 

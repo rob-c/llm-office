@@ -57,7 +57,7 @@ test("full catalogue registers all Excel, Word, PowerPoint, Outlook and meta ver
   assert.equal(word.length, 61, "61 Word verbs");
   assert.equal(ppt.length, 42, "42 PowerPoint verbs");
   assert.equal(outlook.length, 16, "16 Outlook verbs");
-  assert.equal(VERB_NAMES.length, 221, "214 Office verbs + 7 meta tools");
+  assert.equal(VERB_NAMES.length, 222, "214 Office verbs + 8 meta tools");
   assert.ok(!outlook.some((v) => /send/i.test(v)), "Outlook deliberately exposes NO send verb");
   for (const name of VERB_NAMES) {
     const v = VERBS[name];

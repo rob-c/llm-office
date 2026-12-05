@@ -68,7 +68,7 @@ const USAGE = `llm-office sideloader — one manifest, Excel + Word + PowerPoint
   npm run sideload -- uninstall [--hosts …] [--dry-run]
   npm run sideload -- help
 
-  --url        the https address of the folder holding index.html and the icons, ending in /.
+  --url        the https address of the folder holding taskpane.html and the icons, ending in /.
                Remembered after the first install, so later commands need no flags. With no
                --url and nothing remembered, the pane is fetched from GitHub Pages: the
                LLM_OFFICE_PAGES_URL variable, package.json's "homepage", or the Pages address of
@@ -289,7 +289,7 @@ function installByHand({ a, home, platform, xml, url }) {
   a.say("1. Publish the pane first: Office loads a task pane over https only, from an address it");
   a.say(`   can reach. This manifest points at ${url}.`);
   a.say(`2. For the manifest to be uploadable, serve it from that address too —`);
-  a.say(`   ${url}manifest.xml — with index.html and the three icon files beside it.`);
+  a.say(`   ${url}manifest.xml — with taskpane.html and the five icon files beside it.`);
   a.say("3. In Excel, Word or PowerPoint on the web: Home → Add-ins → More Add-ins → My Add-ins →");
   a.say(`   Upload My Add-in, and choose ${path}.`);
   a.say("4. Reload the document. The ribbon then has an llm-office group with one button.");

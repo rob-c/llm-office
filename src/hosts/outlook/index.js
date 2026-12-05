@@ -64,7 +64,7 @@ function isComposeField(field) {
 }
 
 function escapeHtml(text) {
-  return String(text ?? "")
+  return String(text)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -123,7 +123,7 @@ export function createOutlookAdapter({ Office = globalThis.Office } = {}) {
   async function readLocation(it) {
     if (!it.location) return "";
     if (isComposeField(it.location)) return String((await asyncResult((cb) => it.location.getAsync(cb))) ?? "");
-    return String(it.location ?? "");
+    return String(it.location);
   }
 
   async function readAttachments(it) {

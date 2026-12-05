@@ -1,0 +1,553 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- BUILD:META -->
+    <title>llm-office — Private AI for Excel, Word, PowerPoint &amp; Outlook</title>
+    <meta name="description" content="Bring any local or cloud AI model into Microsoft Excel, Word, PowerPoint, and Outlook with a runtime Network Guard, visual diffs, undo checkpoints, and zero tracking." />
+    <meta property="og:title" content="llm-office — Private AI for Office" />
+    <meta property="og:description" content="Private, model-agnostic AI editing inside Excel, Word, PowerPoint &amp; Outlook. Works offline with Ollama/LM Studio or any OpenAI-compatible API." />
+    <meta property="og:type" content="website" />
+    <!-- BUILD:FAVICON -->
+    <!-- BUILD:STYLE -->
+    <!-- Synchronous 0 ms detector: redirects legacy Office sideloads pointing at /index.html to ./taskpane.html without ever loading Office.js in normal browsers. -->
+    <!-- BUILD:DETECT -->
+  </head>
+  <body>
+    <header class="nav">
+      <div class="wrap nav-inner">
+        <a class="nav-brand" href="#top">
+          <!-- BUILD:LOGO_SMALL -->
+          <span>llm-office</span>
+        </a>
+        <nav class="nav-links" aria-label="Page sections">
+          <a href="#privacy">Privacy</a>
+          <a href="#safety">Safe Editing</a>
+          <a href="#apps">4 Office Apps</a>
+          <a href="#models">Local &amp; BYO AI</a>
+          <a href="#install">Install</a>
+          <a class="nav-pane-btn" href="./taskpane.html">Open task pane →</a>
+        </nav>
+      </div>
+    </header>
+
+    <main id="top">
+      <!-- ── Hero: project icon front & centre with project name ──────────── -->
+      <section class="hero">
+        <div class="wrap">
+          <div class="hero-brand">
+            <div class="hero-logo-ring" aria-hidden="true">
+              <!-- BUILD:LOGO -->
+            </div>
+            <h1 class="hero-name">llm-office</h1>
+          </div>
+
+          <div class="hero-pills">
+            <span class="pill green">🔒 Zero Telemetry &amp; Tracking</span>
+            <span class="pill purple">💻 Works Offline With Local AI</span>
+            <span class="pill blue">↩️ Visual Diffs &amp; 1-Click Undo</span>
+            <span class="pill amber">✨ Free &amp; Open Source</span>
+          </div>
+
+          <p class="hero-headline">
+            Private AI inside Excel, Word, PowerPoint &amp; Outlook — powered by any AI model you choose.
+          </p>
+          <p class="hero-sub">
+            Run a free local model right on your laptop with Ollama or LM Studio, or connect your own API server.
+            No account to create, no cloud copy of your personal spreadsheets or letters, and every single edit stays under your control.
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#install">Get started in 3 steps ↓</a>
+            <a class="btn btn-secondary" href="./taskpane.html">Open task pane →</a>
+            <a class="btn btn-secondary" href="./network-contract.txt">Read network contract</a>
+          </div>
+          <p class="hero-note">
+            Already inside Office? <a href="./taskpane.html">Launch the task pane directly</a>. Works in Chrome, Safari, Firefox &amp; Edge — even with JavaScript turned off.
+          </p>
+        </div>
+      </section>
+
+      <!-- ── Diagram 1: Privacy & Network Guard ──────────────────────────── -->
+      <section class="section tinted" id="privacy">
+        <div class="wrap">
+          <div class="sec-head">
+            <span class="eyebrow violet">Privacy Architecture</span>
+            <h2>Where your documents go — and where they never go</h2>
+            <p>
+              Most AI plugins send your files through a vendor's cloud account and analytics pipeline.
+              <strong>llm-office</strong> installs a runtime <strong>Network Guard</strong> before anything else starts, locking every connection to the one AI address you type into Settings.
+            </p>
+          </div>
+
+          <div class="diagram-card glow-violet">
+            <svg class="diagram-svg" viewBox="0 0 1000 410" role="img" aria-label="Privacy architecture diagram showing Office apps flowing through the llm-office Network Guard only to your chosen local or cloud AI server, while blocking telemetry, trackers, and third-party servers.">
+              <defs>
+                <linearGradient id="d1-bg" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#1E1B4B"/>
+                  <stop offset="50%" stop-color="#312E81"/>
+                  <stop offset="100%" stop-color="#0F172A"/>
+                </linearGradient>
+                <linearGradient id="d1-shield" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#6366F1"/>
+                  <stop offset="50%" stop-color="#9333EA"/>
+                  <stop offset="100%" stop-color="#DB2777"/>
+                </linearGradient>
+                <linearGradient id="d1-allow" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0%" stop-color="#10B981"/>
+                  <stop offset="100%" stop-color="#34D399"/>
+                </linearGradient>
+                <linearGradient id="d1-block" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0%" stop-color="#F43F5E"/>
+                  <stop offset="100%" stop-color="#FB7185"/>
+                </linearGradient>
+                <linearGradient id="d1-vault" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0%" stop-color="#D97706"/>
+                  <stop offset="100%" stop-color="#F59E0B"/>
+                </linearGradient>
+              </defs>
+
+              <rect width="1000" height="410" rx="20" fill="url(#d1-bg)"/>
+              <circle cx="140" cy="70" r="130" fill="#10B981" opacity="0.11"/>
+              <circle cx="500" cy="190" r="170" fill="#A855F7" opacity="0.16"/>
+              <circle cx="860" cy="110" r="140" fill="#3B82F6" opacity="0.13"/>
+
+              <!-- Left: Your Office Apps -->
+              <rect x="28" y="34" width="236" height="256" rx="18" fill="#FFFFFF" fill-opacity="0.08" stroke="#818CF8" stroke-opacity="0.45" stroke-width="1.5"/>
+              <text x="146" y="64" text-anchor="middle" fill="#E0E7FF" font-size="14" font-weight="800" letter-spacing="0.06em">YOUR OFFICE APPS</text>
+
+              <rect x="46" y="80" width="200" height="42" rx="11" fill="#10B981"/>
+              <text x="64" y="106" fill="#FFFFFF" font-size="14" font-weight="800">Excel · Spreadsheets</text>
+
+              <rect x="46" y="132" width="200" height="42" rx="11" fill="#2563EB"/>
+              <text x="64" y="158" fill="#FFFFFF" font-size="14" font-weight="800">Word · Documents</text>
+
+              <rect x="46" y="184" width="200" height="42" rx="11" fill="#EA580C"/>
+              <text x="64" y="210" fill="#FFFFFF" font-size="14" font-weight="800">PowerPoint · Slides</text>
+
+              <rect x="46" y="236" width="200" height="42" rx="11" fill="#0284C7"/>
+              <text x="64" y="262" fill="#FFFFFF" font-size="14" font-weight="800">Outlook · Drafts Only</text>
+
+              <!-- Arrow Left -> Center -->
+              <line x1="272" y1="162" x2="356" y2="162" stroke="#A5B4FC" stroke-width="4" stroke-dasharray="8 6"/>
+              <polygon points="366,162 350,153 350,171" fill="#A5B4FC"/>
+              <text x="315" y="148" text-anchor="middle" fill="#C7D2FE" font-size="11.5" font-weight="700">Local pane</text>
+
+              <!-- Center: Network Guard Shield -->
+              <rect x="372" y="48" width="240" height="228" rx="22" fill="url(#d1-shield)" stroke="#F5D0FE" stroke-opacity="0.5" stroke-width="2"/>
+              <text x="492" y="84" text-anchor="middle" fill="#FFFFFF" font-size="16" font-weight="900">RUNTIME</text>
+              <text x="492" y="106" text-anchor="middle" fill="#FFFFFF" font-size="16" font-weight="900">NETWORK GUARD</text>
+              <rect x="394" y="122" width="196" height="32" rx="9" fill="#1E1B4B" fill-opacity="0.45"/>
+              <text x="492" y="143" text-anchor="middle" fill="#FDE68A" font-size="12.5" font-weight="800">🔒 1 Allowed Origin Only</text>
+              <text x="492" y="176" text-anchor="middle" fill="#F5F3FF" font-size="12.5" font-weight="600">• Wraps fetch, XHR &amp; WebSocket</text>
+              <text x="492" y="198" text-anchor="middle" fill="#F5F3FF" font-size="12.5" font-weight="600">• Strict meta CSP policy</text>
+              <text x="492" y="220" text-anchor="middle" fill="#F5F3FF" font-size="12.5" font-weight="600">• Live refusal counter in header</text>
+              <text x="492" y="242" text-anchor="middle" fill="#F5F3FF" font-size="12.5" font-weight="600">• Prompt-injection scanner</text>
+
+              <!-- Top Right: ALLOWED -->
+              <path d="M 616 112 C 660 112, 668 92, 704 92" fill="none" stroke="url(#d1-allow)" stroke-width="5"/>
+              <polygon points="714,92 698,83 698,101" fill="#34D399"/>
+              <rect x="628" y="64" width="76" height="22" rx="11" fill="#065F46"/>
+              <text x="666" y="79" text-anchor="middle" fill="#6EE7B7" font-size="11" font-weight="800">✓ ALLOWED</text>
+
+              <rect x="720" y="34" width="252" height="122" rx="18" fill="#064E3B" stroke="#34D399" stroke-width="2"/>
+              <text x="846" y="64" text-anchor="middle" fill="#A7F3D0" font-size="14" font-weight="900">YOUR CHOSEN AI SERVER</text>
+              <text x="846" y="90" text-anchor="middle" fill="#FFFFFF" font-size="13" font-weight="700">🏠 Localhost: Ollama / LM Studio</text>
+              <text x="846" y="112" text-anchor="middle" fill="#D1FAE5" font-size="12.5">or your own OpenAI-compatible URL</text>
+              <text x="846" y="138" text-anchor="middle" fill="#6EE7B7" font-size="12" font-weight="800">Only /models &amp; /chat/completions</text>
+
+              <!-- Bottom Right: BLOCKED -->
+              <path d="M 616 210 C 660 210, 668 232, 704 232" fill="none" stroke="url(#d1-block)" stroke-width="5" stroke-dasharray="6 5"/>
+              <circle cx="674" cy="222" r="14" fill="#E11D48"/>
+              <text x="674" y="227" text-anchor="middle" fill="#FFFFFF" font-size="15" font-weight="900">✕</text>
+
+              <rect x="720" y="176" width="252" height="114" rx="18" fill="#4C0519" stroke="#FB7185" stroke-width="2"/>
+              <text x="846" y="206" text-anchor="middle" fill="#FECDD3" font-size="14" font-weight="900">BLOCKED BY DEFAULT</text>
+              <text x="846" y="232" text-anchor="middle" fill="#FFE4E6" font-size="12.5">✕ Vendor clouds &amp; sign-in walls</text>
+              <text x="846" y="253" text-anchor="middle" fill="#FFE4E6" font-size="12.5">✕ Analytics, telemetry &amp; ad scripts</text>
+              <text x="846" y="274" text-anchor="middle" fill="#FFE4E6" font-size="12.5">✕ Unexpected origins &amp; image leaks</text>
+
+              <!-- Bottom Strip: Encrypted Vault -->
+              <rect x="28" y="314" width="944" height="68" rx="16" fill="url(#d1-vault)" fill-opacity="0.18" stroke="#F59E0B" stroke-width="1.8"/>
+              <text x="500" y="343" text-anchor="middle" fill="#FDE68A" font-size="14.5" font-weight="900">🔐 ENCRYPTED ON-DEVICE VAULT (BUILT-IN WEB CRYPTO AES-256-GCM)</text>
+              <text x="500" y="366" text-anchor="middle" fill="#FEF3C7" font-size="13">Chat history &amp; edit logs stay encrypted on your device so disk search indexers can't read them · Optional passphrase-locked in-file metadata</text>
+            </svg>
+            <p class="diagram-caption">
+              When paired with a local model like Ollama or LM Studio, your spreadsheets, letters, and emails never leave your home Wi-Fi — not even once.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── Diagram 2: Safe Editing Pipeline ────────────────────────────── -->
+      <section class="section" id="safety">
+        <div class="wrap">
+          <div class="sec-head">
+            <span class="eyebrow emerald">Built For Real Documents</span>
+            <h2>Every change is previewed, classified, and undoable</h2>
+            <p>
+              Letting an AI near a family budget, tax sheet, or work report shouldn't feel scary.
+              <strong>llm-office</strong> shows you what will change <em>before</em> it touches a cell, locks destructive edits behind a confirmation gate, and records an instant reverse plan for every write.
+            </p>
+          </div>
+
+          <div class="diagram-card glow-emerald">
+            <svg class="diagram-svg" viewBox="0 0 1000 370" role="img" aria-label="Four-stage safety pipeline: Read with clickable citations, Review visual diffs with formula warnings, 5-tier Risk and typed DELETE gate with Outlook draft-only lock, and 1-click Undo, Redo and Restore Points.">
+              <defs>
+                <linearGradient id="d2-bg" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#0B132B"/>
+                  <stop offset="100%" stop-color="#1B2A4A"/>
+                </linearGradient>
+                <linearGradient id="d2-s1" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#0D9488"/>
+                  <stop offset="100%" stop-color="#0F766E"/>
+                </linearGradient>
+                <linearGradient id="d2-s2" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#2563EB"/>
+                  <stop offset="100%" stop-color="#1D4ED8"/>
+                </linearGradient>
+                <linearGradient id="d2-s3" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#D97706"/>
+                  <stop offset="100%" stop-color="#DC2626"/>
+                </linearGradient>
+                <linearGradient id="d2-s4" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#7C3AED"/>
+                  <stop offset="100%" stop-color="#A21CAF"/>
+                </linearGradient>
+              </defs>
+
+              <rect width="1000" height="370" rx="20" fill="url(#d2-bg)"/>
+
+              <!-- Stage 1 -->
+              <rect x="24" y="30" width="214" height="218" rx="18" fill="url(#d2-s1)"/>
+              <circle cx="56" cy="64" r="16" fill="#FFFFFF" fill-opacity="0.22"/>
+              <text x="56" y="70" text-anchor="middle" fill="#FFFFFF" font-size="15" font-weight="900">1</text>
+              <text x="82" y="69" fill="#FFFFFF" font-size="16" font-weight="900">READ &amp; CITE</text>
+              <text x="42" y="106" fill="#CCFBF1" font-size="13" font-weight="600">Inspects formulas, text,</text>
+              <text x="42" y="125" fill="#CCFBF1" font-size="13" font-weight="600">slides &amp; open emails.</text>
+              <rect x="42" y="144" width="178" height="34" rx="9" fill="#042F2E" fill-opacity="0.55"/>
+              <text x="131" y="166" text-anchor="middle" fill="#5EEAD4" font-size="12.5" font-weight="800">📍 Clickable [Budget!C12]</text>
+              <text x="42" y="206" fill="#99F6E4" font-size="12">Jump straight to any</text>
+              <text x="42" y="224" fill="#99F6E4" font-size="12">referenced cell or section</text>
+
+              <polygon points="262,139 246,127 246,151" fill="#5EEAD4"/>
+
+              <!-- Stage 2 -->
+              <rect x="270" y="30" width="214" height="218" rx="18" fill="url(#d2-s2)"/>
+              <circle cx="302" cy="64" r="16" fill="#FFFFFF" fill-opacity="0.22"/>
+              <text x="302" y="70" text-anchor="middle" fill="#FFFFFF" font-size="15" font-weight="900">2</text>
+              <text x="328" y="69" fill="#FFFFFF" font-size="16" font-weight="900">VISUAL DIFF</text>
+              <text x="288" y="106" fill="#DBEAFE" font-size="13" font-weight="600">Shows old → new cells</text>
+              <text x="288" y="125" fill="#DBEAFE" font-size="13" font-weight="600">&amp; Word redline diffs.</text>
+              <rect x="288" y="144" width="178" height="34" rx="9" fill="#172554" fill-opacity="0.6"/>
+              <text x="377" y="166" text-anchor="middle" fill="#FDE047" font-size="12" font-weight="800">⚠ Warns on formula loss</text>
+              <text x="288" y="206" fill="#BFDBFE" font-size="12">Cherry-pick checkboxes +</text>
+              <text x="288" y="224" fill="#BFDBFE" font-size="12">stale-edit preflight check</text>
+
+              <polygon points="508,139 492,127 492,151" fill="#93C5FD"/>
+
+              <!-- Stage 3 -->
+              <rect x="516" y="30" width="214" height="218" rx="18" fill="url(#d2-s3)"/>
+              <circle cx="548" cy="64" r="16" fill="#FFFFFF" fill-opacity="0.22"/>
+              <text x="548" y="70" text-anchor="middle" fill="#FFFFFF" font-size="15" font-weight="900">3</text>
+              <text x="574" y="69" fill="#FFFFFF" font-size="16" font-weight="900">RISK &amp; GATE</text>
+              <text x="534" y="106" fill="#FEF3C7" font-size="13" font-weight="600">5 risk levels on all 222</text>
+              <text x="534" y="125" fill="#FEF3C7" font-size="13" font-weight="600">tools + 5-min Auto timer.</text>
+              <rect x="534" y="144" width="178" height="34" rx="9" fill="#450A0A" fill-opacity="0.6"/>
+              <text x="623" y="166" text-anchor="middle" fill="#FCA5A5" font-size="12.5" font-weight="900">🛑 Type DELETE to unlock</text>
+              <text x="534" y="206" fill="#FED7AA" font-size="12">Outlook drafts only —</text>
+              <text x="534" y="224" fill="#FED7AA" font-size="12">never sends an email</text>
+
+              <polygon points="754,139 738,127 738,151" fill="#FDBA74"/>
+
+              <!-- Stage 4 -->
+              <rect x="762" y="30" width="214" height="218" rx="18" fill="url(#d2-s4)"/>
+              <circle cx="794" cy="64" r="16" fill="#FFFFFF" fill-opacity="0.22"/>
+              <text x="794" y="70" text-anchor="middle" fill="#FFFFFF" font-size="15" font-weight="900">4</text>
+              <text x="820" y="69" fill="#FFFFFF" font-size="16" font-weight="900">UNDO &amp; REWIND</text>
+              <text x="780" y="106" fill="#F3E8FF" font-size="13" font-weight="600">Captures the exact inverse</text>
+              <text x="780" y="125" fill="#F3E8FF" font-size="13" font-weight="600">before every edit lands.</text>
+              <rect x="780" y="144" width="178" height="34" rx="9" fill="#2E1065" fill-opacity="0.6"/>
+              <text x="869" y="166" text-anchor="middle" fill="#E9D5FF" font-size="12.5" font-weight="800">↺ Undo · Redo · Checkpoint</text>
+              <text x="780" y="206" fill="#E9D5FF" font-size="12">Rewind document + chat</text>
+              <text x="780" y="224" fill="#E9D5FF" font-size="12">back together in one click</text>
+
+              <!-- Bottom Modes Bar -->
+              <rect x="24" y="274" width="952" height="68" rx="16" fill="#FFFFFF" fill-opacity="0.07" stroke="#64748B" stroke-opacity="0.4"/>
+              <text x="48" y="314" fill="#E2E8F0" font-size="13.5" font-weight="800">4 MODES:</text>
+
+              <rect x="142" y="290" width="180" height="36" rx="10" fill="#10B981"/>
+              <text x="232" y="313" text-anchor="middle" fill="#FFFFFF" font-size="13" font-weight="800">Read · Look, don't touch</text>
+
+              <rect x="336" y="290" width="192" height="36" rx="10" fill="#3B82F6"/>
+              <text x="432" y="313" text-anchor="middle" fill="#FFFFFF" font-size="13" font-weight="800">Review · Approve each diff</text>
+
+              <rect x="542" y="290" width="198" height="36" rx="10" fill="#F59E0B"/>
+              <text x="641" y="313" text-anchor="middle" fill="#1E1B4B" font-size="13" font-weight="800">Append · Safe adds only</text>
+
+              <rect x="754" y="290" width="204" height="36" rx="10" fill="#EC4899"/>
+              <text x="856" y="313" text-anchor="middle" fill="#FFFFFF" font-size="13" font-weight="800">Auto · Timed 5-min sprint</text>
+            </svg>
+            <p class="diagram-caption">
+              Switch between Read, Review, Append, and timed Auto modes at any moment — plus Word's native Track Changes toggle right in the bar.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── Diagram 3: All Four Office Apps Hub ─────────────────────────── -->
+      <section class="section tinted" id="apps">
+        <div class="wrap">
+          <div class="sec-head">
+            <span class="eyebrow orange">Four Apps, One Toolset</span>
+            <h2>222 native Office tools + 31 ready-made playbooks</h2>
+            <p>
+              Instead of pasting snippets back and forth from a browser tab, <strong>llm-office</strong> speaks each Office app's native language — formulas in Excel, Track Changes in Word, layouts in PowerPoint, and safe reply drafts in Outlook.
+            </p>
+          </div>
+
+          <div class="diagram-card glow-orange">
+            <svg class="diagram-svg" viewBox="0 0 1000 420" role="img" aria-label="Hub-and-spoke diagram connecting llm-office to Excel (95 tools), Word (61 tools), PowerPoint (42 tools), and Outlook (16 draft-only tools), plus 31 slash playbooks.">
+              <defs>
+                <linearGradient id="d3-bg" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#111827"/>
+                  <stop offset="100%" stop-color="#1E1B4B"/>
+                </linearGradient>
+                <linearGradient id="d3-hub" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#4F46E5"/>
+                  <stop offset="50%" stop-color="#7C3AED"/>
+                  <stop offset="100%" stop-color="#C026D3"/>
+                </linearGradient>
+              </defs>
+
+              <rect width="1000" height="420" rx="20" fill="url(#d3-bg)"/>
+
+              <!-- Spokes -->
+              <line x1="418" y1="158" x2="310" y2="105" stroke="#10B981" stroke-width="4"/>
+              <line x1="582" y1="158" x2="690" y2="105" stroke="#3B82F6" stroke-width="4"/>
+              <line x1="418" y1="212" x2="310" y2="265" stroke="#F97316" stroke-width="4"/>
+              <line x1="582" y1="212" x2="690" y2="265" stroke="#06B6D4" stroke-width="4"/>
+
+              <!-- Center Hub -->
+              <circle cx="500" cy="185" r="88" fill="url(#d3-hub)" stroke="#F5D0FE" stroke-width="3"/>
+              <text x="500" y="172" text-anchor="middle" fill="#FFFFFF" font-size="20" font-weight="900">llm-office</text>
+              <text x="500" y="196" text-anchor="middle" fill="#E9D5FF" font-size="13" font-weight="700">222 native tools</text>
+              <text x="500" y="216" text-anchor="middle" fill="#FDE68A" font-size="12" font-weight="800">+ 7 smart meta-tools</text>
+
+              <!-- Top Left: Excel -->
+              <rect x="26" y="28" width="318" height="142" rx="18" fill="#064E3B" stroke="#10B981" stroke-width="2.5"/>
+              <rect x="44" y="44" width="112" height="26" rx="8" fill="#10B981"/>
+              <text x="100" y="61" text-anchor="middle" fill="#FFFFFF" font-size="12.5" font-weight="900">EXCEL · 95 TOOLS</text>
+              <text x="44" y="94" fill="#FFFFFF" font-size="14" font-weight="800">Formulas, Budgets &amp; Charts</text>
+              <text x="44" y="116" fill="#A7F3D0" font-size="12.5">• Trace #REF! / #VALUE! errors to root cause</text>
+              <text x="44" y="136" fill="#A7F3D0" font-size="12.5">• PivotTables, slicers, charts &amp; data cleanup</text>
+              <text x="44" y="156" fill="#A7F3D0" font-size="12.5">• Goal seek, conditional format &amp; diff guard</text>
+
+              <!-- Top Right: Word -->
+              <rect x="656" y="28" width="318" height="142" rx="18" fill="#172554" stroke="#3B82F6" stroke-width="2.5"/>
+              <rect x="674" y="44" width="112" height="26" rx="8" fill="#3B82F6"/>
+              <text x="730" y="61" text-anchor="middle" fill="#FFFFFF" font-size="12.5" font-weight="900">WORD · 61 TOOLS</text>
+              <text x="674" y="94" fill="#FFFFFF" font-size="14" font-weight="800">Drafting, Polish &amp; Redlines</text>
+              <text x="674" y="116" fill="#BFDBFE" font-size="12.5">• Native Track Changes &amp; word-by-word diffs</text>
+              <text x="674" y="136" fill="#BFDBFE" font-size="12.5">• Comment threads, footnotes, tables &amp; styles</text>
+              <text x="674" y="156" fill="#BFDBFE" font-size="12.5">• Plain-English rewrite &amp; full document audit</text>
+
+              <!-- Bottom Left: PowerPoint -->
+              <rect x="26" y="196" width="318" height="142" rx="18" fill="#431407" stroke="#F97316" stroke-width="2.5"/>
+              <rect x="44" y="212" width="154" height="26" rx="8" fill="#F97316"/>
+              <text x="121" y="229" text-anchor="middle" fill="#FFFFFF" font-size="12.5" font-weight="900">POWERPOINT · 42 TOOLS</text>
+              <text x="44" y="262" fill="#FFFFFF" font-size="14" font-weight="800">Decks, Diagrams &amp; Notes</text>
+              <text x="44" y="284" fill="#FED7AA" font-size="12.5">• Callout cards, grids, timelines &amp; process flows</text>
+              <text x="44" y="304" fill="#FED7AA" font-size="12.5">• Matches deck theme, layouts &amp; typography</text>
+              <text x="44" y="324" fill="#FED7AA" font-size="12.5">• Speaker notes, rehearsal script &amp; deck audit</text>
+
+              <!-- Bottom Right: Outlook -->
+              <rect x="656" y="196" width="318" height="142" rx="18" fill="#083344" stroke="#06B6D4" stroke-width="2.5"/>
+              <rect x="674" y="212" width="142" height="26" rx="8" fill="#06B6D4"/>
+              <text x="745" y="229" text-anchor="middle" fill="#083344" font-size="12.5" font-weight="900">OUTLOOK · 16 TOOLS</text>
+              <text x="674" y="262" fill="#FFFFFF" font-size="14" font-weight="800">Triage &amp; Safe Drafts Only</text>
+              <text x="674" y="284" fill="#A5F3FC" font-size="12.5">• Summarize threads, invites &amp; attachments</text>
+              <text x="674" y="304" fill="#A5F3FC" font-size="12.5">• Pre-filled reply &amp; calendar meeting drafts</text>
+              <text x="674" y="324" fill="#67E8F9" font-size="12.5" font-weight="800">• Hard rule: never sends an email for you</text>
+
+              <!-- Bottom Playbooks Ribbon -->
+              <rect x="26" y="356" width="948" height="44" rx="12" fill="#312E81" stroke="#A78BFA" stroke-width="1.5"/>
+              <text x="500" y="383" text-anchor="middle" fill="#F5F3FF" font-size="13.5" font-weight="800">⚡ 31 Built-In /Slash Playbooks · Custom User /Commands · @ Document Mentions · Tab Ghost-Text Completion</text>
+            </svg>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── Diagram 4: Local Offline AI vs BYO API ──────────────────────── -->
+      <section class="section" id="models">
+        <div class="wrap">
+          <div class="sec-head">
+            <span class="eyebrow blue">Bring Your Own Model</span>
+            <h2>Free &amp; offline on your laptop, or plug in any API</h2>
+            <p>
+              No forced monthly add-in subscription. Save as many model profiles as you like and switch between a private local model at home and a larger cloud model in one click.
+            </p>
+          </div>
+
+          <div class="diagram-card glow-blue">
+            <svg class="diagram-svg" viewBox="0 0 1000 280" role="img" aria-label="Comparison diagram showing Mode A: Home and Offline on localhost with Ollama, LM Studio or llama.cpp at zero dollars per month, alongside Mode B: Your Own Server or API using vLLM or any OpenAI-compatible endpoint with 1-click profile switching.">
+              <defs>
+                <linearGradient id="d4-left" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#065F46"/>
+                  <stop offset="100%" stop-color="#0D9488"/>
+                </linearGradient>
+                <linearGradient id="d4-right" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0%" stop-color="#4338CA"/>
+                  <stop offset="100%" stop-color="#9333EA"/>
+                </linearGradient>
+              </defs>
+
+              <rect width="1000" height="280" rx="20" fill="#0F172A"/>
+
+              <!-- Left: Home / Offline -->
+              <rect x="28" y="28" width="440" height="224" rx="18" fill="url(#d4-left)"/>
+              <rect x="48" y="46" width="184" height="28" rx="9" fill="#042F2E" fill-opacity="0.55"/>
+              <text x="140" y="65" text-anchor="middle" fill="#6EE7B7" font-size="12.5" font-weight="900">🏠 HOME &amp; OFFLINE</text>
+              <text x="48" y="106" fill="#FFFFFF" font-size="21" font-weight="900">Run AI on your own computer</text>
+              <text x="48" y="136" fill="#D1FAE5" font-size="14">• Works with Ollama, LM Studio, or llama.cpp</text>
+              <text x="48" y="162" fill="#D1FAE5" font-size="14">• $0/month — zero token bills or rate limits</text>
+              <text x="48" y="188" fill="#D1FAE5" font-size="14">• 100% private — works even on an airplane</text>
+              <rect x="48" y="206" width="300" height="28" rx="7" fill="#042F2E" fill-opacity="0.5"/>
+              <text x="60" y="225" fill="#A7F3D0" font-size="12.5" font-family="ui-monospace, Menlo, monospace">http://127.0.0.1:11434/v1</text>
+
+              <!-- Center Switcher Pill -->
+              <circle cx="500" cy="140" r="34" fill="#F59E0B" stroke="#FEF3C7" stroke-width="3"/>
+              <text x="500" y="136" text-anchor="middle" fill="#1E1B4B" font-size="12" font-weight="900">1-CLICK</text>
+              <text x="500" y="152" text-anchor="middle" fill="#1E1B4B" font-size="12" font-weight="900">SWITCH</text>
+
+              <!-- Right: Your Own API -->
+              <rect x="532" y="28" width="440" height="224" rx="18" fill="url(#d4-right)"/>
+              <rect x="552" y="46" width="212" height="28" rx="9" fill="#1E1B4B" fill-opacity="0.55"/>
+              <text x="658" y="65" text-anchor="middle" fill="#DDD6FE" font-size="12.5" font-weight="900">☁️ YOUR OWN SERVER / API</text>
+              <text x="552" y="106" fill="#FFFFFF" font-size="21" font-weight="900">Any OpenAI-compatible URL</text>
+              <text x="552" y="136" fill="#EDE9FE" font-size="14">• Home GPU server, vLLM, or hosted provider</text>
+              <text x="552" y="162" fill="#EDE9FE" font-size="14">• Bearer token, Basic auth, or custom header</text>
+              <text x="552" y="188" fill="#EDE9FE" font-size="14">• Keys stored under 1 localStorage key only</text>
+              <rect x="552" y="206" width="330" height="28" rx="7" fill="#1E1B4B" fill-opacity="0.5"/>
+              <text x="564" y="225" fill="#C4B5FD" font-size="12.5" font-family="ui-monospace, Menlo, monospace">https://your-llm-host.example/v1</text>
+            </svg>
+          </div>
+
+          <div class="grid-4" style="margin-top: 22px;">
+            <div class="tile c-emerald">
+              <span class="tile-badge">🛡️ Private by Design</span>
+              <h3>Nothing phones home</h3>
+              <p>Zero cookies, zero trackers, zero vendor accounts. Every blocked destination is counted live in the top shield.</p>
+            </div>
+            <div class="tile c-violet">
+              <span class="tile-badge">💸 Zero Add-In Tax</span>
+              <h3>No extra subscription</h3>
+              <p>Use free local models or pay only for the API you already have. Share configs across apps with one JSON copy/paste.</p>
+            </div>
+            <div class="tile c-orange">
+              <span class="tile-badge">👁️ Vision &amp; Files</span>
+              <h3>Paste screenshots &amp; CSVs</h3>
+              <p>Drop a CSV, TSV, Markdown, JSON, or screenshot straight into the chat box to build tables and slides fast.</p>
+            </div>
+            <div class="tile c-cyan">
+              <span class="tile-badge">🪶 Pure Static Bundle</span>
+              <h3>Zero dependencies</h3>
+              <p>No installer daemon, no Node runtime needed to use it, and zero third-party npm packages anywhere in the codebase.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── 3-Step Home Install Guide ───────────────────────────────────── -->
+      <section class="section tinted" id="install">
+        <div class="wrap">
+          <div class="sec-head">
+            <span class="eyebrow rose">Quick Setup</span>
+            <h2>Install in 3 easy steps</h2>
+            <p>
+              Works on Microsoft 365 for Mac, Windows, and Office on the Web — no admin server required.
+            </p>
+          </div>
+
+          <div class="grid-3">
+            <div class="tile c-violet">
+              <div class="step-num step-1">1</div>
+              <h3>Grab the manifest file</h3>
+              <p>Download the XML manifest for the apps you use (both point right to this static site's task pane):</p>
+              <div class="dl-row">
+                <a class="dl-chip" href="./manifest.xml" download>⬇ Excel, Word &amp; PowerPoint</a>
+                <a class="dl-chip" href="./manifest-outlook.xml" download>⬇ Outlook</a>
+              </div>
+            </div>
+
+            <div class="tile c-emerald">
+              <div class="step-num step-2">2</div>
+              <h3>Sideload into Office</h3>
+              <p>Load the manifest directly in Office — or run <code>npm run sideload</code> from a local clone:</p>
+              <ul>
+                <li><strong>Office on the Web:</strong> Add-ins → My Add-ins → Upload My Add-in.</li>
+                <li><strong>Mac:</strong> Drop the XML in your Office <code>wef</code> folder (or use our CLI).</li>
+                <li><strong>Windows:</strong> Add a trusted network catalog or use <code>npm run sideload</code>.</li>
+              </ul>
+            </div>
+
+            <div class="tile c-orange">
+              <div class="step-num step-3">3</div>
+              <h3>Pick your AI server</h3>
+              <p>Open the <strong>llm-office</strong> sidebar button on your ribbon and enter your server URL:</p>
+              <ul>
+                <li><strong>Local Ollama:</strong> <code>http://127.0.0.1:11434/v1</code> (auth: None).</li>
+                <li><strong>LM Studio:</strong> <code>http://127.0.0.1:1234/v1</code> (auth: None).</li>
+                <li><strong>Any API:</strong> Enter your HTTPS base URL &amp; key — click <em>List models</em>.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="proof-band">
+            <div class="stat">
+              <span class="stat-val">222</span>
+              <span class="stat-lbl">Native Office tools</span>
+            </div>
+            <div class="stat">
+              <span class="stat-val">0</span>
+              <span class="stat-lbl">Third-party dependencies</span>
+            </div>
+            <div class="stat">
+              <span class="stat-val">100%</span>
+              <span class="stat-lbl">Line, branch &amp; function tests</span>
+            </div>
+            <div class="stat">
+              <span class="stat-val">1</span>
+              <span class="stat-lbl">Allowed AI origin at runtime</span>
+            </div>
+          </div>
+
+          <div class="honest-box">
+            <div>
+              <strong>Honest limits, up front</strong>
+              <p>
+                Because <strong>llm-office</strong> has no cloud backend or account system, each pane sees one open document at a time (use the 1-click <code>→ Word / → PPT / → Email</code> handoff buttons to carry findings across apps), PowerPoint charts are inserted as crisp PNG visuals, and web search only runs if your own model server provides it.
+              </p>
+            </div>
+            <a class="btn btn-primary" href="./taskpane.html">Try the task pane →</a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="wrap footer-inner">
+        <div>
+          <strong>llm-office</strong> · Free, privacy-first Office add-in · No cookies, no analytics, zero tracking.
+        </div>
+        <div class="footer-links">
+          <a href="./taskpane.html">Open task pane</a>
+          <a href="./network-contract.txt">Network contract</a>
+          <a href="./manifest.xml">manifest.xml</a>
+          <a href="./manifest-outlook.xml">manifest-outlook.xml</a>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>

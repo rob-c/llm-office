@@ -138,6 +138,22 @@ def("meta", "changeset_preview", {
   preview: () => "Show the pending changes",
 });
 
+def("meta", "plan", {
+  risk: RISK.READ,
+  description: "State what you are about to do, before doing it. Call this first when the request will change the document.",
+  parameters: {
+    steps: {
+      type: "array",
+      items: { type: "object" },
+      description: "One entry per intended action: { what: string, verb?: string, where?: string, estimate?: string }",
+    },
+    assumptions: { type: "array", items: { type: "string" } },
+    risks: { type: "array", items: { type: "string" } },
+  },
+  required: ["steps"],
+  preview: (a) => `Plan: ${(a.steps ?? []).length} step(s)`,
+});
+
 def("meta", "execute_officejs", {
   risk: RISK.DESTRUCTIVE,
   reversible: false,
@@ -191,7 +207,7 @@ export function toolDefinitions({ supported = [], allowExecuteJs = false } = {})
         description: v.description,
         parameters: {
           type: "object",
-          properties: mutates ? { ...(v.parameters ?? {}), why: WHY } : v.parameters ?? {},
+          properties: mutates ? { ...v.parameters, why: WHY } : v.parameters,
           required: v.required ?? [],
         },
       },

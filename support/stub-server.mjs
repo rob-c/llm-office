@@ -79,6 +79,14 @@ export async function startStub({ models = ["stub-small", "stub-large"], chat = 
       }
 
       if (req.method === "GET" && url.pathname === "/v1/models") {
+        if (typeof models === "function") {
+          const script = models(requests.length);
+          res.statusCode = script.status ?? 200;
+          res.setHeader("content-type", "application/json");
+          for (const [k, v] of Object.entries(script.headers ?? {})) res.setHeader(k, v);
+          res.end(JSON.stringify(script.body ?? { object: "list", data: [] }));
+          return;
+        }
         res.setHeader("content-type", "application/json");
         res.end(JSON.stringify({ object: "list", data: models.map((id) => ({ id, object: "model", owned_by: "stub" })) }));
         return;
@@ -89,6 +97,7 @@ export async function startStub({ models = ["stub-small", "stub-large"], chat = 
         if (script.status) {
           res.statusCode = script.status;
           res.setHeader("content-type", "application/json");
+          for (const [k, v] of Object.entries(script.headers ?? {})) res.setHeader(k, v);
           res.end(JSON.stringify(script.body ?? { error: { message: "refused" } }));
           return;
         }
@@ -98,6 +107,10 @@ export async function startStub({ models = ["stub-small", "stub-large"], chat = 
           return;
         }
         res.setHeader("content-type", "text/event-stream");
+        if (typeof script.stream === "function") {
+          script.stream(res);
+          return;
+        }
         for (const piece of script.frames) res.write(piece);
         res.end();
         return;

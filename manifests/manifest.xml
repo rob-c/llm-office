@@ -7,7 +7,7 @@
   the Office apps on this machine look for a sideloaded add-in.
 
   The template's single parameter is the Pages URL: the address of the folder holding
-  index.html and the five icons, https, ending in a slash. Every attribute below that needs
+  taskpane.html and the five icons, https, ending in a slash. Every attribute below that needs
   it carries the placeholder token, and filling that token is the only change either caller
   makes.
 
@@ -16,7 +16,7 @@
   requires that runtime before any code here runs; naming it in a manifest would be a second
   copy of an address Microsoft moves.
 
-  The task pane is a static page: everything it needs is index.html and the icons beside this
+  The task pane is a static page: everything it needs is taskpane.html and the icons beside this
   file. It talks to the model server you configure inside the pane, and to nothing else.
 -->
 <!-- PLACEHOLDER -->
@@ -33,7 +33,7 @@
   <Description DefaultValue="Chat with any OpenAI-compatible model about this workbook, document or presentation." />
   <IconUrl DefaultValue="__PAGES_URL__icon-32.png" />
   <HighResolutionIconUrl DefaultValue="__PAGES_URL__icon-128.png" />
-  <SupportUrl DefaultValue="__PAGES_URL__index.html" />
+  <SupportUrl DefaultValue="__PAGES_URL__" />
   <!--
     The three hosts this one manifest is for. Office reads the Hosts element to decide where
     the add-in may run; VersionOverrides below gives each of them the same ribbon button.
@@ -50,7 +50,7 @@
     <Host Name="Presentation" />
   </Hosts>
   <DefaultSettings>
-    <SourceLocation DefaultValue="__PAGES_URL__index.html" />
+    <SourceLocation DefaultValue="__PAGES_URL__taskpane.html" />
   </DefaultSettings>
   <Permissions>ReadWriteDocument</Permissions>
 
@@ -166,7 +166,7 @@
         <bt:Image id="Icon.128" DefaultValue="__PAGES_URL__icon-128.png" />
       </bt:Images>
       <bt:Urls>
-        <bt:Url id="Taskpane.Url" DefaultValue="__PAGES_URL__index.html" />
+        <bt:Url id="Taskpane.Url" DefaultValue="__PAGES_URL__taskpane.html" />
       </bt:Urls>
       <bt:ShortStrings>
         <bt:String id="LlmOffice.GroupLabel" DefaultValue="llm-office" />

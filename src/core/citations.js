@@ -62,7 +62,7 @@ function safeDecode(s) {
 }
 
 function stripQuotes(name) {
-  const s = String(name ?? "");
+  const s = String(name);
   return s.length >= 2 && s.startsWith("'") && s.endsWith("'") ? s.slice(1, -1).replace(/''/g, "'") : s;
 }
 

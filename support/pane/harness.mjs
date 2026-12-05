@@ -25,7 +25,13 @@ export { el, textOf, typeInto, setChecked, choose, pressKey, submit, drawnText }
  * @param {object} [o.location] the page's own address
  */
 export function openPage({ settings = null, Office = undefined, location = undefined, storage = new MemoryStorage() } = {}) {
-  if (settings) storage.setItem("llm-office.settings.v1", JSON.stringify(settings));
+  if (settings) {
+    const stored =
+      settings.onboardedAt === undefined && settings.baseUrl && settings.model
+        ? { onboardedAt: "2026-01-01T00:00:00.000Z", ...settings }
+        : settings;
+    storage.setItem("llm-office.settings.v1", JSON.stringify(stored));
+  }
   const installed = installBrowser({ storage, Office, location });
   const app = mountPoint(installed.document);
   return { ...installed, app, storage };

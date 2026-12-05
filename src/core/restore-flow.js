@@ -23,7 +23,13 @@ export async function restoreToPoint({ adapter, journal = [], messages = [], poi
   // `planRestore` speaks in change ids; the journal stores them as `changeId`.
   const appliedEntries = journal
     .filter((entry) => !entry.reverted)
-    .map((entry) => ({ id: entry.changeId, verb: entry.verb, preview: entry.preview, risk: entry.risk, inverse: entry.inverse }));
+    .map((entry) => ({
+      id: entry.changeId,
+      verb: entry.verb,
+      preview: entry.preview,
+      risk: entry.risk,
+      inverse: entry.inverse ? { ...entry.inverse, id: entry.changeId } : null,
+    }));
   const plan = planRestore({ messages, restorePoint: point, applied: appliedEntries, currentVersion: adapter.version?.() ?? null });
 
   // A version difference alone is *not* a reason to refuse: our own later turns move it
@@ -43,7 +49,7 @@ export async function restoreToPoint({ adapter, journal = [], messages = [], poi
     };
   }
   if (!plan.undo.length) {
-    return { ok: true, applied: 0, irreversible: 0, messages: plan.messages, message: "Already at that point." };
+    return { ok: true, applied: 0, irreversible: 0, revertedIds: [], messages: plan.messages, message: "Already at that point." };
   }
 
   const undo = new Changeset({ documentVersion: adapter.version?.() ?? 0 });

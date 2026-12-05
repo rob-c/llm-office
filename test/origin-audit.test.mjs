@@ -20,7 +20,7 @@ const scratch = mkdtempSync(join(tmpdir(), "llm-office-origin-"));
 process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
 const SITE_URL = "https://pane.example/llm/";
 const site = build({ pagesUrl: SITE_URL, outDir: join(scratch, "site") });
-const FILES = ["index.html", "manifest.xml", "manifest-outlook.xml", "network-contract.txt", "icon-16.png", "icon-32.png", "icon-64.png", "icon-80.png", "icon-128.png"];
+const FILES = ["index.html", "taskpane.html", "manifest.xml", "manifest-outlook.xml", "network-contract.txt", "icon-16.png", "icon-32.png", "icon-64.png", "icon-80.png", "icon-128.png"];
 const KEY = "sk-live-7f3a9c2e41";
 const context = { files: FILES, canaries: [KEY, "the merger closes on Friday"] };
 
@@ -76,12 +76,14 @@ test("the self-hosting server serves the build, sets no cookie, and records what
   const running = await startServer({ dir: site.outDir, port: 0, canaries: [KEY] });
   const base = `http://127.0.0.1:${running.port}`;
   try {
-    const page = await fetch(`${base}/index.html?_host_Info=Excel$Mac$16.01$en-US`);
+    const page = await fetch(`${base}/taskpane.html?_host_Info=Excel$Mac$16.01$en-US`);
     assert.equal(page.status, 200);
     assert.equal(Buffer.from(await page.arrayBuffer()).toString("utf8"), readFileSync(site.page, "utf8"), "the bytes of the build, untouched");
     assert.equal(page.headers.get("set-cookie"), null, "the origin never sets a cookie, so none can come back");
     assert.equal(page.headers.get("cache-control"), "no-store");
-    assert.equal((await fetch(`${base}/`)).status, 200, "/ is index.html");
+    const rootRes = await fetch(`${base}/`);
+    assert.equal(rootRes.status, 200, "/ is index.html");
+    assert.equal(await rootRes.text(), readFileSync(site.landing, "utf8"), "/ serves the built landing page");
     assert.equal((await fetch(`${base}/icon-32.png`)).headers.get("content-type"), "image/png");
     assert.equal((await fetch(`${base}/../package.json`)).status, 404, "nothing outside the build is served");
     assert.equal((await fetch(`${base}/nope`)).status, 404);
@@ -167,7 +169,7 @@ test("in a real browser, the downloaded page sends nothing back to its origin", 
   assert.deepEqual(result.probesSent, [], `no attack on the page's own origin got through\n${report}`);
   assert.equal(result.summary.violations, 0, report);
   assert.equal(result.summary.review, 0, report);
-  assert.ok(result.downloads.length >= 1 && result.downloads.every((line) => line === "GET /index.html"), `the origin saw the page download and nothing else\n${report}`);
+  assert.ok(result.downloads.length >= 1 && result.downloads.every((line) => line === "GET /taskpane.html"), `the origin saw the page download and nothing else\n${report}`);
   assert.equal(result.pass, true, report);
 });
 

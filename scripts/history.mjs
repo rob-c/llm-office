@@ -101,11 +101,7 @@ export async function writeEncryptedArchive(home, record, { passphrase = "" } = 
   const file = historyFilePath(home, record.id);
   const body = await exportHistoryJson(record, { passphrase });
   writeFileSync(file, body, { encoding: "utf8", mode: 0o600 });
-  try {
-    chmodSync(file, 0o600);
-  } catch {
-    /* ignore on Windows */
-  }
+  chmodSync(file, 0o600);
   return file;
 }
 

@@ -92,9 +92,9 @@ test("the only unreached source file is the one listed, with its reason", () => 
   assert.deepEqual(unreached, Object.keys(NOT_REACHED).sort());
 });
 
-test("the pane's markup and stylesheet ship as files, not as a build-time string", () => {
+test("the pane's and landing page's markup and stylesheets ship as files, not as build-time strings", () => {
   // Neither is imported by anything, and neither needs to be: they are read by the build.
-  for (const file of ["src/ui/taskpane.html", "src/ui/app.css"]) {
+  for (const file of ["src/ui/taskpane.html", "src/ui/app.css", "src/ui/landing.html", "src/ui/landing.css"]) {
     assert.ok(readFileSync(join(ROOT, file), "utf8").length > 0, file);
   }
 });

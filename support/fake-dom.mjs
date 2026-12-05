@@ -101,7 +101,17 @@ class FakeElement extends FakeNodeBase {
       add: (...names) => names.forEach((name) => this._classes.add(name)),
       remove: (...names) => names.forEach((name) => this._classes.delete(name)),
       contains: (name) => this._classes.has(name),
-      toggle: (name) => (this._classes.has(name) ? (this._classes.delete(name), false) : (this._classes.add(name), true)),
+      toggle: (name, force) => {
+        if (force !== undefined) {
+          if (force) {
+            this._classes.add(name);
+            return true;
+          }
+          this._classes.delete(name);
+          return false;
+        }
+        return this._classes.has(name) ? (this._classes.delete(name), false) : (this._classes.add(name), true);
+      },
       get length() {
         return this._classes.size;
       },
@@ -144,9 +154,12 @@ class FakeElement extends FakeNodeBase {
 
   prepend(...nodes) {
     for (const node of [...nodes].reverse()) {
-      detach(node);
-      node.parentNode = this;
-      this.childNodes.unshift(node);
+      const child = node instanceof FakeNodeBase ? node : new FakeText(node === undefined ? "undefined" : String(node));
+      child._document ??= this._document;
+      child.ownerDocument ??= this.ownerDocument;
+      detach(child);
+      child.parentNode = this;
+      this.childNodes.unshift(child);
     }
   }
 

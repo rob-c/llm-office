@@ -164,7 +164,8 @@ export function createLedger({ files = [], canaries = [], onRecord = null } = {}
     summary() {
       const of = (level) => records.filter((entry) => entry.level === level);
       const violations = of("violation");
-      const firstPage = records.findIndex((entry) => entry.file === "index.html");
+      const isPaneFile = (entry) => entry.file === "index.html" || entry.file === "taskpane.html";
+      const firstPage = records.findIndex(isPaneFile);
       const afterDownload = firstPage < 0 ? [] : records.slice(firstPage + 1);
       return {
         requests: records.length,
@@ -172,7 +173,7 @@ export function createLedger({ files = [], canaries = [], onRecord = null } = {}
         review: of("review").length,
         violations: violations.length,
         canariesWatched: canaries.length,
-        pageLoads: records.filter((entry) => entry.file === "index.html").length,
+        pageLoads: records.filter(isPaneFile).length,
         // "After downloading it": everything that arrived once the page had been fetched and
         // was not itself another plain download of a served file.
         afterDownload: afterDownload.filter((entry) => entry.level !== "ok").length,

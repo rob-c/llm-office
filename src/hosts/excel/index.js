@@ -48,7 +48,7 @@ const CREATED = {
 // The catalogue's summaries ↔ Excel.AggregationFunction.
 const AGGREGATIONS = { sum: "Sum", count: "Count", average: "Average", max: "Max", min: "Min", product: "Product", count_numbers: "CountNumbers" };
 function aggregation(name) {
-  const hit = AGGREGATIONS[String(name ?? "").toLowerCase()];
+  const hit = AGGREGATIONS[String(name).toLowerCase()];
   if (!hit) throw new HostError(CODES.INVALID, `“${name}” is not a way to summarise a pivot value; use one of ${Object.keys(AGGREGATIONS).join(", ")}`);
   return hit;
 }
@@ -484,8 +484,8 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
         const target = address ? parseRange(address) : { start: anchor, end: anchor };
         return { sheet: ws.name, address: formatRange(target), rows: 1, cols: 1 };
       }
-      const rows = Math.max(matrix?.length ?? 1, 1);
-      const cols = Math.max(matrix ? widthOf(matrix) : 1, 1);
+      const rows = Math.max(matrix.length, 1);
+      const cols = Math.max(widthOf(matrix), 1);
       const target = { start: anchor, end: { row: anchor.row + rows - 1, col: anchor.col + cols - 1 } };
       return { sheet: ws.name, address: formatRange(target), rows, cols };
     });
@@ -741,19 +741,21 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
       const used = await usedRangeOf(args.sheet);
       if (!used) return { query: args.query, hits: [] };
       const data = await impl["excel.read_range"]({ sheet: args.sheet, address: used, include_formulas: true });
+      const formulaAt = new Map((data.formulas ?? []).map((f) => [f.cell, f.formula]));
       const hits = [];
       const start = parseRange(used).start;
       for (let r = 0; r < data.values.length && hits.length < max; r++) {
         for (let c = 0; c < data.values[r].length && hits.length < max; c++) {
           const v = data.values[r][c];
-          const f = data.formulas?.[r]?.[c];
+          const cell = formatCell({ row: start.row + r, col: start.col + c });
+          const f = formulaAt.get(cell);
           const matchVal = v != null && String(v).toLowerCase().includes(query);
-          const matchFormula = typeof f === "string" && f.startsWith("=") && f.toLowerCase().includes(query);
+          const matchFormula = typeof f === "string" && f.toLowerCase().includes(query);
           if (matchVal || matchFormula) {
             hits.push({
-              cell: formatCell({ row: start.row + r, col: start.col + c }),
+              cell,
               value: v,
-              ...(typeof f === "string" && f.startsWith("=") ? { formula: f } : {}),
+              ...(f ? { formula: f } : {}),
             });
           }
         }

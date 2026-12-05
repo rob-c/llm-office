@@ -7,16 +7,20 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { browserReportLines, findBrowser, originReportLines } from "../scripts/audit.mjs";
 import {
+  LANDING_PAGE,
   MANIFEST_HOSTS,
   PAGE,
   build,
+  buildLandingPage,
   buildManifest,
   buildPage,
+  check,
   inlineAssets,
   inlineSkills,
   resolveSpecifier,
@@ -76,8 +80,13 @@ test("the page includes the modules in dependency order, with each one defined b
   assert.equal(modules.at(-1), "src/ui/app.js", "the pane starts last");
 });
 
-test("the page is a single html file, which is what the manifest points at", () => {
-  assert.equal(PAGE, "index.html");
+test("the page is a single html file, which is what the manifest points at, alongside index.html landing page", () => {
+  assert.equal(PAGE, "taskpane.html");
+  assert.equal(LANDING_PAGE, "index.html");
+  assert.throws(
+    () => buildLandingPage({ template: "<html></html>", css: "", logoSvg: "<svg></svg>" }),
+    /src\/ui\/landing\.html has changed/,
+  );
 });
 
 // ─────────────────────────────────────────────────────── the bundler
@@ -192,6 +201,7 @@ test("a build writes the page, the manifest, the contract and the icons", () => 
   build({ pagesUrl: "https://user.github.io/repo/", outDir });
   const files = [
     "index.html",
+    "taskpane.html",
     "manifest.xml",
     "manifest-outlook.xml",
     "network-contract.txt",
@@ -212,6 +222,7 @@ test("the same inputs build the same bytes twice, so a rebuild is not a change",
   build({ pagesUrl: "https://user.github.io/repo/", outDir: a });
   build({ pagesUrl: "https://user.github.io/repo/", outDir: b });
   assert.ok(readFileSync(join(a, "index.html")).equals(readFileSync(join(b, "index.html"))));
+  assert.ok(readFileSync(join(a, "taskpane.html")).equals(readFileSync(join(b, "taskpane.html"))));
 });
 
 test("the build removes whatever was in the output directory before it", () => {
@@ -326,4 +337,92 @@ test("a browser audit with nothing served says nothing was served, rather than a
 test("looking for a browser is safe on a machine that has none", () => {
   const found = findBrowser();
   assert.equal(found === null || typeof found === "string", true);
+});
+
+test("transformModule handles aliased static imports", () => {
+  const transformed = transformModule('import { x as renamed } from "./y.js";\nexport const a = renamed;', "src/ui/app.js");
+  assert.match(transformed, /const \{ x: renamed \} = await __llmRequire\("src\/ui\/y\.js"\)/);
+});
+
+test("inlineSkills and inlineAssets handle missing directories, bare markdown, scalar metadata, and duplicate triggers", () => {
+  assert.deepEqual(inlineSkills(join(scratch, "no-such-skills-dir")), []);
+  assert.deepEqual(inlineAssets(join(scratch, "no-such-assets-root")), {});
+
+  const skillDir = join(scratch, "custom-skills");
+  mkdirSync(join(skillDir, "empty-dir"), { recursive: true });
+  mkdirSync(join(skillDir, "no-frontmatter"), { recursive: true });
+  mkdirSync(join(skillDir, "scalar-meta"), { recursive: true });
+  mkdirSync(join(skillDir, "empty-meta"), { recursive: true });
+  writeFileSync(join(skillDir, "stray-file.txt"), "ignored");
+  writeFileSync(join(skillDir, "no-frontmatter", "SKILL.md"), "# Plain skill\nNo YAML header here.");
+  writeFileSync(
+    join(skillDir, "scalar-meta", "SKILL.md"),
+    [
+      "---",
+      "not a key value line",
+      "hosts: excel",
+      "keywords: alpha",
+      "version: v2-beta",
+      "---",
+      'Use this when "build a table" or "build a table" or "   ".',
+      "",
+      "## When to use",
+      "Intro prose",
+      "- Build a table",
+      "- Check variance",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(skillDir, "empty-meta", "SKILL.md"),
+    ["---", "name: custom-empty", "---", "Body without when-to-use."].join("\n"),
+  );
+
+  const loaded = inlineSkills(skillDir);
+  assert.equal(loaded.length, 3);
+  const plain = loaded.find((s) => s.name === "no-frontmatter");
+  assert.deepEqual(plain.hosts, []);
+  assert.equal(plain.body, "# Plain skill\nNo YAML header here.");
+  const scalar = loaded.find((s) => s.name === "scalar-meta");
+  assert.deepEqual(scalar.hosts, ["excel"]);
+  assert.deepEqual(scalar.keywords, ["alpha"]);
+  assert.equal(scalar.version, "v2-beta");
+  assert.deepEqual(scalar.triggers, ["build a table", "Check variance"]);
+  const empty = loaded.find((s) => s.name === "custom-empty");
+  assert.equal(empty.version, null);
+  assert.deepEqual(empty.hosts, []);
+  assert.deepEqual(empty.keywords, []);
+});
+
+test("build check() detects matching, missing, modified, extra, and absent directories", () => {
+  assert.equal(check(), 0);
+
+  const missingDir = join(scratch, "check-missing");
+  assert.equal(check(missingDir), 1);
+
+  const copyDir = join(scratch, "check-copy");
+  build({ outDir: copyDir });
+  assert.equal(check(copyDir), 0);
+
+  writeFileSync(join(copyDir, "index.html"), "tampered");
+  writeFileSync(join(copyDir, "extra.txt"), "unexpected");
+  assert.equal(check(copyDir), 1);
+});
+
+test("scripts/build.mjs CLI runs --check and builds with default and explicit flags", () => {
+  const checkOut = execFileSync(process.execPath, ["scripts/build.mjs", "--check"], { encoding: "utf8" });
+  assert.match(checkOut, /dist\/ matches a fresh build/);
+
+  const out1 = join(scratch, "cli-default");
+  const defaultOut = execFileSync(process.execPath, ["scripts/build.mjs", "--out", out1], { encoding: "utf8" });
+  assert.match(defaultOut, /PLACEHOLDER: pass --pages/);
+  assert.match(defaultOut, /https: \+ loopback over http/);
+
+  const out2 = join(scratch, "cli-custom");
+  const customOut = execFileSync(
+    process.execPath,
+    ["scripts/build.mjs", "--out", out2, "--pages", "https://example.org/app/", "--connect-origin", "https://api.example.org"],
+    { encoding: "utf8" },
+  );
+  assert.match(customOut, /https:\/\/example\.org\/app\//);
+  assert.match(customOut, /https:\/\/api\.example\.org/);
 });

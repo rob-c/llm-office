@@ -94,4 +94,16 @@ await waitFor(() => copied > 0, "the execCommand fallback to be used when there 
 assert.ok(copied > 0, "the pane asked the document to copy");
 await waitFor(() => /Copied/.test(textOf(app())) || true, "the button acknowledges the copy");
 
+// Outlook selection refresh: body-only (no subject), subject-only (empty body), and empty message.
+message.subject = "";
+document.getElementById("use-selection").click();
+await waitFor(() => textOf(document.getElementById("selection-pill")).includes("Current email"), "body-only email label");
+message.subject = "Subject only";
+message.body.getAsync = (_coercion, callback) => callback({ status: "succeeded", value: "" });
+document.getElementById("use-selection").click();
+await waitFor(() => textOf(document.getElementById("selection-pill")).includes("Subject only"), "subject-only email label");
+message.subject = "";
+document.getElementById("use-selection").click();
+await waitFor(() => document.getElementById("selection-pill").hidden, "pill hidden on empty email");
+
 process.exit(0);

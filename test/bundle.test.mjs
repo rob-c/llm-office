@@ -11,7 +11,19 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } 
 import { createHash } from "node:crypto";
 import { join, relative } from "node:path";
 import { tmpdir } from "node:os";
-import { MANIFEST_FILE, OUTLOOK_MANIFEST_FILE, MANIFEST_HOSTS, PAGES_PLACEHOLDER, PAGE, ROOT, build, normalisePagesUrl } from "../scripts/build.mjs";
+import {
+  LANDING_DETECT_SCRIPT,
+  LANDING_PAGE,
+  MANIFEST_FILE,
+  MANIFEST_HOSTS,
+  OUTLOOK_MANIFEST_FILE,
+  PAGE,
+  PAGES_PLACEHOLDER,
+  ROOT,
+  build,
+  landingPolicy,
+  normalisePagesUrl,
+} from "../scripts/build.mjs";
 import { contentSecurityPolicy, OFFICE_JS, OFFICE_JS_ORIGIN } from "../src/core/csp.js";
 import { BUNDLE_ORIGIN, URL_INVENTORY } from "../src/core/contract.js";
 
@@ -20,6 +32,7 @@ process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
 
 const fresh = build({ outDir: join(scratch, "fresh") });
 const page = readFileSync(join(scratch, "fresh", PAGE), "utf8");
+const landing = readFileSync(join(scratch, "fresh", LANDING_PAGE), "utf8");
 const distDir = join(ROOT, "dist");
 
 /** The one inline script, exactly as the browser's hash function sees it. */
@@ -52,10 +65,52 @@ test("the bundle is plain static files: html, xml, png and a text note", () => {
   const files = readdirSync(join(scratch, "fresh"));
   const allowed = /\.(html|xml|png|txt)$/;
   for (const file of files) assert.match(file, allowed, `${file} is not something a static host serves`);
-  assert.ok(files.includes(PAGE));
+  assert.ok(files.includes(LANDING_PAGE), "the bundle carries index.html (landing page)");
+  assert.ok(files.includes(PAGE), "the bundle carries taskpane.html (the pane)");
   assert.ok(files.includes("network-contract.txt"));
   assert.ok(files.includes(MANIFEST_FILE), "the bundle carries manifest.xml");
   for (const size of [16, 32, 80]) assert.ok(statSync(join(scratch, "fresh", `icon-${size}.png`)).size > 0);
+});
+
+test("the public landing page (index.html) makes zero external requests, shows logo & diagrams, and redirects Office requests to taskpane.html", () => {
+  // Zero external scripts (never loads Office.js for casual browser visitors) and zero external stylesheets.
+  const external = [...landing.matchAll(/<script\b[^>]*\bsrc="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(external, [], "landing page must not load any external script");
+  assert.ok(!landing.includes(OFFICE_JS), "landing page must not reference Office.js");
+  assert.ok(!landing.includes('<link rel="stylesheet"'), "landing page inlines its stylesheet");
+  assert.ok(!landing.includes("www.w3.org"), "landing page SVGs carry no xmlns URL");
+
+  // Strict CSP hash-pins the tiny Office detection script and refuses all outbound network calls.
+  const csp = cspOf(landing);
+  const digest = `sha256-${createHash("sha256").update(LANDING_DETECT_SCRIPT, "utf8").digest("base64")}`;
+  assert.equal(csp, landingPolicy({ scriptHash: digest }));
+  assert.ok(!csp.includes("connect-src"), "landing page CSP allows no outbound connections");
+
+  // Content & visual showcase checks.
+  assert.ok(landing.includes('class="hero-name">llm-office</h1>'), "hero puts project name front and centre");
+  assert.ok(landing.includes('id="llm-logo-tile"'), "hero renders the official llm-office logo SVG");
+  assert.equal([...landing.matchAll(/class="diagram-svg"/g)].length, 4, "landing page includes all four colour SVG diagrams");
+  for (const href of ["./taskpane.html", "./manifest.xml", "./manifest-outlook.xml", "./network-contract.txt"]) {
+    assert.ok(landing.includes(`href="${href}"`), `landing page links to ${href}`);
+  }
+
+  // Exercise the Office-vs-browser detector across all 5 runtime environments.
+  const runDetect = ({ external = {}, framed = false, search = "", hash = "" } = {}) => {
+    let redirectedTo = null;
+    const win = {
+      external,
+      location: { search, hash, replace(target) { redirectedTo = target; } },
+    };
+    win.self = win;
+    win.top = framed ? {} : win;
+    new Function("window", LANDING_DETECT_SCRIPT)(win);
+    return redirectedTo;
+  };
+  assert.equal(runDetect(), null, "normal browser stays on landing page");
+  assert.equal(runDetect({ external: { GetContext() {} } }), "./taskpane.html", "desktop Office WebView redirects via GetContext");
+  assert.equal(runDetect({ framed: true }), "./taskpane.html", "Office on the web iframe redirects");
+  assert.equal(runDetect({ search: "?_host_Info=Excel$Mac$16.0" }), "./taskpane.html?_host_Info=Excel$Mac$16.0", "Office _host_Info redirects preserving query");
+  assert.equal(runDetect({ hash: "#in=office" }), "./taskpane.html#in=office", "explicit #office hash redirects preserving hash");
 });
 
 test("the page has one external script (Office.js), one inline script, and no stylesheet link", () => {
@@ -402,7 +457,8 @@ test("the one manifest points at the one Pages URL placeholder, plus Microsoft's
   // The source carries the placeholder; the built copy carries its value and says so.
   assert.ok(source.includes(PAGES_PLACEHOLDER), "the template has the placeholder");
   assert.ok(!xml.includes(PAGES_PLACEHOLDER), "the built copy has no placeholder token left");
-  assert.ok(xml.includes(`${fresh.pagesUrl}index.html`), "the pane is the Pages URL's index.html");
+  assert.ok(xml.includes(`${fresh.pagesUrl}${PAGE}`), "the pane is the Pages URL's taskpane.html");
+  assert.ok(xml.includes(`<SupportUrl DefaultValue="${fresh.pagesUrl}" />`), "SupportUrl opens the public landing page");
   assert.match(xml, /PLACEHOLDER: run the build again with your Pages URL/, "the built copy marks the placeholder as one");
 
   const addresses = urlsIn(xml);

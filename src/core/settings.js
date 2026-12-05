@@ -30,6 +30,12 @@ export const DEFAULTS = Object.freeze({
   toolsEnabled: true,
   /** Let a tool write into the document without asking again. Off unless chosen. */
   allowWrites: false,
+  /** Follow the open document's formatting conventions in the system prompt. */
+  followConventions: true,
+  /** ISO timestamp once the in-pane first-run walkthrough has been completed. */
+  onboardedAt: "",
+  /** Local-only sensitivity label policy (never contacts any service). */
+  labelPolicy: { threshold: "confidential", unknownIsRestricted: false },
   /** Optional saved model-server profiles (stored inside this same single key). */
   profiles: [],
   /** Optional user-defined `/` slash skills synced via settings & ~/.llm-office/config.json. */
@@ -112,6 +118,17 @@ export function normaliseBaseUrl(raw) {
   return value.replace(/\/+$/, "");
 }
 
+const LABEL_THRESHOLDS = ["public", "general", "internal", "confidential", "highly confidential"];
+
+function normaliseLabelPolicy(raw) {
+  const thresholdRaw = String(raw?.threshold ?? DEFAULTS.labelPolicy.threshold).trim().toLowerCase();
+  const threshold = LABEL_THRESHOLDS.includes(thresholdRaw) ? thresholdRaw : DEFAULTS.labelPolicy.threshold;
+  return {
+    threshold,
+    unknownIsRestricted: Boolean(raw?.unknownIsRestricted),
+  };
+}
+
 /** A settings object from anything: unknown keys dropped, strings trimmed, kind checked. */
 export function normalise(settings) {
   const out = { ...DEFAULTS };
@@ -120,6 +137,9 @@ export function normalise(settings) {
   out.authKind = AUTH_KINDS.includes(settings?.authKind) ? settings.authKind : DEFAULTS.authKind;
   out.toolsEnabled = settings?.toolsEnabled === undefined ? DEFAULTS.toolsEnabled : Boolean(settings.toolsEnabled);
   out.allowWrites = Boolean(settings?.allowWrites);
+  out.followConventions = settings?.followConventions === undefined ? DEFAULTS.followConventions : Boolean(settings.followConventions);
+  out.onboardedAt = String(settings?.onboardedAt ?? "").trim();
+  out.labelPolicy = normaliseLabelPolicy(settings?.labelPolicy);
   const seen = new Set();
   const profiles = [];
   if (Array.isArray(settings?.profiles)) {
@@ -384,7 +404,23 @@ export function deleteCustomSkill(settings, idOrCommand) {
 export const CONFIG_SCHEMA = "llm-office.config.v1";
 
 const SECRET_FIELDS = ["apiKey", "password", "headerValue"];
-const KNOWN_IMPORT_KEYS = ["baseUrl", "model", "authKind", "apiKey", "username", "password", "headerName", "headerValue", "toolsEnabled", "allowWrites", "profiles", "customSkills"];
+const KNOWN_IMPORT_KEYS = [
+  "baseUrl",
+  "model",
+  "authKind",
+  "apiKey",
+  "username",
+  "password",
+  "headerName",
+  "headerValue",
+  "toolsEnabled",
+  "allowWrites",
+  "followConventions",
+  "onboardedAt",
+  "labelPolicy",
+  "profiles",
+  "customSkills",
+];
 
 /**
  * Serialise settings into a portable JSON config bundle.

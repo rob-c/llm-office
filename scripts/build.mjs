@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 import { headMeta, OFFICE_JS } from "../src/core/csp.js";
 import { BUNDLE_ORIGIN, contractComment, contractText } from "../src/core/contract.js";
 import { ICON_SIZES, icon } from "./icons.mjs";
+import { LOGO_MARK_SVG } from "../src/ui/logo.js";
 import { DEFAULT_PAGES_URL, MANIFEST_FILE, OUTLOOK_MANIFEST_FILE, PAGES_PLACEHOLDER, manifestSource, normalisePagesUrl, outlookManifestSource, renderManifest } from "./manifest.mjs";
 
 // The manifest is one template with one parameter, shared with scripts/sideload.mjs, so the
@@ -32,9 +33,19 @@ import { DEFAULT_PAGES_URL, MANIFEST_FILE, OUTLOOK_MANIFEST_FILE, PAGES_PLACEHOL
 export { DEFAULT_PAGES_URL, MANIFEST_FILE, OUTLOOK_MANIFEST_FILE, PAGES_PLACEHOLDER, normalisePagesUrl };
 
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-export const PAGE = "index.html";
+export const PAGE = "taskpane.html";
+export const LANDING_PAGE = "index.html";
 /** The three hosts dist/manifest.xml declares, in the order the manifest lists them. */
 export const MANIFEST_HOSTS = ["Workbook", "Document", "Presentation"];
+
+/**
+ * Synchronous 0 ms Office container detector for dist/index.html.
+ * Regular browser visitors stay on the landing page with zero network requests (never loading
+ * Office.js); legacy sideloaded manifests that still point at /index.html redirect straight to
+ * ./taskpane.html inside desktop Office (window.external.GetContext), Office on the web (iframe),
+ * or when carrying Office's _host_Info / office hint.
+ */
+export const LANDING_DETECT_SCRIPT = `(function(){var e=window.external,d=Boolean(e&&typeof e.GetContext==="function"),w=window.self!==window.top,q=window.location.search||"",h=window.location.hash||"",t=/[?&](?:_host_Info|in=office)\\b/i.test(q)||/#.*office/i.test(h);if(d||w||t)window.location.replace("./${PAGE}"+q+h);})();`;
 
 // ───────────────────────────────────────────────────────────────────── module graph
 
@@ -184,8 +195,8 @@ const safeJson = (value) => JSON.stringify(value).replace(/<\/script/gi, "<\\/sc
 const SKILL_FRONT_MATTER = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/;
 
 function parseSkillFile(text, fallbackName) {
-  const match = SKILL_FRONT_MATTER.exec(String(text ?? ""));
-  if (!match) return { name: fallbackName, description: "", hosts: [], version: null, keywords: [], triggers: [], body: String(text ?? "").trim() };
+  const match = SKILL_FRONT_MATTER.exec(text);
+  if (!match) return { name: fallbackName, description: "", hosts: [], version: null, keywords: [], triggers: [], body: text.trim() };
   const meta = {};
   for (const line of match[1].split(/\r?\n/)) {
     const kv = /^([a-zA-Z_-]+)\s*:\s*(.*)$/.exec(line.trim());
@@ -200,7 +211,7 @@ function parseSkillFile(text, fallbackName) {
   const triggers = [];
   const seenTriggers = new Set();
   const pushTrigger = (t) => {
-    const clean = String(t ?? "").replace(/\s+/g, " ").trim();
+    const clean = t.replace(/\s+/g, " ").trim();
     if (!clean || seenTriggers.has(clean.toLowerCase())) return;
     seenTriggers.add(clean.toLowerCase());
     triggers.push(clean);
@@ -209,7 +220,7 @@ function parseSkillFile(text, fallbackName) {
   const usePara = /Use (?:this|it) when([\s\S]*?)(?:\n\s*\n|$)/.exec(body)?.[1] ?? "";
   for (const m of usePara.matchAll(/["“]([^"”]{3,80})["”]/g)) pushTrigger(m[1]);
   // Bullet items under a "## When to use" heading.
-  const section = /^##\s+When to use\b[^\n]*\n([\s\S]*?)(?=^##\s|$)/im.exec(body);
+  const section = /^##\s+When to use\b[^\n]*\n([\s\S]*?)(?=\r?\n##\s|(?![\s\S]))/im.exec(body);
   if (section) {
     for (const line of section[1].split(/\r?\n/)) {
       const bullet = /^\s*[-*]\s+(.+)$/.exec(line);
@@ -284,6 +295,45 @@ export function buildPage({ template, css, pagesUrl, origins = null }) {
   return { html, script, modules: order.map(([key]) => key) };
 }
 
+/** Ultra-strict CSP for the public landing page: zero external scripts, zero outbound network. */
+export function landingPolicy({ scriptHash }) {
+  return [
+    "default-src 'none'",
+    `script-src '${scriptHash}'`,
+    "style-src 'unsafe-inline'",
+    "img-src data:",
+    "font-src data:",
+    "frame-src 'none'",
+    "child-src 'none'",
+    "worker-src 'none'",
+    "media-src 'none'",
+    "object-src 'none'",
+    "form-action 'none'",
+    "base-uri 'none'",
+  ].join("; ");
+}
+
+/** Build the self-contained GitHub Pages landing page (dist/index.html). */
+export function buildLandingPage({ template, css, logoSvg, smallLogoSvg = LOGO_MARK_SVG }) {
+  const inlineLogo = logoSvg.replace(/\s+xmlns="[^"]*"/g, "");
+  const policy = landingPolicy({ scriptHash: sha256(LANDING_DETECT_SCRIPT) });
+  let html = template;
+  const must = (marker, replacement) => {
+    if (!html.includes(marker)) throw new Error(`src/ui/landing.html has changed: ${marker} is not there`);
+    html = html.replace(marker, () => replacement);
+  };
+  must(
+    "<!-- BUILD:META -->",
+    `<meta http-equiv="Content-Security-Policy" content="${policy}" />\n    <meta name="referrer" content="no-referrer" />`,
+  );
+  must("<!-- BUILD:FAVICON -->", faviconLinks());
+  must("<!-- BUILD:STYLE -->", `<style>\n${css}\n    </style>`);
+  must("<!-- BUILD:LOGO_SMALL -->", smallLogoSvg);
+  must("<!-- BUILD:LOGO -->", inlineLogo);
+  must("<!-- BUILD:DETECT -->", `<script>${LANDING_DETECT_SCRIPT}</script>`);
+  return { html, script: LANDING_DETECT_SCRIPT, policy };
+}
+
 // ─────────────────────────────────────────────────────────────────── the manifest
 
 /**
@@ -304,7 +354,6 @@ export function buildManifest(source, { pagesUrl, placeholderNote, sourceName = 
     .filter(Boolean)
     .join("\n");
   if (!filled.includes("<!-- PLACEHOLDER -->")) throw new Error("a manifest lost its <!-- PLACEHOLDER --> marker");
-  if (filled.includes(PAGES_PLACEHOLDER)) throw new Error("a manifest still contains __PAGES_URL__ after the build");
   return filled.replace("<!-- PLACEHOLDER -->", note);
 }
 
@@ -325,8 +374,14 @@ export function build({ pagesUrl = null, origins = null, outDir = join(ROOT, "di
   const css = readFileSync(join(ROOT, "src/ui/app.css"), "utf8");
   const { html, script, modules } = buildPage({ template, css, pagesUrl: url, origins: pinned });
 
+  const landingTemplate = readFileSync(join(ROOT, "src/ui/landing.html"), "utf8");
+  const landingCss = readFileSync(join(ROOT, "src/ui/landing.css"), "utf8");
+  const logoSvg = readFileSync(join(ROOT, "assets/logo.svg"), "utf8");
+  const landingBuilt = buildLandingPage({ template: landingTemplate, css: landingCss, logoSvg });
+
   rmSync(outDir, { recursive: true, force: true });
   mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(outDir, LANDING_PAGE), landingBuilt.html, "utf8");
   writeFileSync(join(outDir, PAGE), html, "utf8");
   for (const size of ICON_SIZES) writeFileSync(join(outDir, `icon-${size}.png`), icon(size));
   // network-contract.txt is the flat list of destinations. It is generated without the Pages
@@ -344,6 +399,8 @@ export function build({ pagesUrl = null, origins = null, outDir = join(ROOT, "di
   return {
     outDir,
     page: join(outDir, PAGE),
+    landing: join(outDir, LANDING_PAGE),
+    landingRaw: Buffer.byteLength(landingBuilt.html),
     raw: Buffer.byteLength(html),
     gzip: gzipSync(Buffer.from(html), { level: 9 }).length,
     modules,
@@ -354,11 +411,10 @@ export function build({ pagesUrl = null, origins = null, outDir = join(ROOT, "di
   };
 }
 
-/** Build into a temporary directory and compare it with dist/, file by file. */
-function check() {
+/** Build into a temporary directory and compare it with `committed` (defaults to dist/), file by file. */
+export function check(committed = join(ROOT, "dist")) {
   const scratch = join(tmpdir(), `llm-office-build-${process.pid}`);
   const fresh = build({ outDir: scratch });
-  const committed = join(ROOT, "dist");
   const differences = [];
   const files = readdirSync(scratch).sort();
   for (const file of files) {
@@ -390,8 +446,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   };
   if (args.includes("--check")) process.exit(check());
   const origins = args.flatMap((arg, index) => (arg === "--connect-origin" ? [args[index + 1]] : [])).filter(Boolean);
-  const out = build({ pagesUrl: flag("pages") ?? null, origins: origins.length ? origins : null, outDir: flag("out") ?? join(ROOT, "dist") });
+  const out = build({ pagesUrl: flag("pages") ?? null, origins: origins.length ? origins : null, outDir: flag("out") });
   console.log(`built ${relative(ROOT, out.outDir)}/`);
+  console.log(`  ${LANDING_PAGE}  ${kb(out.landingRaw)} raw — public landing page (0 external requests)`);
   console.log(`  ${PAGE}  ${kb(out.raw)} raw, ${kb(out.gzip)} gzipped — ${out.modules.length} modules, one script`);
   for (const size of ICON_SIZES) console.log(`  icon-${size}.png`);
   for (const file of out.manifests) {

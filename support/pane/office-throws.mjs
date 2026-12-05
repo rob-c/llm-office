@@ -21,7 +21,10 @@ const page = openPage({ Office, location: { href: "https://pages.example/llm-off
 await startPane(page.document);
 
 const app = () => page.document.getElementById("app");
-assert.equal(app().dataset.view, "settings", "the pane opened anyway");
+assert.equal(app().dataset.view, "welcome", "the pane opened anyway on first run");
+const gear = page.document.querySelectorAll(".topbar-actions .icon-button").find((b) => b.textContent === "⚙");
+gear.click();
+assert.equal(app().dataset.view, "settings", "and Settings is one click away");
 assert.match(app().textContent, /Model server/, "and the settings screen is there to be filled in");
 
 process.exit(0);

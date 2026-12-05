@@ -113,10 +113,10 @@ export function createLlmClient({
   retries = 2,
   sleep = (ms, signal = null) =>
     new Promise((resolve, reject) => {
-      if (signal?.aborted) return reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+      if (signal?.aborted) return reject(signal.reason);
       const onAbort = () => {
         clearTimeout(timer);
-        reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+        reject(signal.reason);
       };
       const timer = setTimeout(() => {
         signal?.removeEventListener?.("abort", onAbort);
@@ -197,17 +197,16 @@ export function createLlmClient({
       } catch (error) {
         if (signal?.aborted) throw error; // the person pressed Stop: never retry that
         last = asUnreachable(error, base);
-        if (attempt === attempts) throw last;
-        await sleep(retryDelay(attempt), signal);
+        if (attempt < attempts) await sleep(retryDelay(attempt), signal);
         continue;
       }
       if (res.ok) return res;
       const detail = await readErrorBody(res);
       last = new LlmError(`The server answered ${res.status}.`, { status: res.status, code: codeForStatus(res.status), detail });
-      if (!RETRYABLE.has(res.status) || attempt === attempts) throw last;
-      await sleep(retryDelay(attempt, res.headers.get("retry-after")), signal);
+      if (!RETRYABLE.has(res.status)) throw last;
+      if (attempt < attempts) await sleep(retryDelay(attempt, res.headers.get("retry-after")), signal);
     }
-    throw last ?? new LlmError("The request failed.", { status: 0, code: "UPSTREAM" });
+    throw last;
   }
 
   return { settings: cfg, listModels, chat, assertOrigin };

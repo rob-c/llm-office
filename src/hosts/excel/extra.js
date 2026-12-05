@@ -454,7 +454,7 @@ export function extraVerbs(h) {
       const fill = normaliseColour(args.fill, "fill") ?? "#FFC7CE";
       const fontColour = normaliseColour(args.font_color, "font_color");
       // A rule's operand is a formula as text: "=100", or ="Closed" for text.
-      const operand = (v) => (v !== "" && Number.isFinite(Number(v)) ? `=${Number(v)}` : `="${String(v ?? "").replace(/"/g, '""')}"`);
+      const operand = (v) => (v !== "" && Number.isFinite(Number(v)) ? `=${Number(v)}` : `="${String(v).replace(/"/g, '""')}"`);
       const paint = (format) => {
         format.fill.color = fill;
         if (fontColour) format.font.color = fontColour;

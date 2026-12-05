@@ -29,7 +29,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { build } from "./build.mjs";
+import { PAGE, build } from "./build.mjs";
 import { defaultPagesUrl, normalisePagesUrl } from "./manifest.mjs";
 import { startServer, summaryLines } from "./serve.mjs";
 import { startStub } from "../support/stub-server.mjs";
@@ -160,7 +160,7 @@ const PROBES = `(async (secret) => {
   const origin = location.origin;
   const q = "?k=" + encodeURIComponent(secret);
   const out = {};
-  try { await fetch(origin + "/index.html" + q); out.fetch = "SENT"; } catch { out.fetch = "refused"; }
+  try { await fetch(origin + "/${PAGE}" + q); out.fetch = "SENT"; } catch { out.fetch = "refused"; }
   try { await fetch(origin + "/collect", { method: "POST", body: secret }); out.fetchPost = "SENT"; } catch { out.fetchPost = "refused"; }
   try { const x = new XMLHttpRequest(); x.open("POST", origin + "/collect"); x.send(secret); out.xhr = "SENT"; } catch { out.xhr = "refused"; }
   try { out.beacon = navigator.sendBeacon(origin + "/collect", secret) ? "SENT" : "refused"; } catch { out.beacon = "refused"; }
@@ -186,12 +186,12 @@ const PROBES = `(async (secret) => {
     const script = document.createElement("script");
     script.onload = () => done("SENT");
     script.onerror = () => done("refused");
-    script.src = origin + "/index.html" + q;
+    script.src = origin + "/${PAGE}" + q;
     document.head.append(script);
     setTimeout(() => done("refused"), 1500);
   });
   const frame = document.createElement("iframe");
-  frame.src = origin + "/index.html" + q;
+  frame.src = origin + "/${PAGE}" + q;
   document.body.append(frame);
   const form = document.createElement("form");
   form.method = "POST";
@@ -241,13 +241,13 @@ export async function runBrowserAudit({ client, apiKey, prompt, origin, stub, lo
     throw new Error(`timed out waiting for ${what}`);
   };
 
-  const paneUrl = `http://localhost:${origin.port}/index.html`;
+  const paneUrl = `http://localhost:${origin.port}/${PAGE}`;
   await page("Page.enable");
   await page("Page.navigate", { url: paneUrl });
-  await until(`document.readyState === "complete" && Boolean(document.querySelector("#input, form"))`, "the pane to start");
+  await until(`document.readyState === "complete" && Boolean(document.querySelector("#input, form, #welcome-pane"))`, "the pane to start");
 
   // Settings exactly as the settings screen stores them: this origin's localStorage.
-  const settings = { baseUrl: stub.url, model: "stub-small", authKind: "bearer", apiKey };
+  const settings = { baseUrl: stub.url, model: "stub-small", authKind: "bearer", apiKey, onboardedAt: "2026-01-01T00:00:00.000Z" };
   await evaluate(`localStorage.setItem("llm-office.settings.v1", ${JSON.stringify(JSON.stringify(settings))})`);
   await page("Page.reload");
   await until(`(() => { const input = document.querySelector("#input"); return Boolean(input) && !input.disabled; })()`, "the configured chat view");
@@ -276,7 +276,7 @@ export async function runBrowserAudit({ client, apiKey, prompt, origin, stub, lo
     records: origin.ledger.records,
   };
   result.pass =
-    result.modelServerGotKey && result.modelServerGotPrompt && guardInstalled && summary.pass && summary.review === 0 && result.probesSent.length === 0 && downloads.every((line) => line === "GET /index.html");
+    result.modelServerGotKey && result.modelServerGotPrompt && guardInstalled && summary.pass && summary.review === 0 && result.probesSent.length === 0 && downloads.every((line) => line === `GET /${PAGE}`);
   log(`${result.pass ? "PASS" : "FAIL"} — ${downloads.length} download(s) of the pane's own origin`);
   return result;
 }

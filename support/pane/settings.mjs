@@ -37,8 +37,10 @@ const buttonSaying = (saying) => {
 const settingsButton = () => document.querySelectorAll(".topbar-actions .icon-button").find((button) => button.textContent === "⚙");
 const shieldButton = () => document.getElementById("app").querySelector(".shield-btn");
 
-// ── it opens on Settings, with the credential fields of the chosen kind only
+// ── first run opens on the welcome walkthrough, and ⚙ opens Settings
 
+assert.equal(view(), "welcome");
+settingsButton().click();
 assert.equal(view(), "settings");
 assert.match(app().textContent, /Kept in this browser's local storage/);
 

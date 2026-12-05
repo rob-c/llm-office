@@ -77,7 +77,7 @@ function refuseIn(cell, kind, url, why = REASONS[kind] ?? REASONS.fetch) {
   // was downloaded from is the one a reader most wants to know was refused.
   if (cell.home && origin === cell.home && cell.home !== cell.origin) cell.homeRefused += 1;
   const entry = { at: nowMs(), kind, url: full, address, why };
-  cell.refusedTotal = (cell.refusedTotal ?? 0) + 1;
+  cell.refusedTotal += 1;
   cell.refusals.push(entry);
   if (cell.refusals.length > 50) cell.refusals.shift();
   return entry;
@@ -234,7 +234,7 @@ export function createNetworkGuard({ origin = "", window: win = null, fetchImpl 
     report: () => ({
       allowed: cell.origin ? [cell.origin] : [],
       contacts: [...cell.contacts.entries()].map(([url, seen]) => ({ url, count: seen.count, first: seen.first, last: seen.last })),
-      refused: cell.refusedTotal ?? cell.refusals.length,
+      refused: cell.refusedTotal,
       refusals: cell.refusals.slice(-20),
       // What went back to where the page came from. Unless the model server is on that very
       // origin (a self-hosted box serving both), `contacted` cannot be anything but zero.

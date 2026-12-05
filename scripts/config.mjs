@@ -68,7 +68,7 @@ export function configFilePath(home = homedir()) {
 }
 
 /** Resolve the origin (scheme://host[:port]) whose LocalStorage holds llm-office settings. */
-export function resolveOrigin({ url = null, home = homedir(), env = process.env } = {}) {
+export function resolveOrigin({ url = null, home = homedir(), env = process.env, local = true } = {}) {
   let raw = url;
   if (!raw) {
     const state = readState(home);
@@ -78,7 +78,7 @@ export function resolveOrigin({ url = null, home = homedir(), env = process.env 
     // defaultPagesUrl answers null when nothing in this checkout, this environment or this git
     // remote names a Pages address — a fresh clone with no homepage is exactly that. Reading
     // `.url` off it turned `config show` on a new machine into "Cannot read properties of null".
-    const discovered = defaultPagesUrl({ env });
+    const discovered = defaultPagesUrl({ env, local });
     if (discovered?.url) raw = discovered.url;
   }
   if (!raw) {
@@ -227,27 +227,24 @@ export function readHostSettings({ home, host, origin }) {
   const dbPath = join(dir, "LocalStorage", "localstorage.sqlite3");
   if (!existsSync(dbPath)) return { status: "absent", settings: null, mtimeMs: 0, dbPath };
 
-  let db;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
-    const row = db.prepare("SELECT value FROM ItemTable WHERE key = ?").get(STORAGE_KEY);
-    if (!row || !row.value) return { status: "absent", settings: null, mtimeMs: 0, dbPath };
-    const text = Buffer.from(row.value).toString("utf16le");
-    const settings = normalise(JSON.parse(text));
-    const walPath = `${dbPath}-wal`;
-    const mtimeMs = Math.max(
-      statSync(dbPath).mtimeMs,
-      existsSync(walPath) ? statSync(walPath).mtimeMs : 0,
-    );
-    return { status: "present", settings, mtimeMs, dbPath };
-  } catch (err) {
-    return { status: "error", error: err?.message ?? String(err), settings: null, mtimeMs: 0, dbPath };
-  } finally {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
-      db?.close();
-    } catch {
-      /* ignore */
+      const row = db.prepare("SELECT value FROM ItemTable WHERE key = ?").get(STORAGE_KEY);
+      if (!row || !row.value) return { status: "absent", settings: null, mtimeMs: 0, dbPath };
+      const text = Buffer.from(row.value).toString("utf16le");
+      const settings = normalise(JSON.parse(text));
+      const walPath = `${dbPath}-wal`;
+      const mtimeMs = Math.max(
+        statSync(dbPath).mtimeMs,
+        existsSync(walPath) ? statSync(walPath).mtimeMs : 0,
+      );
+      return { status: "present", settings, mtimeMs, dbPath };
+    } finally {
+      db.close();
     }
+  } catch (err) {
+    return { status: "error", error: err.message, settings: null, mtimeMs: 0, dbPath };
   }
 }
 
@@ -267,29 +264,22 @@ export function writeHostSettings({ home, host, origin, settings, dryRun = false
   }
   const dir = locateHostOriginDir({ home, host, origin, create: true });
   const dbPath = join(dir, "LocalStorage", "localstorage.sqlite3");
-  let db;
   try {
-    db = new DatabaseSync(dbPath);
-    db.exec("PRAGMA busy_timeout = 3000;");
-    db.exec("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB NOT NULL ON CONFLICT FAIL);");
-    const blob = Buffer.from(JSON.stringify(clean), "utf16le");
-    db.prepare("INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)").run(STORAGE_KEY, blob);
+    const db = new DatabaseSync(dbPath);
     try {
+      db.exec("PRAGMA busy_timeout = 3000;");
+      db.exec("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB NOT NULL ON CONFLICT FAIL);");
+      const blob = Buffer.from(JSON.stringify(clean), "utf16le");
+      db.prepare("INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)").run(STORAGE_KEY, blob);
       db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-    } catch {
-      /* non-WAL database: nothing to checkpoint */
+      return { status: "synced", dbPath };
+    } finally {
+      db.close();
     }
-    return { status: "synced", dbPath };
   } catch (err) {
-    const msg = err?.message ?? String(err);
+    const msg = err.message;
     if (/locked|busy/i.test(msg)) return { status: "locked", error: msg, dbPath };
     return { status: "error", error: msg, dbPath };
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      /* ignore */
-    }
   }
 }
 
@@ -299,25 +289,18 @@ export function deleteHostSettings({ home, host, origin, dryRun = false }) {
   if (existing.status === "missing-container") return { status: "missing-container", dbPath: null };
   if (existing.status !== "present") return { status: "absent", dbPath: existing.dbPath };
   if (dryRun) return { status: "would-clear", dbPath: existing.dbPath };
-  let db;
   try {
-    db = new DatabaseSync(existing.dbPath);
-    db.exec("PRAGMA busy_timeout = 3000;");
-    db.prepare("DELETE FROM ItemTable WHERE key = ?").run(STORAGE_KEY);
+    const db = new DatabaseSync(existing.dbPath);
     try {
+      db.exec("PRAGMA busy_timeout = 3000;");
+      db.prepare("DELETE FROM ItemTable WHERE key = ?").run(STORAGE_KEY);
       db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-    } catch {
-      /* ignore */
+      return { status: "cleared", dbPath: existing.dbPath };
+    } finally {
+      db.close();
     }
-    return { status: "cleared", dbPath: existing.dbPath };
   } catch (err) {
-    return { status: "error", error: err?.message ?? String(err), dbPath: existing.dbPath };
-  } finally {
-    try {
-      db?.close();
-    } catch {
-      /* ignore */
-    }
+    return { status: "error", error: err.message, dbPath: existing.dbPath };
   }
 }
 
@@ -336,11 +319,7 @@ export function writeUnifiedConfig(home = homedir(), settings, { dryRun = false 
   const dir = join(home, STATE_DIR);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(file, exportConfig(clean, { includeSecrets: true }), { encoding: "utf8", mode: 0o600 });
-  try {
-    chmodSync(file, 0o600);
-  } catch {
-    /* Windows ignores POSIX chmod */
-  }
+  chmodSync(file, 0o600);
   return { path: file, settings: clean, written: true };
 }
 

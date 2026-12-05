@@ -196,3 +196,45 @@ test("rasterizing what is not a chart, or without a canvas to draw on, says so",
   await assert.rejects(() => rasterize(null), /rasterize expects a valid chartSpec object/);
   delete globalThis.document;
 });
+
+test("chart SVG and canvas cover zero/negative/single-slice pie, flat values, negative bar, nullish spec, and missing 2D context", async (t) => {
+  const { chartSpec, chartSvg, rasterize } = await import("../src/hosts/powerpoint/chart.js");
+  const { installBrowser } = await import("../support/fake-dom.mjs");
+
+  // SVG: pie with zero/negative slice (skipped) and flat values (max === min)
+  const pieZero = chartSpec({ chart_type: "pie", categories: ["Zero", "Pos"], series: [{ name: "S", values: [0, 10] }] });
+  assert.match(chartSvg(pieZero), /<svg/);
+  const flatSvg = chartSpec({ chart_type: "line", categories: ["a", "b"], series: [{ name: "S", values: [5, 5] }], title: null });
+  assert.match(chartSvg({ ...flatSvg, title: null, categories: [null, "b"] }), /<svg/);
+
+  // chartSpec nullish series / series.values
+  assert.throws(() => chartSpec({ categories: ["a"], series: null }), /at least one series/i);
+  assert.throws(() => chartSpec({ categories: ["a"], series: [{}] }), /values|numbers/i);
+
+  const { document } = installBrowser();
+  globalThis.document = document;
+  t.after(() => {
+    delete globalThis.document;
+  });
+
+  // Canvas: look object with omitted width/height, pie with single positive slice (full circle sweep >= 2π) and zero slice
+  assert.ok((await rasterize(pieZero, {})).length > 0);
+  // Canvas: flat values (max === min) and negative horizontal bar
+  assert.ok((await rasterize(flatSvg)).length > 0);
+  const negBar = chartSpec({ chart_type: "bar", categories: ["Loss", "Gain"], series: [{ name: "Net", values: [-4, 8] }] });
+  assert.ok((await rasterize(negBar)).length > 0);
+
+  // Canvas: pie with zero total / missing values throws; non-pie with empty series values throws
+  await assert.rejects(() => rasterize({ ...pieZero, series: [{ name: "Z", values: [0, 0] }] }), /at least one value above zero/);
+  await assert.rejects(() => rasterize({ ...pieZero, series: [{ name: "Z" }] }), /at least one value above zero/);
+  await assert.rejects(() => rasterize({ ...flatSvg, series: [{ name: "Empty" }] }), /contains no values/);
+
+  // Canvas: getContext("2d") returning null throws
+  const origCreate = document.createElement.bind(document);
+  document.createElement = (tag) => {
+    const node = origCreate(tag);
+    if (tag === "canvas") node.getContext = () => null;
+    return node;
+  };
+  await assert.rejects(() => rasterize(flatSvg), /canvas 2D context is unavailable/);
+});

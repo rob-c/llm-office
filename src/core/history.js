@@ -26,8 +26,7 @@ const MAX_IDB_RECORD_BYTES = 800_000;
 
 // ─────────────────────────────────────────────────────────────────── encoding
 
-function bytesToBase64(bytes) {
-  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+function bytesToBase64(arr) {
   let bin = "";
   const chunk = 0x8000;
   for (let i = 0; i < arr.length; i += chunk) {
@@ -224,7 +223,7 @@ function stripLargeImages(value) {
 }
 
 function clipText(text, max) {
-  const s = String(text ?? "");
+  const s = String(text);
   return s.length <= max ? s : `${s.slice(0, max - 1)}…`;
 }
 
@@ -387,7 +386,7 @@ export function formatChangelogMarkdown(record) {
   }
   lines.push("## Changelog", "");
   for (const item of r.journal) {
-    const stamp = item.at ? String(item.at).replace("T", " ").slice(0, 19) : "";
+    const stamp = String(item.at).replace("T", " ").slice(0, 19);
     const status = item.reverted ? " ~~(reverted)~~" : "";
     lines.push(`- \`${stamp}\` **${item.verb}** — ${item.preview}${status}`);
   }

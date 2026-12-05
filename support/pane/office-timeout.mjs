@@ -12,7 +12,10 @@ import { openPage, startPane } from "./harness.mjs";
 const common = createCommonDocument({ text: "words" });
 const Office = { ...common.Office, onReady: () => undefined };
 
-const page = openPage({ Office, settings: { baseUrl: "https://llm.example/v1", model: "", authKind: "none" } });
+const page = openPage({
+  Office,
+  settings: { baseUrl: "https://llm.example/v1", model: "", authKind: "none", onboardedAt: "2026-01-01T00:00:00.000Z" },
+});
 
 // The five-second wait is shortened rather than sat through: only a 5000 ms timer is affected,
 // so every other timer in this scenario keeps its real delay.

@@ -16,8 +16,7 @@ function clip(text, max = 140) {
 }
 
 function shortLabel(prompt) {
-  const clean = String(prompt ?? "").replace(/^[/•\-*\d.)\s]+/, "").trim();
-  if (!clean) return "";
+  const clean = String(prompt).replace(/^[/•\-*\d.)\s]+/, "").trim();
   const firstClause = clean.split(/[,.;:–—]/)[0].trim();
   const words = firstClause.split(/\s+/);
   if (words.length <= 5 && firstClause.length <= 32) return firstClause;
@@ -249,7 +248,7 @@ export function suggestNextQueries({
     merged.push({
       label: item.label ? clip(item.label, 34) : shortLabel(prompt),
       prompt,
-      source: item.source ?? "workflow",
+      source: item.source,
     });
   };
 

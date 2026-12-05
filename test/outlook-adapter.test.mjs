@@ -541,3 +541,213 @@ test("every Outlook verb in the catalogue has its own handler in the adapter", a
   assert.ok(verbs.length >= 15, `${verbs.length} verbs`);
   for (const verb of verbs) assert.equal(typeof adapter.__impl[verb], "function", verb);
 });
+
+test("Outlook adapter covers appointment snapshots/drafts, meeting details, asyncResult errors, inverses, facts, mentionables, navigate, and withLock", async () => {
+  // No item + no userEmail: capabilities, selection, snapshot fallback, captureInverse catch
+  const { adapter: emptyAdapter } = adapterFor(null, { userProfile: null });
+  const emptyCaps = await emptyAdapter.capabilities();
+  assert.equal(emptyCaps.kind, "outlook");
+  assert.equal(await emptyAdapter.selection(), null);
+  assert.equal(await emptyAdapter.captureInverse({ verb: "outlook.set_subject", args: {} }), null);
+  assert.match((await emptyAdapter.snapshot()).text, /no open item/);
+
+  // asyncResult: error with message, error without message, synchronous throw, status 0
+  const errEmail = readEmail({
+    body: {
+      getAsync: (t, cb) => cb({ status: "failed", error: { message: "mailbox busy" } }),
+    },
+  });
+  await assert.rejects(() => run(adapterFor(errEmail).adapter, "outlook.read_message"), /mailbox busy/);
+  const errNoMsg = readEmail({
+    body: { getAsync: (t, cb) => cb({ status: "failed", error: {} }) },
+  });
+  await assert.rejects(() => run(adapterFor(errNoMsg).adapter, "outlook.read_message"), /Outlook API call failed/);
+  const syncThrow = readEmail({
+    body: { getAsync: () => { throw new Error("sync boom"); } },
+  });
+  await assert.rejects(() => run(adapterFor(syncThrow).adapter, "outlook.read_message"), /sync boom/);
+  const statusZero = readEmail({
+    itemType: undefined,
+    subject: null,
+    from: {},
+    to: "not-array",
+    cc: [{}],
+    conversationId: undefined,
+    attachments: "not-array",
+    body: { getAsync: (t, cb) => cb({ status: 0, value: null }) },
+  });
+  const zeroAdapter = adapterFor(statusZero).adapter;
+  const zeroMsg = await run(zeroAdapter, "outlook.read_message", { max_chars: 0 });
+  assert.equal(zeroMsg.subject, "");
+  assert.equal(zeroMsg.body, "");
+  assert.equal(zeroMsg.conversation_id, null);
+  assert.equal((await run(zeroAdapter, "outlook.snapshot")).from.email, "");
+  assert.match((await zeroAdapter.selection()).label, /\(no subject\)/);
+
+  // Message with from: null
+  const noFrom = adapterFor(readEmail({ from: null })).adapter;
+  assert.equal((await run(noFrom, "outlook.snapshot")).from, null);
+  assert.equal((await run(noFrom, "outlook.read_message")).from, null);
+
+  // Appointment read & snapshot (with and without organizer, empty organizer, compose appointment)
+  const readAppt = {
+    itemType: "appointment",
+    subject: "Standup",
+    organizer: {},
+    requiredAttendees: [{ displayName: "A", emailAddress: "a@example.com" }],
+    start: "2026-04-01T09:00:00Z",
+    end: null,
+    location: null,
+    body: { getAsync: (t, cb) => cb({ status: "succeeded", value: "Sync" }) },
+  };
+  const readApptAdapter = adapterFor(readAppt).adapter;
+  const apptSnap = await run(readApptAdapter, "outlook.snapshot");
+  assert.equal(apptSnap.itemType, "appointment");
+  assert.equal(apptSnap.organizer.name, "");
+  assert.equal((await run(readApptAdapter, "outlook.read_appointment")).organizer.email, "");
+
+  const noOrgAppt = adapterFor({ ...readAppt, organizer: null }).adapter;
+  assert.equal((await run(noOrgAppt, "outlook.snapshot")).organizer, null);
+  assert.equal((await run(noOrgAppt, "outlook.read_appointment")).organizer, null);
+
+  // Compose appointment: read_draft, set_meeting_details (start, end, location, invalid dates), add_recipients, draft_audit, captureInverse
+  const composeAppt = {
+    itemType: "appointment",
+    subject: composeField(null),
+    body: composeField("A".repeat(10)),
+    requiredAttendees: composeField([]),
+    optionalAttendees: composeField([]),
+    start: composeField("2026-04-01T10:00:00Z"),
+    end: composeField(""),
+    location: composeField(null),
+    getAttachmentsAsync: (cb) => cb({ status: "succeeded", value: null }),
+  };
+  const { adapter: apptComposeAdapter } = adapterFor(composeAppt, { userProfile: { emailAddress: "no-at-sign" } });
+  const draftAppt = await run(apptComposeAdapter, "outlook.read_draft");
+  assert.equal(draftAppt.itemType, "appointment");
+  assert.equal(draftAppt.subject, "");
+  assert.equal(draftAppt.end, null);
+  assert.equal(draftAppt.location, "");
+
+  await assert.rejects(() => run(apptComposeAdapter, "outlook.set_meeting_details", { start: "not-a-date" }), /invalid start date/);
+  await assert.rejects(() => run(apptComposeAdapter, "outlook.set_meeting_details", { end: "not-a-date" }), /invalid end date/);
+  const updatedMeeting = await run(apptComposeAdapter, "outlook.set_meeting_details", {
+    start: "2026-04-02T10:00:00Z",
+    end: "2026-04-02T11:00:00Z",
+    location: "Conf B",
+  });
+  assert.deepEqual(updatedMeeting.updated, ["start", "end", "location"]);
+
+  // captureInverse for set_meeting_details (with fields and with empty args)
+  const invMeeting = await apptComposeAdapter.captureInverse({
+    verb: "outlook.set_meeting_details",
+    args: { start: "2026-04-03T10:00:00Z", end: "2026-04-03T11:00:00Z", location: "New" },
+  });
+  assert.equal(invMeeting.verb, "outlook.set_meeting_details");
+  assert.equal(await apptComposeAdapter.captureInverse({ verb: "outlook.set_meeting_details", args: {} }), null);
+
+  // add_recipients on compose appointment with strings, objects, empty email, missing email, non-objects
+  const recRes = await run(apptComposeAdapter, "outlook.add_recipients", {
+    to: ["a@ext.com", { email: "b@ext.com", name: "Bee" }, { emailAddress: "c@ext.com" }, { email: "" }, {}, 123],
+    cc: [{ email: "d@ext.com", displayName: "Dee" }],
+  });
+  assert.equal(recRes.added_primary, 3);
+  assert.equal(recRes.added_secondary, 1);
+
+  // draft_audit on appointment (long subject >100, ownDomain empty) and with null userProfile
+  await run(apptComposeAdapter, "outlook.set_subject", { subject: "S".repeat(110) });
+  const auditAppt = await run(apptComposeAdapter, "outlook.draft_audit");
+  assert.ok(auditAppt.issues.some((i) => i.kind === "long_subject"));
+  const noProfAudit = await run(adapterFor(readEmail(), { userProfile: null }).adapter, "outlook.draft_audit");
+  assert.deepEqual(noProfAudit.external_recipients, []);
+
+  // Attachments edge cases: missing fields, lookup by id, binary with empty contentType, bad base64, null content
+  const weirdAtts = [
+    { id: "x1" },
+    { id: "x2", name: "bad.txt", contentType: "text/plain" },
+    { id: "x3", name: "empty.txt", contentType: "text/plain" },
+  ];
+  const attAdapter = adapterFor(
+    readEmail({
+      attachments: weirdAtts,
+      getAttachmentContentAsync: (id, cb) => {
+        if (id === "x2") return cb({ status: "succeeded", value: { format: "base64", content: "!!!not-base64!!!" } });
+        return cb({ status: "succeeded", value: null });
+      },
+    }),
+  ).adapter;
+  const listed = await run(attAdapter, "outlook.list_attachments");
+  assert.equal(listed.attachments[0].name, "");
+  assert.equal(listed.attachments[0].size, 0);
+  await assert.rejects(() => run(attAdapter, "outlook.read_attachment", { id: "missing-id" }), /no attachment matching/);
+  await assert.rejects(() => run(attAdapter, "outlook.read_attachment", { id: "x1" }), /binary/);
+  assert.equal((await run(attAdapter, "outlook.read_attachment", { id: "x2" })).content, "!!!not-base64!!!");
+  assert.equal((await run(attAdapter, "outlook.read_attachment", { id: "x3" })).content, "");
+
+  // Categories edge cases: null result from getAsync, set_categories unsupported, empty add/remove
+  const nullCatsAdapter = adapterFor(
+    readEmail({
+      categories: {
+        getAsync: (cb) => cb({ status: "succeeded", value: null }),
+        addAsync: (l, cb) => cb({ status: "succeeded" }),
+        removeAsync: (l, cb) => cb({ status: "succeeded" }),
+      },
+    }),
+  ).adapter;
+  assert.deepEqual(await run(nullCatsAdapter, "outlook.get_categories"), { categories: [] });
+  assert.deepEqual(await run(nullCatsAdapter, "outlook.set_categories", {}), { ok: true, added: [], removed: [] });
+  await assert.rejects(() => run(adapterFor(readEmail()).adapter, "outlook.set_categories", { add: ["X"] }), /requires Mailbox 1\.8/);
+
+  // open_reply_draft missing body + create_meeting_draft missing API / defaults / optional_attendees
+  await assert.rejects(() => run(adapterFor(readEmail()).adapter, "outlook.open_reply_draft", {}), /body is required/);
+  await assert.rejects(
+    () => run(adapterFor(composeEmail(), { displayNewAppointmentForm: undefined }).adapter, "outlook.create_meeting_draft", { subject: "S" }),
+    /not available on this Outlook build/,
+  );
+  const { adapter: meetDefAdapter, Office: meetDefOffice } = adapterFor(composeEmail());
+  const meetDef = await run(meetDefAdapter, "outlook.create_meeting_draft", {
+    subject: "Quick Sync",
+    optional_attendees: ["opt@example.com"],
+  });
+  assert.equal(meetDef.ok, true);
+  assert.deepEqual(meetDefOffice.appointment.optionalAttendees, ["opt@example.com"]);
+
+  // set_subject empty, set_body html/prepend/unsupported, insert_at_cursor html/empty, add_recipients read-mode & missing addAsync
+  const compose = composeEmail();
+  const { adapter: compAdapter } = adapterFor(compose);
+  assert.equal((await run(compAdapter, "outlook.set_subject", {})).subject, "");
+  assert.equal((await run(compAdapter, "outlook.set_body", { html: true, mode: "prepend" })).mode, "prepend");
+  assert.equal((await run(compAdapter, "outlook.insert_at_cursor", { html: true })).chars, 0);
+  await assert.rejects(() => run(adapterFor(readEmail()).adapter, "outlook.add_recipients", { to: ["a@b.com"] }), /compose mode/);
+
+  const noSetBody = composeEmail({ body: { getAsync: (t, cb) => cb({ status: "succeeded", value: "" }) }, to: {}, cc: {} });
+  const { adapter: noSetBodyAdapter } = adapterFor(noSetBody);
+  await assert.rejects(() => run(noSetBodyAdapter, "outlook.set_body", { body: "x" }), /body\.setAsync is unavailable/);
+  assert.equal((await run(noSetBodyAdapter, "outlook.add_recipients", { to: ["a@b.com"], cc: ["c@d.com"] })).ok, true);
+
+  // captureInverse for set_body (text & html & null), set_categories (with & without args), and unsupported verb
+  const invBodyText = await compAdapter.captureInverse({ verb: "outlook.set_body", args: {} });
+  assert.equal(invBodyText.args.html, false);
+  const invBodyHtml = await compAdapter.captureInverse({ verb: "outlook.set_body", args: { html: true } });
+  assert.equal(invBodyHtml.args.html, true);
+  const nullBodyComp = adapterFor(composeEmail({ body: composeField(null) })).adapter;
+  assert.equal((await nullBodyComp.captureInverse({ verb: "outlook.set_body", args: {} })).args.body, "");
+  assert.deepEqual(
+    await compAdapter.captureInverse({ verb: "outlook.set_categories", args: { add: ["A"], remove: ["B"] } }),
+    { verb: "outlook.set_categories", args: { add: ["B"], remove: ["A"] } },
+  );
+  assert.deepEqual(
+    await compAdapter.captureInverse({ verb: "outlook.set_categories", args: {} }),
+    { verb: "outlook.set_categories", args: { add: [], remove: [] } },
+  );
+  assert.equal(await compAdapter.captureInverse({ verb: "outlook.read_message" }), null);
+
+  // facts, mentionables, navigate, withLock (including rejection recovery)
+  const { adapter: utilAdapter } = adapterFor(readEmail());
+  assert.equal((await utilAdapter.facts()).subject, "Budget review");
+  assert.equal((await utilAdapter.mentionables()).attachments.length, 3);
+  assert.equal(await utilAdapter.navigate(), undefined);
+  assert.equal(await utilAdapter.withLock(async () => 42), 42);
+  await assert.rejects(() => utilAdapter.withLock(async () => { throw new Error("lock fail"); }), /lock fail/);
+  assert.equal(await utilAdapter.withLock(async () => "recovered"), "recovered");
+});

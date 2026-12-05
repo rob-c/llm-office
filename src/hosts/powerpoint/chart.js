@@ -11,7 +11,7 @@ export const CHART_TYPES = ["column", "bar", "line", "pie"];
 // Used when the deck's own accent colours cannot be read.
 export const DEFAULT_PALETTE = ["#2F6FDE", "#E8833A", "#3BA272", "#C94F7C", "#8B6FD6", "#D6A82F"];
 
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const round = (n) => Math.round(n * 100) / 100;
 const short = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s));
 
@@ -131,7 +131,7 @@ export function chartSvg(spec, { width = 640, height = 360, palette = DEFAULT_PA
     w: Math.max(40, width - 32 - labelW),
     h: Math.max(40, height - top - legendH - (horizontal ? 34 : 44)),
   };
-  const scale = (v) => (v - min) / (max - min || 1);
+  const scale = (v) => (v - min) / (max - min);
   const muted = "#8894A3";
 
   for (const t of ticks) {
@@ -305,7 +305,7 @@ export async function rasterize(specOrSvg, widthOrLook = 640, height = 360, scal
     w: Math.max(40, width - 32 - labelW),
     h: Math.max(40, h - top - legendH - (horizontal ? 34 : 44)),
   };
-  const scaleV = (v) => (v - min) / (max - min || 1);
+  const scaleV = (v) => (v - min) / (max - min);
   const muted = "#8894A3";
 
   ctx.font = `400 11px ${fontFace}`;

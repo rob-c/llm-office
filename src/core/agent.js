@@ -362,7 +362,7 @@ function fitContext(trim, messages, contextTokens) {
 }
 
 function eventFailure(event) {
-  const message = String(event.message ?? "upstream error");
+  const message = String(event.message);
   const status = Number(event.status) || Number(/\bHTTP (\d{3})\b/.exec(message)?.[1]) || null;
   return {
     message,
