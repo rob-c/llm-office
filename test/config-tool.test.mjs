@@ -305,7 +305,7 @@ test("show --show-secrets prints the credential, which is why it is not the defa
 test("show --json is the machine-readable form of the same answer", () => {
   const home = freshHome();
   writeUnifiedConfig(home, { baseUrl: "https://llm.example/v1", model: "m" });
-  const parsed = JSON.parse(run(["show", "--home", home, "--json"]).out);
+  const parsed = JSON.parse(run(["show", "--home", home, "--platform", "darwin", "--json"]).out);
   assert.deepEqual(Object.keys(parsed).sort(), ["config", "configFile", "hosts", "origin"]);
   assert.equal(parsed.configFile, configFilePath(home));
   assert.equal(parsed.config.model, "m");
@@ -377,13 +377,13 @@ test("an unknown host in a host list is refused, naming the ones that exist", ()
 });
 
 test("a pull from an app with no saved settings says which app and why", () => {
-  const { code, err } = run(["pull", "--home", freshHome(), "--from", "excel"]);
+  const { code, err } = run(["pull", "--home", freshHome(), "--platform", "darwin", "--from", "excel"]);
   assert.equal(code, 1);
   assert.match(err, /Excel has no saved llm-office settings/);
 });
 
 test("a pull naming an app that does not exist is refused", () => {
-  const { code, err } = run(["pull", "--home", freshHome(), "--from", "teams"]);
+  const { code, err } = run(["pull", "--home", freshHome(), "--platform", "darwin", "--from", "teams"]);
   assert.equal(code, 1);
   assert.match(err, /unknown host “teams”/);
 });
