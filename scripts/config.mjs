@@ -75,7 +75,14 @@ export function resolveOrigin({ url = null, home = homedir(), env = process.env 
     if (state?.pagesUrl) raw = state.pagesUrl;
   }
   if (!raw) {
-    raw = defaultPagesUrl({ env }).url;
+    // defaultPagesUrl answers null when nothing in this checkout, this environment or this git
+    // remote names a Pages address — a fresh clone with no homepage is exactly that. Reading
+    // `.url` off it turned `config show` on a new machine into "Cannot read properties of null".
+    const discovered = defaultPagesUrl({ env });
+    if (discovered?.url) raw = discovered.url;
+  }
+  if (!raw) {
+    throw new Error("no Pages URL could be discovered: pass --url, set LLM_OFFICE_PAGES_URL, or run `npm run config -- pull` first");
   }
   const normalised = normalisePagesUrl(raw);
   return new URL(normalised).origin;
@@ -508,12 +515,22 @@ export function main(argv, { out = process.stdout, err = process.stderr, env = p
   const home = args.home ? resolve(args.home) : homedir();
   const platform = args.platform || process.platform;
   let hosts;
-  let origin;
+  let origin = null;
+  // `show` and `path` answer questions about this machine, so an address it cannot discover is
+  // a line of the answer rather than a reason to fail: the config file is still where it is.
+  let originProblem = null;
   try {
     hosts = selectHosts(args.hosts);
-    origin = resolveOrigin({ url: args.url, home, env });
   } catch (e) {
     return fail(e.message);
+  }
+  try {
+    origin = resolveOrigin({ url: args.url, home, env });
+  } catch (e) {
+    // A machine that cannot name a Pages address can still say where its config file is, so
+    // `show` and `path` answer with the question mark; anything that writes stops here.
+    if (args.command !== "show" && args.command !== "path") return fail(e.message);
+    originProblem = e.message;
   }
 
   const file = configFilePath(home);
@@ -525,7 +542,7 @@ export function main(argv, { out = process.stdout, err = process.stderr, env = p
     } catch (e) {
       return fail(`cannot read ${file}: ${e.message}`);
     }
-    const hostStates = platform === "darwin"
+    const hostStates = platform === "darwin" && origin
       ? hosts.map((host) => {
           const read = readHostSettings({ home, host, origin });
           let sync = read.status;
@@ -543,7 +560,7 @@ export function main(argv, { out = process.stdout, err = process.stderr, env = p
     }
 
     say(`Unified config: ${file}`);
-    say(`Origin:         ${origin}`);
+    say(`Origin:         ${origin ?? `(unknown — ${originProblem})`}`);
     if (!unified) {
       say("Config:         (not created yet — run `npm run config -- pull` or `npm run config -- sync`)");
     } else {
