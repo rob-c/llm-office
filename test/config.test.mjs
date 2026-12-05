@@ -170,12 +170,12 @@ test("CLI pull, export, import, dry-run, and clear operate cleanly across all th
   );
   // Remove unified config so `sync` auto-pulls from Excel and fans out to Word & PowerPoint
   rmSync(configFilePath(home));
-  assert.equal(readHostSettings({ home, host: HOSTS[1], origin: ORIGIN }).status, "empty");
+  assert.equal(readHostSettings({ home, host: HOSTS[1], origin: ORIGIN }).status, "absent");
 
   const dry = runCli(["sync", "--home", home, "--platform", "darwin", "--url", PAGES_URL, "--dry-run"]);
   assert.equal(dry.code, 0);
   assert.equal(existsSync(configFilePath(home)), false, "--dry-run must not write config.json");
-  assert.equal(readHostSettings({ home, host: HOSTS[1], origin: ORIGIN }).status, "empty", "--dry-run must not touch Word");
+  assert.equal(readHostSettings({ home, host: HOSTS[1], origin: ORIGIN }).status, "absent", "--dry-run must not touch Word");
 
   const synced = runCli(["sync", "--home", home, "--platform", "darwin", "--url", PAGES_URL]);
   assert.equal(synced.code, 0, synced.err || synced.out);
@@ -189,7 +189,7 @@ test("CLI pull, export, import, dry-run, and clear operate cleanly across all th
   assert.equal(runCli(["clear", "--home", home, "--platform", "darwin", "--url", PAGES_URL]).code, 0);
   assert.equal(existsSync(configFilePath(home)), false);
   for (const host of HOSTS) {
-    assert.equal(readHostSettings({ home, host, origin: ORIGIN }).status, "empty");
+    assert.equal(readHostSettings({ home, host, origin: ORIGIN }).status, "absent");
   }
 
   const imp = runCli(["import", exportPath, "--home", home, "--platform", "darwin", "--url", PAGES_URL, "--sync"]);

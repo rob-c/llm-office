@@ -135,6 +135,8 @@ test("undoing back to the newest change has nothing to do", () => {
 test("one change that cannot be inverted refuses the whole plan", () => {
   const plan = planUndo({ journal: [entry("c1"), entry("c2", { inverse: null })], kind: "all" });
   assert.equal(plan.ok, false);
+  assert.deepEqual(plan.entries, []);
+  assert.equal(plan.considered.length, 2);
   assert.equal(plan.blocked.length, 1);
   assert.deepEqual(plan.inverseChanges, []);
 });

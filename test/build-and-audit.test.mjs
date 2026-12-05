@@ -130,6 +130,13 @@ test("a star export is pulled in and spread into this module's exports", () => {
   assert.match(transformed, /__llmExport\(\{ \.\.\.__llmStar0 \}\)/);
 });
 
+test("F9: a named re-export is pulled in and forwarded cleanly rather than mangled", () => {
+  const transformed = transformModule('export { a, b as c } from "./x.js";', "src/core/y.js");
+  assert.equal(/\bfrom\b/.test(transformed), false, "no raw from clause survives");
+  assert.match(transformed, /const __llmRe0 = await __llmRequire\("src\/core\/x\.js"\)/);
+  assert.match(transformed, /__llmExport\(\{ a: __llmRe0\.a, c: __llmRe0\.b \}\)/);
+});
+
 // ─────────────────────────────────────────────────────── what is inlined
 
 test("the bundled skills are the ones on disk, with their bodies", () => {

@@ -13,8 +13,8 @@ import { RISK } from "../src/core/verbs.js";
 
 const TYPES = ["string", "integer", "number", "boolean", "array", "object"];
 
-/** Parameters that declare no type. One is known; the test below keeps the list honest. */
-const UNTYPED = new Set(["excel.conditional_format.value"]);
+/** Parameters that declare no type. Every parameter now declares a type. */
+const UNTYPED = new Set();
 
 const definitions = toolDefinitions({ allowExecuteJs: true });
 const byName = new Map(definitions.map((d) => [d.function.name, d]));

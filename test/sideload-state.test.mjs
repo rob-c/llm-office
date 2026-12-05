@@ -151,6 +151,11 @@ test("the remembered URL from the last install is used when none is given", () =
   assert.deepEqual(resolveSource({ args: {}, state }), { raw: "https://remembered.example/", how: "remembered from the last install" });
 });
 
+test("F11: resolveSource tolerates a null state or omitted args without throwing", () => {
+  assert.equal(resolveSource({ args: {}, state: null }), null);
+  assert.equal(resolveSource(), null);
+});
+
 test("--self-hosted means this machine's own server, and says so", () => {
   const found = resolveSource({ args: { selfHosted: true }, state: readState(freshHome()) });
   assert.equal(found.raw, "https://localhost:8443/");

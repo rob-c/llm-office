@@ -158,7 +158,7 @@ test("a container that exists but holds no settings for this origin says so plai
   const home = freshHome();
   locateHostOriginDir({ home, host: EXCEL, origin: "https://example.com", create: true });
   const read = readHostSettings({ home, host: EXCEL, origin: "https://other.example" });
-  assert.equal(["absent", "empty"].includes(read.status), true, `status was ${read.status}`);
+  assert.equal(read.status, "absent");
   assert.equal(read.settings, null);
 });
 
