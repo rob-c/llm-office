@@ -47,7 +47,11 @@ is_streaming() {
   if printf '%s\n' "$text" | grep -qE '^\[Run it\]$'; then
     return 1
   fi
-  if printf '%s\n' "$text" | grep -qE '^\[Stop\]$|^Thinking…|^Step [0-9]+|^Applying…'; then
+  if printf '%s\n' "$text" | grep -qE '^\[Stop\]$|^\[Send\] \(disabled\)$|^Thinking…|^Model is thinking…|^Step [0-9]+|^Applying…'; then
+    return 0
+  fi
+  # Guard against partial AX reads mid-repaint: an idle pane always exposes [Send].
+  if ! printf '%s\n' "$text" | grep -qE '^\[Send\]$'; then
     return 0
   fi
   return 1
@@ -150,18 +154,28 @@ case "$cmd" in
       echo "already-open"
       exit 0
     fi
-    # Try fast AX poke on the ribbon first, then AppleScript Home tab + ribbon
+    # Try fast AX poke on the ribbon first, then AppleScript Home tab, then Home -> Add-ins popover
     if "$AX_BIN" poke "$app" "llm-office" "$win" >/dev/null 2>&1; then
       echo "opened-via-ax"
+    elif osascript "$AS_SCRIPT" open "$app" "$win" >/dev/null 2>&1; then
+      echo "opened-via-ribbon"
     else
-      if ! osascript "$AS_SCRIPT" open "$app" "$win" >/dev/null 2>&1; then
-        # Ribbon might be collapsed; expand once and retry
-        osascript "$AS_SCRIPT" expand "$app" >/dev/null 2>&1 || true
-        sleep 0.6
-        if ! "$AX_BIN" poke "$app" "llm-office" "$win" >/dev/null 2>&1; then
-          osascript "$AS_SCRIPT" open "$app" "$win"
+      # Sideloaded add-in may not be pinned to Home yet after an Office restart: open via Home -> Add-ins popover
+      osascript "$AS_SCRIPT" open-addins "$app" "$win" >/dev/null
+      coords=""
+      for _ in $(seq 1 12); do
+        if coords="$("$AX_BIN" locate "$app" "llm-office" "$win" 2>/dev/null)" && [[ -n "$coords" ]]; then
+          break
         fi
+        sleep 0.4
+      done
+      if [[ -z "$coords" ]]; then
+        echo "error: llm-office not found in Add-ins popover for $app" >&2
+        exit 1
       fi
+      # shellcheck disable=SC2086
+      osascript -l JavaScript "$CLICK_JXA" $coords >/dev/null
+      echo "opened-via-addins"
     fi
     # Wait up to 15s for AXWebArea to appear and render text
     for _ in $(seq 1 30); do

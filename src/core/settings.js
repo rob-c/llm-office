@@ -16,7 +16,7 @@ export const STORAGE_KEY = "llm-office.settings.v1";
 /** How a request proves who is asking. `none` is for servers with auth switched off. */
 export const AUTH_KINDS = ["bearer", "basic", "header", "none"];
 /** Whether the configured model can see images & document captures. */
-export const VISION_MODES = ["auto", "on", "off"];
+export const VISION_MODES = ["on", "auto", "off"];
 
 /** A settings object with nothing in it. Never a default server: there isn't one. */
 export const DEFAULTS = Object.freeze({
@@ -34,8 +34,8 @@ export const DEFAULTS = Object.freeze({
   allowWrites: false,
   /** Follow the open document's formatting conventions in the system prompt. */
   followConventions: true,
-  /** Whether the configured model can see images: auto (from /models metadata, off if unknown), on, or off. */
-  visionMode: "auto",
+  /** Whether the configured model can see images: on (default), auto (only when /models advertises it), or off. */
+  visionMode: "on",
   /** ISO timestamp once the in-pane first-run walkthrough has been completed. */
   onboardedAt: "",
   /** Local-only sensitivity label policy (never contacts any service). */

@@ -28,6 +28,8 @@ on run argv
     return my expandRibbon(appName)
   else if cmd is "open" then
     return my openPane(appName, arg3)
+  else if cmd is "open-addins" then
+    return my openAddinsPopover(appName, arg3)
   else if cmd is "close" then
     return my closePane(appName, arg3)
   else
@@ -152,13 +154,20 @@ on openPane(appName, winName)
         end repeat
       end if
       delay 0.2
-      -- Switch to Home ribbon tab first so the llm-office button is visible
+      -- Ensure Home ribbon tab is selected and expanded (never click Home if already selected & expanded, which collapses the ribbon on macOS Office!)
       set w to front window
+      set needHome to not (exists scroll area 1 of tab group 1 of w)
       try
         repeat with rb in (every radio button of tab group 1 of w)
           if (title of rb is "Home") or (description of rb is "Home") then
-            click rb
-            delay 0.25
+            set isSel to false
+            try
+              set isSel to ((value of rb) is 1)
+            end try
+            if needHome or (not isSel) then
+              click rb
+              delay 0.35
+            end if
             exit repeat
           end if
         end repeat
@@ -190,6 +199,56 @@ on openPane(appName, winName)
     end tell
   end tell
 end openPane
+
+on openAddinsPopover(appName, winName)
+  tell application appName to activate
+  delay 0.25
+  tell application "System Events"
+    tell process appName
+      if (count of windows) is 0 then error "no window open in " & appName
+      set w to front window
+      if winName is not "" then
+        repeat with cand in windows
+          if name of cand contains winName then
+            perform action "AXRaise" of cand
+            set w to cand
+            exit repeat
+          end if
+        end repeat
+      end if
+      delay 0.2
+      set needHome to not (exists scroll area 1 of tab group 1 of w)
+      try
+        repeat with rb in (every radio button of tab group 1 of w)
+          if (title of rb is "Home") or (description of rb is "Home") then
+            set isSel to false
+            try
+              set isSel to ((value of rb) is 1)
+            end try
+            if needHome or (not isSel) then
+              click rb
+              delay 0.35
+            end if
+            exit repeat
+          end if
+        end repeat
+      end try
+      repeat with g in (every group of scroll area 1 of tab group 1 of w)
+        repeat with b in (every button of g)
+          set t to ""
+          try
+            set t to (title of b as text)
+          end try
+          if t starts with "Add" then
+            click b
+            return "clicked Add-ins"
+          end if
+        end repeat
+      end repeat
+      error "Add-ins button not found on Home tab in " & appName
+    end tell
+  end tell
+end openAddinsPopover
 
 on closePane(appName, winName)
   tell application appName to activate

@@ -16,11 +16,13 @@ function clip(text, max = 140) {
 }
 
 const TRAILING_STOP = new Set([
-  "a", "about", "an", "and", "as", "at", "between", "by", "comparing", "containing",
-  "for", "from", "highlighting", "in", "including", "into", "its", "matching",
-  "my", "of", "on", "or", "our", "showing", "that", "the", "their",
-  "these", "this", "those", "to", "using", "via", "when", "where", "which",
-  "with", "without", "your",
+  "a", "about", "additional", "all", "an", "and", "another", "any", "as", "at",
+  "between", "both", "by", "comparing", "containing", "current", "each", "every",
+  "existing", "for", "from", "further", "highlighting", "in", "including", "into",
+  "its", "matching", "more", "multiple", "my", "new", "of", "on", "or", "other",
+  "our", "pending", "remaining", "selected", "several", "showing", "some", "specific",
+  "that", "the", "their", "these", "this", "those", "to", "updated", "using", "via",
+  "when", "where", "which", "with", "without", "your",
 ]);
 
 const TRAILING_INFINITIVE = new Set([
@@ -93,10 +95,19 @@ export function parseNextSteps(text) {
     }
   }
   if (!items.length) {
-    items = inner
-      .split(/\r?\n/)
-      .map((line) => line.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, "").replace(/^["'`]|["'`]$/g, "").trim())
-      .filter(Boolean);
+    const quoted = inner.startsWith("[") ? [...inner.matchAll(/"((?:[^"\\]|\\.)+)"/g)].map((m) => m[1]) : [];
+    items = quoted.length
+      ? quoted
+      : inner
+          .split(/\r?\n/)
+          .map((line) =>
+            line
+              .replace(/^\s*\[?\s*(?:[-*•]|\d+[.)])?\s*/, "")
+              .replace(/\s*,?\s*\]?\s*$/, "")
+              .replace(/^["'`]+|["'`]+$/g, "")
+              .trim(),
+          )
+          .filter(Boolean);
   }
   const suggestions = [];
   const seen = new Set();

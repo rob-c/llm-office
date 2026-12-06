@@ -7,7 +7,7 @@
     <!-- The policy is written here by scripts/build.mjs, first in the head, before
          anything that could make a request. It is a meta element because GitHub Pages
          sends no CSP header and a static file cannot. -->
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-nU82+0cKyjgqFkjE0Hz8Ze+WWClm/wFq70903kPSAZs=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-yqri1EEchuXk6dkD+5l5/F+d4clZ5MTJKAQZSWO3VTk=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
   <meta name="referrer" content="no-referrer" />
   <meta http-equiv="X-DNS-Prefetch-Control" content="off" />
     <!--
@@ -2650,8 +2650,8 @@ async function fitImage({
   return { ...acceptCapture({ base64: clean, mime, width, height, label }), resized: false };
 }
 
-/** Resolve effective vision capability from Settings (`auto` | `on` | `off`) and server model info. */
-function resolveVision({ visionMode = "auto", modelInfo = null } = {}) {
+/** Resolve effective vision capability from Settings (`on` | `auto` | `off`) and server model info. */
+function resolveVision({ visionMode = "on", modelInfo = null } = {}) {
   if (visionMode === "on") return true;
   if (visionMode === "off") return false;
   return canSee(modelInfo);
@@ -4787,7 +4787,7 @@ const STORAGE_KEY = "llm-office.settings.v1";
 /** How a request proves who is asking. `none` is for servers with auth switched off. */
 const AUTH_KINDS = ["bearer", "basic", "header", "none"];
 /** Whether the configured model can see images & document captures. */
-const VISION_MODES = ["auto", "on", "off"];
+const VISION_MODES = ["on", "auto", "off"];
 
 /** A settings object with nothing in it. Never a default server: there isn't one. */
 const DEFAULTS = Object.freeze({
@@ -4805,8 +4805,8 @@ const DEFAULTS = Object.freeze({
   allowWrites: false,
   /** Follow the open document's formatting conventions in the system prompt. */
   followConventions: true,
-  /** Whether the configured model can see images: auto (from /models metadata, off if unknown), on, or off. */
-  visionMode: "auto",
+  /** Whether the configured model can see images: on (default), auto (only when /models advertises it), or off. */
+  visionMode: "on",
   /** ISO timestamp once the in-pane first-run walkthrough has been completed. */
   onboardedAt: "",
   /** Local-only sensitivity label policy (never contacts any service). */
@@ -8073,11 +8073,13 @@ function clip(text, max = 140) {
 }
 
 const TRAILING_STOP = new Set([
-  "a", "about", "an", "and", "as", "at", "between", "by", "comparing", "containing",
-  "for", "from", "highlighting", "in", "including", "into", "its", "matching",
-  "my", "of", "on", "or", "our", "showing", "that", "the", "their",
-  "these", "this", "those", "to", "using", "via", "when", "where", "which",
-  "with", "without", "your",
+  "a", "about", "additional", "all", "an", "and", "another", "any", "as", "at",
+  "between", "both", "by", "comparing", "containing", "current", "each", "every",
+  "existing", "for", "from", "further", "highlighting", "in", "including", "into",
+  "its", "matching", "more", "multiple", "my", "new", "of", "on", "or", "other",
+  "our", "pending", "remaining", "selected", "several", "showing", "some", "specific",
+  "that", "the", "their", "these", "this", "those", "to", "updated", "using", "via",
+  "when", "where", "which", "with", "without", "your",
 ]);
 
 const TRAILING_INFINITIVE = new Set([
@@ -8150,10 +8152,19 @@ function parseNextSteps(text) {
     }
   }
   if (!items.length) {
-    items = inner
-      .split(/\r?\n/)
-      .map((line) => line.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, "").replace(/^["'`]|["'`]$/g, "").trim())
-      .filter(Boolean);
+    const quoted = inner.startsWith("[") ? [...inner.matchAll(/"((?:[^"\\]|\\.)+)"/g)].map((m) => m[1]) : [];
+    items = quoted.length
+      ? quoted
+      : inner
+          .split(/\r?\n/)
+          .map((line) =>
+            line
+              .replace(/^\s*\[?\s*(?:[-*•]|\d+[.)])?\s*/, "")
+              .replace(/\s*,?\s*\]?\s*$/, "")
+              .replace(/^["'`]+|["'`]+$/g, "")
+              .trim(),
+          )
+          .filter(Boolean);
   }
   const suggestions = [];
   const seen = new Set();
@@ -22009,8 +22020,8 @@ const AUTH_LABELS = {
 };
 
 const VISION_LABELS = {
-  auto: "Auto (from server /models metadata; off if unknown)",
-  on: "Enabled (model can see images & document captures)",
+  on: "Enabled (default — model can see images & document captures)",
+  auto: "Auto (only when server /models metadata advertises vision)",
   off: "Disabled (text-only; never send images)",
 };
 
@@ -23576,7 +23587,7 @@ function settingsView() {
         },
         ...VISION_MODES.map((m) => h("option", { value: m, selected: draft.visionMode === m }, VISION_LABELS[m])),
       ),
-      h("span", { class: "field-hint" }, "Controls excel.capture_range, ppt.capture_slide, and pasted images. Auto enables vision only when /models advertises it."),
+      h("span", { class: "field-hint" }, "Controls excel.capture_range, ppt.capture_slide, and pasted images. Enabled by default; switch to Disabled for text-only models."),
     ),
     h(
       "div",

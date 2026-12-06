@@ -72,10 +72,16 @@ test("long labels never end on a dangling preposition or article", () => {
   assert.ok(suggestions[2].label.length <= 32, suggestions[2].label);
 
   const more = parseNextSteps(
-    'x <next_steps>["Build a chart showing departmental profit across regions", "Unprotect Q1_Archive to make further edits to the sheet"]</next_steps>',
+    'x <next_steps>["Build a chart showing departmental profit across regions", "Unprotect Q1_Archive to make further edits to the sheet", "Review and apply the pending changes to the document"]</next_steps>',
   ).suggestions;
   assert.equal(more[0].label, "Build a chart");
   assert.equal(more[1].label, "Unprotect Q1_Archive");
+  assert.equal(more[2].label, "Review and apply");
+
+  const brokenJsonQuoted = parseNextSteps('x <next_steps>["Apply the pending overwrite", "Audit formulas"</next_steps>').suggestions;
+  assert.deepEqual(brokenJsonQuoted.map((s) => s.prompt), ["Apply the pending overwrite", "Audit formulas"]);
+  const brokenJsonUnclosed = parseNextSteps('x <next_steps>["Apply the pending overwrite</next_steps>').suggestions;
+  assert.deepEqual(brokenJsonUnclosed.map((s) => s.prompt), ["Apply the pending overwrite"]);
 });
 
 test("a short label is kept whole when it fits", () => {

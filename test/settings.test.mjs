@@ -287,7 +287,7 @@ test("followConventions, onboardedAt, and labelPolicy normalise cleanly and surv
   assert.deepEqual(custom.labelPolicy, { threshold: "highly confidential", unknownIsRestricted: true });
 
   const fallback = normalise({ visionMode: "invalid", labelPolicy: { threshold: "unknown-tier" } });
-  assert.equal(fallback.visionMode, "auto");
+  assert.equal(fallback.visionMode, "on");
   assert.deepEqual(fallback.labelPolicy, { threshold: "confidential", unknownIsRestricted: false });
 
   const roundTrip = importConfig(exportConfig(custom));

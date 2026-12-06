@@ -136,8 +136,8 @@ export async function fitImage({
   return { ...acceptCapture({ base64: clean, mime, width, height, label }), resized: false };
 }
 
-/** Resolve effective vision capability from Settings (`auto` | `on` | `off`) and server model info. */
-export function resolveVision({ visionMode = "auto", modelInfo = null } = {}) {
+/** Resolve effective vision capability from Settings (`on` | `auto` | `off`) and server model info. */
+export function resolveVision({ visionMode = "on", modelInfo = null } = {}) {
   if (visionMode === "on") return true;
   if (visionMode === "off") return false;
   return canSee(modelInfo);

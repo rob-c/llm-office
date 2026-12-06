@@ -321,7 +321,7 @@ test("resolveVision honours on, off, and auto with server metadata", () => {
   assert.equal(resolveVision({ visionMode: "auto", modelInfo: { vision: true } }), true);
   assert.equal(resolveVision({ visionMode: "auto", modelInfo: { vision: false } }), false);
   assert.equal(resolveVision({ visionMode: "auto", modelInfo: null }), false);
-  assert.equal(resolveVision(), false);
+  assert.equal(resolveVision(), true);
 });
 
 test("fitImage and canvasResize downscale oversized images locally and reject unrecoverable ones", async () => {

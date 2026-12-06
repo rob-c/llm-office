@@ -219,20 +219,15 @@ export function inspectPowerPoint(windowName = "") {
         const rawShapes = sl.shapes();
         for (let j = 0; j < rawShapes.length; j++) {
           const sh = rawShapes[j];
-          let text = "";
-          try {
-            if (sh.hasTextFrame()) text = String(sh.textFrame.textRange.content()).trim();
-          } catch (e) {}
-          shapes.push({
-            index: j,
-            name: String(sh.name()),
-            type: String(sh.shapeType()),
-            left: Math.round(Number(sh.leftPosition())),
-            top: Math.round(Number(sh.top())),
-            width: Math.round(Number(sh.width())),
-            height: Math.round(Number(sh.height())),
-            text,
-          });
+          let text = "", name = "", type = "", left = 0, top = 0, width = 0, height = 0;
+          try { if (sh.hasTextFrame()) text = String(sh.textFrame.textRange.content()).trim(); } catch (e) {}
+          try { name = String(sh.name()); } catch (e) {}
+          try { type = String(sh.shapeType()); } catch (e) {}
+          try { left = Math.round(Number(sh.leftPosition())); } catch (e) {}
+          try { top = Math.round(Number(sh.top())); } catch (e) {}
+          try { width = Math.round(Number(sh.width())); } catch (e) {}
+          try { height = Math.round(Number(sh.height())); } catch (e) {}
+          shapes.push({ index: j, name, type, left, top, width, height, text });
         }
         slidesOut.push({ slide: i, slideNumber: i + 1, shapes });
       }

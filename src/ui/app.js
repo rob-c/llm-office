@@ -91,8 +91,8 @@ const AUTH_LABELS = {
 };
 
 const VISION_LABELS = {
-  auto: "Auto (from server /models metadata; off if unknown)",
-  on: "Enabled (model can see images & document captures)",
+  on: "Enabled (default — model can see images & document captures)",
+  auto: "Auto (only when server /models metadata advertises vision)",
   off: "Disabled (text-only; never send images)",
 };
 
@@ -1658,7 +1658,7 @@ function settingsView() {
         },
         ...VISION_MODES.map((m) => h("option", { value: m, selected: draft.visionMode === m }, VISION_LABELS[m])),
       ),
-      h("span", { class: "field-hint" }, "Controls excel.capture_range, ppt.capture_slide, and pasted images. Auto enables vision only when /models advertises it."),
+      h("span", { class: "field-hint" }, "Controls excel.capture_range, ppt.capture_slide, and pasted images. Enabled by default; switch to Disabled for text-only models."),
     ),
     h(
       "div",
