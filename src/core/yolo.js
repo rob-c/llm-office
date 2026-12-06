@@ -23,7 +23,7 @@ export function armYolo({ now = Date.now(), ttlMs = YOLO_TTL_MS } = {}) {
 }
 
 /** The notice for a yolo that was ended from outside the clock. */
-export const endedBecause = (reason) => `YOLO ended (${reason}) — back to review mode.`;
+export const endedBecause = (reason) => `Auto mode ended (${reason}) — back to review mode.`;
 
 /**
  * @param {{armed: {expiresAt: number, documentVersion?: number}|null, now: number, documentVersion?: number, ttlMs?: number}} opts
@@ -58,8 +58,8 @@ export function formatRemaining(ms) {
 export function tickYolo({ armed, now = Date.now(), documentVersion = null }) {
   const state = yoloState({ armed, now, documentVersion });
   if (state.expired) {
-    return { mode: "review", drop: true, notice: `YOLO ended (${state.reason}) — back to review mode.`, remainingMs: 0 };
+    return { mode: "review", drop: true, notice: `Auto mode ended (${state.reason}) — back to review mode.`, remainingMs: 0 };
   }
   if (!state.active) return { mode: null, drop: false, notice: null, remainingMs: 0 };
-  return { mode: "yolo", drop: false, notice: state.warn ? "YOLO ends in under a minute." : null, remainingMs: state.remainingMs };
+  return { mode: "yolo", drop: false, notice: state.warn ? "Auto mode ends in under a minute." : null, remainingMs: state.remainingMs };
 }

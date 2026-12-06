@@ -8,15 +8,19 @@
 // Everything here is pure: messages in, messages out, counts alongside. No clock, no
 // network, no Office.
 
-import { textOf } from "./vision.js";
+import { textOf, imagesOf, isCapture } from "./vision.js";
 import { estimateTokens } from "./snapshot.js";
 
 export const DEFAULT_RATIO = 0.7;
 export const KEEP_TOOL_RESULTS = 6;
+export const KEEP_CAPTURES = 1;
+export const IMAGE_TOKEN_COST = 1200;
 export const TOOL_MARKER = "[earlier tool result trimmed to fit the context]";
+export const CAPTURE_MARKER = "[earlier document capture trimmed to fit the context]";
 
-// An image costs the model something, but not its base64 length in tokens: count the words.
-const tokensOf = (messages) => estimateTokens(messages.map((m) => textOf(m.content)).join("\n"));
+// Count text words plus a conservative per-image token cost (never raw base64 length).
+const tokensOf = (messages) =>
+  messages.reduce((sum, m) => sum + estimateTokens(textOf(m.content)) + imagesOf(m.content).length * IMAGE_TOKEN_COST, 0);
 
 /**
  * @param {{messages: Array, contextTokens: number, ratio?: number, keepToolResults?: number, summarise?: boolean}} opts
@@ -35,9 +39,17 @@ export function trimForContext({ messages = [], contextTokens = 32_768, ratio = 
 
   const out = messages.map((m) => ({ ...m }));
 
-  // 1. Tool results, oldest first: they are the bulkiest and the least needed once
-  //    their effect is in the document. The most recent few are kept, because the
-  //    model is usually still reasoning about them.
+  // 1. Stale document captures and old tool results, oldest first: they are the bulkiest
+  //    and the least needed once their effect is in the document.
+  const captureIndexes = out.map((m, i) => (isCapture(m) ? i : -1)).filter((i) => i >= 0);
+  const trimmableCaptures = captureIndexes.slice(0, Math.max(0, captureIndexes.length - KEEP_CAPTURES));
+  let trimmedCaptures = 0;
+  for (const i of trimmableCaptures) {
+    if (tokensOf(out) <= budget) break;
+    out[i] = { ...out[i], content: CAPTURE_MARKER };
+    trimmedCaptures += 1;
+  }
+
   const toolIndexes = out.map((m, i) => (m.role === "tool" ? i : -1)).filter((i) => i >= 0);
   const trimmable = toolIndexes.slice(0, Math.max(0, toolIndexes.length - keepToolResults));
   let trimmedToolResults = 0;
@@ -48,7 +60,7 @@ export function trimForContext({ messages = [], contextTokens = 32_768, ratio = 
     trimmedToolResults += 1;
   }
   if (tokensOf(out) <= budget || !summarise) {
-    return result(out, before, { trimmedToolResults, summarised: 0 });
+    return result(out, before, { trimmedToolResults, trimmedCaptures, summarised: 0 });
   }
 
   // 2. Still too big: summarise the head of the conversation into one system line,
@@ -57,7 +69,7 @@ export function trimForContext({ messages = [], contextTokens = 32_768, ratio = 
   const head = out.slice(1, keepFrom);
   if (head.length) {
     const bullets = head
-      .filter((m) => m.role === "user")
+      .filter((m) => m.role === "user" && !isCapture(m))
       .map((m) => `- ${textOf(m.content).replace(/\s+/g, " ").slice(0, 80)}`)
       .slice(0, 6);
     const summary = {
@@ -66,10 +78,10 @@ export function trimForContext({ messages = [], contextTokens = 32_768, ratio = 
     };
     const system = out[0]?.role === "system" ? [out[0]] : [];
     const rest = out.slice(keepFrom);
-    return result([...system, summary, ...rest], before, { trimmedToolResults, summarised: head.length });
+    return result([...system, summary, ...rest], before, { trimmedToolResults, trimmedCaptures, summarised: head.length });
   }
 
-  return result(out, before, { trimmedToolResults, summarised: 0 });
+  return result(out, before, { trimmedToolResults, trimmedCaptures, summarised: 0 });
 }
 
 /** Index of the last user message — everything before it is "the head". */
@@ -80,16 +92,18 @@ function lastExchangeStart(messages) {
   return messages.length;
 }
 
-function result(messages, before, { trimmedToolResults, summarised }) {
+function result(messages, before, { trimmedToolResults, trimmedCaptures = 0, summarised }) {
   const after = tokensOf(messages);
   const parts = [];
+  if (trimmedCaptures) parts.push(`${trimmedCaptures} earlier capture${trimmedCaptures === 1 ? "" : "s"} trimmed`);
   if (trimmedToolResults) parts.push(`${trimmedToolResults} earlier tool result${trimmedToolResults === 1 ? "" : "s"} trimmed`);
   if (summarised) parts.push(`${summarised} earlier message${summarised === 1 ? "" : "s"} summarised`);
   return {
     messages,
     tokensBefore: before,
     tokensAfter: after,
-    trimmed: trimmedToolResults > 0 || summarised > 0,
+    trimmed: trimmedCaptures > 0 || trimmedToolResults > 0 || summarised > 0,
+    trimmedCaptures,
     trimmedToolResults,
     summarised,
     note: parts.length ? `${parts.join(", ")} to fit the model's context.` : "",

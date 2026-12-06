@@ -55,6 +55,13 @@ test("a task word finds the API that does that job", () => {
   assert.ok(names("hide rows").includes("Range.rowHidden"));
 });
 
+test("camelCase identifiers find matching APIs and curated Word hyperlink uses Range.hyperlink", () => {
+  assert.ok(names("contentControls", { host: "Word" }).includes("Document.contentControls"));
+  assert.ok(names("slideNotes", { host: "PowerPoint" }).includes("Slide.notesSlide"));
+  assert.ok(names("hyperlink", { host: "Word" }).includes("Range.hyperlink"));
+  assert.ok(!loadApiIndex().entries.some((e) => e.name === "Range.insertHyperlink"));
+});
+
 test("a host narrows the answer rather than adding to it", () => {
   const excel = names("range", { host: "Excel" });
   const word = names("range", { host: "Word" });

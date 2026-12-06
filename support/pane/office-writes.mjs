@@ -74,8 +74,9 @@ assert.match(textOf(document.getElementById("model-pill")), /stub-small/);
 await waitFor(() => document.querySelectorAll(".tool-btn").length > 0, "the document tool buttons");
 assert.match(app().textContent, /Excel · \d+/, "the tools badge names the host and how many verbs it has");
 
-// ── Auto (the default when edits are allowed): the write applies, and the undo bar offers a way back
+// ── Auto mode (explicitly selected): the write applies, and the undo bar offers a way back
 
+mode("Auto").click();
 const before = writes();
 await say("put the numbers in");
 await waitFor(() => writes() > before, "the change to reach the adapter");

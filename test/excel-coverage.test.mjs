@@ -1357,6 +1357,18 @@ test("goal_seek solves a monotonic formula, rejects unbracketable targets, and r
     return { excel: createExcelAdapter({ Excel }), getX: () => x };
   };
 
+  // Exact upper bracket hit: x*100 = 7500 from x=50 hits b=75 on first bracket step (0 bisections)
+  const exactUpper = makeGoalExcel(50, (x) => x * 100);
+  const solvedUpper = await run(exactUpper.excel, "excel.goal_seek", { set_cell: "B1", by_changing: "A1", to_value: 7500 });
+  assert.equal(solvedUpper.solution, 75);
+  assert.equal(solvedUpper.achieved, 7500);
+
+  // Exact lower bracket hit: x*100 = 2500 from x=50 hits a=25 on first bracket step
+  const exactLower = makeGoalExcel(50, (x) => x * 100);
+  const solvedLower = await run(exactLower.excel, "excel.goal_seek", { set_cell: "B1", by_changing: "A1", to_value: 2500 });
+  assert.equal(solvedLower.solution, 25);
+  assert.equal(solvedLower.achieved, 2500);
+
   // Solvable: 2*x + 10 = 17 => x = 3.5 (also covers null input -> ?? 0 and both bisection branches)
   const linear = makeGoalExcel(null, (x) => 2 * x + 10);
   const solved = await run(linear.excel, "excel.goal_seek", { set_cell: "B1", by_changing: "A1", to_value: 17 });
@@ -1567,4 +1579,72 @@ test("configure_chart_series covers numeric/name lookup, colours, labels, axis g
   sheets[0].charts.items.push(bareChart);
   const r3 = await run(excel, "excel.configure_chart_series", { chart: "Bare", color: "#000000", trendline: "none" });
   assert.equal(r3.chart, "Bare");
+});
+
+test("Excel freeze_panes axis methods, new conditional_format rules, chart bounds, pivot table source, and large-sheet search", async () => {
+  const { Excel, sheets, workbook } = makeExcel();
+  const freezeCalls = [];
+  sheets[0].freezePanes = {
+    freezeRows(n) { freezeCalls.push(["rows", n]); },
+    freezeColumns(n) { freezeCalls.push(["cols", n]); },
+    freezeAt(r) { freezeCalls.push(["at", r.address]); },
+    unfreeze() { freezeCalls.push(["unfreeze"]); },
+  };
+  const cfAdded = [];
+  const origGetRange = sheets[0].getRange.bind(sheets[0]);
+  sheets[0].getRange = (addr) => {
+    const r = origGetRange(addr);
+    r.conditionalFormats = {
+      add(type) {
+        const cf = { type, preset: { format: { fill: {}, font: {} }, rule: null }, custom: { format: { fill: {}, font: {} }, rule: {} } };
+        cfAdded.push(cf);
+        return cf;
+      },
+    };
+    return r;
+  };
+  const salesTbl = makeTable("SalesTable");
+  salesTbl.isNullObject = false;
+  salesTbl.getRange = () => origGetRange("A1:B5");
+  workbook.tables = {
+    getItemOrNullObject(name) {
+      if (name === "SalesTable") return salesTbl;
+      return { isNullObject: true, load() {} };
+    },
+  };
+  const excel = createExcelAdapter({ Excel });
+
+  // freeze_panes: A2 -> freezeRows(1), B1 -> freezeColumns(1), B2 -> freezeAt("B2")
+  await run(excel, "excel.freeze_panes", { address: "A2" });
+  await run(excel, "excel.freeze_panes", { address: "B1" });
+  await run(excel, "excel.freeze_panes", { address: "B2" });
+  assert.deepEqual(freezeCalls, [["rows", 1], ["cols", 1], ["at", "Sheet1!B2"]]);
+
+  // conditional_format: above_average, below_average, custom_formula (with/without =, and missing)
+  await run(excel, "excel.conditional_format", { address: "C2:C10", rule: "above_average" });
+  await run(excel, "excel.conditional_format", { address: "C2:C10", rule: "below_average" });
+  await run(excel, "excel.conditional_format", { address: "C2:C10", rule: "custom_formula", formula: "=C2>10" });
+  await run(excel, "excel.conditional_format", { address: "C2:C10", rule: "custom_formula", value: "C2<5" });
+  await assert.rejects(() => run(excel, "excel.conditional_format", { address: "C2:C10", rule: "custom_formula" }), /needs a formula/);
+  assert.equal(cfAdded[0].preset.rule.criterion, "AboveAverage");
+  assert.equal(cfAdded[1].preset.rule.criterion, "BelowAverage");
+  assert.equal(cfAdded[2].custom.rule.formula, "=C2>10");
+  assert.equal(cfAdded[3].custom.rule.formula, "=C2<5");
+
+  // create_chart with explicit left/top/width/height
+  const createdChart = await run(excel, "excel.create_chart", { source: "A1:B5", left: 10, top: 20, width: 300, height: 200 });
+  assert.ok(createdChart.chart);
+
+  // create_pivot with Excel table name (found) and non-table name (fallback)
+  const p1 = await run(excel, "excel.create_pivot", { name: "P1", source: "SalesTable", dest_sheet: "Sheet1", dest: "E1", rows: ["Region"] });
+  assert.equal(p1.pivot, "P1");
+  const p2 = await run(excel, "excel.create_pivot", { name: "P2", source: "A1", dest_sheet: "Sheet1", dest: "E10", rows: ["Region"] });
+  assert.equal(p2.pivot, "P2");
+
+  // excel.search spanning >25,000 cells sets truncated: true
+  const big = makeExcel();
+  big.sheets[0].getUsedRangeOrNullObject = () => ({ isNullObject: false, address: "Sheet1!A1:E6000", load() {} });
+  big.sheets[0].getRange = (addr) => makeRange({ address: `Sheet1!${addr}`, values: [["miss"]], formulas: [["miss"]], rowCount: 1, columnCount: 1 });
+  const bigSearch = await run(createExcelAdapter({ Excel: big.Excel }), "excel.search", { query: "neverfound" });
+  assert.equal(bigSearch.truncated, true);
 });

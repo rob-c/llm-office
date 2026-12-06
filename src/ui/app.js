@@ -61,6 +61,7 @@ import { restoreToPoint } from "../core/restore-flow.js";
 import {
   AUTH_KINDS,
   DEFAULTS,
+  VISION_MODES,
   applyProfile,
   clearSettings,
   deleteCustomSkill,
@@ -77,7 +78,7 @@ import {
 import { createSkillTools } from "../core/skillTools.js";
 import { appendToJournal, describeUndo, markRedone, markReverted, planRedo, planUndo } from "../core/undo.js";
 import { VERBS, isRead, readsDocumentContent, toolDefinitions } from "../core/verbs.js";
-import { attachedText, attachmentMessage, resolveAttachment } from "../core/vision.js";
+import { attachedText, attachmentMessage, dataUrl, fitImage, resolveAttachment, resolveVision } from "../core/vision.js";
 import { armYolo, endedBecause, formatRemaining, tickYolo } from "../core/yolo.js";
 import { createAdapterFor, detectHost, gateVerbs, hostLabel } from "../hosts/registry.js";
 import { LOGO_MARK_SVG } from "./logo.js";
@@ -88,6 +89,14 @@ const AUTH_LABELS = {
   header: "Custom header",
   none: "No authentication",
 };
+
+const VISION_LABELS = {
+  auto: "Auto (from server /models metadata; off if unknown)",
+  on: "Enabled (model can see images & document captures)",
+  off: "Disabled (text-only; never send images)",
+};
+
+const CAPTURE_VERBS = new Set(["excel.capture_range", "ppt.capture_slide", "word.capture_page"]);
 
 const MODE_SHORT = {
   "read-only": "Read",
@@ -112,6 +121,7 @@ const state = {
   adapter: null,
   docState: null,
   supportedVerbs: [],
+  serverModels: [],
   skills: [],
   slashCommands: [],
   mode: "read-only",
@@ -312,11 +322,16 @@ function targetLabelOfCall(verb, args = {}) {
   return args.name || args.query || "";
 }
 
+function isVisionAllowed() {
+  const modelInfo = state.serverModels.find((m) => m.id === state.settings.model) ?? null;
+  return resolveVision({ visionMode: state.settings.visionMode, modelInfo });
+}
+
 function effectiveMode() {
   if (!state.settings.toolsEnabled) return "read-only";
   if (!state.settings.allowWrites) return "read-only";
   if (state.modeUserSet && MODES.includes(state.mode)) return state.mode;
-  return "yolo";
+  return "review";
 }
 
 function setMode(next, { user = false, reason = "" } = {}) {
@@ -337,7 +352,7 @@ function syncDefaultMode() {
     setMode("read-only");
     state.modeUserSet = false;
   } else if (!state.modeUserSet) {
-    setMode("yolo");
+    setMode("review");
   }
 }
 
@@ -390,7 +405,8 @@ function hintFor(error) {
 
 function installedSkillsFor(hostKind) {
   const all = Array.isArray(globalThis.__LLM_OFFICE_SKILLS__) ? globalThis.__LLM_OFFICE_SKILLS__ : [];
-  return all.filter((skill) => !skill.hosts?.length || skill.hosts.includes(hostKind));
+  const noNotes = hostKind === "powerpoint" && !state.supportedVerbs.includes("ppt.set_notes");
+  return all.filter((skill) => (!skill.hosts?.length || skill.hosts.includes(hostKind)) && !(noNotes && skill.name === "ppt-speaker-notes"));
 }
 
 function refreshNextQueries() {
@@ -402,6 +418,7 @@ function refreshNextQueries() {
     selection: state.liveSelection?.active ? state.liveSelection : null,
     lastUserPrompt: state.lastUserPrompt,
     turnCount: state.promptHistory.length,
+    supportedVerbs: state.supportedVerbs,
     limit: 3,
   });
 }
@@ -673,10 +690,14 @@ async function prefetchDiffsForPending() {
           );
           state.beforeCache.set(change.id, { kind: "grid", before, after });
         }
-      } else if (change.verb === "word.replace_paragraph" && Number.isInteger(change.args?.index)) {
+      } else if ((change.verb === "word.replace_paragraph" || change.verb === "word.apply_redline_diff") && Number.isInteger(change.args?.index)) {
         const read = await state.adapter.execute({ verb: "word.read_paragraphs", args: { start: change.args.index, count: 1 } });
         const beforeText = read?.paragraphs?.[0]?.text ?? "";
-        state.beforeCache.set(change.id, { kind: "word", before: beforeText, after: String(change.args.text ?? "") });
+        const afterText = String(change.args.text ?? change.args.revised ?? "");
+        state.beforeCache.set(change.id, { kind: "word", before: beforeText, after: afterText });
+      } else if (change.verb === "word.replace_selection") {
+        const read = await state.adapter.execute({ verb: "word.read_selection", args: {} });
+        state.beforeCache.set(change.id, { kind: "word", before: read.text, after: String(change.args.text ?? "") });
       }
     } catch {
       /* preview still renders without before-state */
@@ -1591,7 +1612,7 @@ function settingsView() {
           refresh();
         },
       }),
-      h("span", {}, "Let the assistant read this Office document (Excel, Word, PowerPoint)"),
+      h("span", {}, "Let the assistant read this Office document (Excel, Word, PowerPoint, Outlook)"),
     ),
     h(
       "label",
@@ -1621,6 +1642,23 @@ function settingsView() {
         },
       }),
       h("span", {}, "Follow this document's formatting (number formats, styles, theme)"),
+    ),
+    h(
+      "label",
+      { class: "field" },
+      h("span", { class: "field-label" }, "Vision & document captures"),
+      h(
+        "select",
+        {
+          id: "field-visionMode",
+          onchange: (event) => {
+            draft.visionMode = event.target.value;
+            refresh();
+          },
+        },
+        ...VISION_MODES.map((m) => h("option", { value: m, selected: draft.visionMode === m }, VISION_LABELS[m])),
+      ),
+      h("span", { class: "field-hint" }, "Controls excel.capture_range, ppt.capture_slide, and pasted images. Auto enables vision only when /models advertises it."),
     ),
     h(
       "div",
@@ -1734,6 +1772,7 @@ function settingsView() {
     button.textContent = "Asking…";
     try {
       const models = await tempClient.listModels();
+      state.serverModels = models;
       modelList.replaceChildren(...models.map((model) => h("option", { value: model.id }, model.name === model.id ? "" : model.name)));
       messages.replaceChildren(h("p", { class: "field-hint" }, models.length ? `${models.length} models offered. Pick one above, then Save.` : "The server returned no models."));
       if (!draft.model && models.length) {
@@ -1835,13 +1874,15 @@ function diffPreviewEl(change) {
   if (cached.kind === "word") {
     const ops = wordDiff(cached.before, cached.after);
     if (!ops.length) return null;
-    return h(
-      "div",
-      { class: "diff-preview" },
-      ...ops.map((op) =>
-        op.op === "del" ? h("span", { class: "diff-del" }, op.text) : op.op === "ins" ? h("span", { class: "diff-ins" }, op.text) : op.text,
-      ),
-    );
+    const nodes = [];
+    for (let i = 0; i < ops.length; i += 1) {
+      const op = ops[i];
+      if (i > 0 && ops[i - 1].op === "del" && op.op === "ins" && !/\s$/.test(ops[i - 1].text) && !/^\s/.test(op.text)) {
+        nodes.push(" ");
+      }
+      nodes.push(op.op === "del" ? h("span", { class: "diff-del" }, op.text) : op.op === "ins" ? h("span", { class: "diff-ins" }, op.text) : op.text);
+    }
+    return h("div", { class: "diff-preview" }, ...nodes);
   }
   const diff = gridDiff(cached.before, cached.after, { maxRows: 6, maxCols: 6 });
   const warn = gridWarning(diff);
@@ -2187,7 +2228,12 @@ function undoBarEl() {
         `${live.length ? `${live.length} applied` : `${reverted.length} undone`} ${state.timelineOpen ? "▴" : "▾"}`,
       ),
       h("span", { class: "spacer" }),
-      last?.inverse ? h("button", { type: "button", disabled: state.applying || state.streaming, title: `Undo: ${last.preview}`, onclick: () => runUndo("one", last.changeId) }, "Undo") : null,
+      (() => {
+        const lastUndoable = [...live].reverse().find((entry) => entry.inverse);
+        return lastUndoable
+          ? h("button", { type: "button", disabled: state.applying || state.streaming, title: `Undo: ${lastUndoable.preview}`, onclick: () => runUndo("one", lastUndoable.changeId) }, "Undo")
+          : null;
+      })(),
       live.length > 1 ? h("button", { type: "button", disabled: state.applying || state.streaming, onclick: () => runUndo("all") }, "Undo all") : null,
       lastReverted?.forward?.verb ? h("button", { type: "button", disabled: state.applying || state.streaming, onclick: () => runRedo(lastReverted.changeId) }, "Redo") : null,
     ),
@@ -2357,6 +2403,7 @@ function chatView() {
             ? "Included automatically as context on your next message (click to mute)"
             : "Muted — click to include your live Office selection as context",
           onclick: () => {
+            if (!state.liveSelection) return;
             state.liveSelection.active = !state.liveSelection.active;
             updateSelectionPillDom();
           },
@@ -2457,6 +2504,20 @@ function chatView() {
               onclick: (event) => explainCurrentSelection(event),
             },
             "Explain",
+          )
+        : null,
+      state.adapter && isVisionAllowed() && (state.hostKind === "excel" || state.hostKind === "powerpoint")
+        ? h(
+            "button",
+            {
+              type: "button",
+              class: "tool-btn",
+              id: "look-selection",
+              disabled: !configured || state.streaming,
+              title: state.hostKind === "powerpoint" ? "Capture and visually inspect the current slide" : "Capture and visually inspect the current selection",
+              onclick: () => lookCurrentSelection(),
+            },
+            "👁 Look",
           )
         : null,
       configured
@@ -2743,6 +2804,14 @@ function runQuickPrompt(prompt) {
   send();
 }
 
+function lookCurrentSelection() {
+  const prompt =
+    state.hostKind === "powerpoint"
+      ? "Use ppt.capture_slide to visually inspect the current slide and report any layout, contrast, or formatting issues."
+      : "Use excel.capture_range to visually inspect the current selection and report any formatting, clipping, or legibility issues.";
+  runQuickPrompt(prompt);
+}
+
 async function handleComposerPaste(event) {
   const items = Array.from(event.clipboardData?.items ?? []);
   const imageFiles = items
@@ -2764,13 +2833,14 @@ async function handleAttachmentFiles(fileList) {
     // and the other files in the same paste still arrive.
     try {
       if (file.type.startsWith("image/")) {
-        const base64 = await new Promise((resolve, reject) => {
+        const rawBase64 = await new Promise((resolve, reject) => {
           const reader = new FileReader();
           reader.onload = () => resolve(String(reader.result ?? "").replace(/^data:[^;]+;base64,/, ""));
           reader.onerror = () => reject(new Error("could not read image"));
           reader.readAsDataURL(file);
         });
-        state.attachments.push({ name, kind: "image", mime: file.type, base64 });
+        const fitted = await fitImage({ base64: rawBase64, mime: file.type, label: name });
+        state.attachments.push({ name, kind: "image", mime: fitted.mime, base64: fitted.base64 });
       } else {
         const text = await file.text();
         state.attachments.push({ name, kind: "text", text: text.slice(0, 24000) });
@@ -2840,11 +2910,24 @@ function assistantBubble(item, index) {
   const drawer = activityDrawerEl(item.steps, item.durationMs);
   if (drawer) node.append(drawer);
 
+  if (item.captures?.length) {
+    for (const cap of item.captures) {
+      node.append(
+        h(
+          "details",
+          { class: "capture-preview" },
+          h("summary", {}, `Captured ${cap.label}${cap.width ? ` (${cap.width}×${cap.height} px)` : ""}`),
+          h("img", { src: dataUrl(cap), alt: `Captured ${cap.label}` }),
+        ),
+      );
+    }
+  }
+
   const body = h("div", { class: "body" });
   renderAssistantBody(body, item.text);
   node.append(body);
 
-  if (item.text && !state.streaming) {
+  if (item.text && !item.system && !state.streaming) {
     const prevUser = findPreviousUserPrompt(index);
     const copyBtn = h(
       "button",
@@ -3259,7 +3342,7 @@ async function applyPending(selectedIds) {
     const summary = res.failed.length
       ? `Applied ${res.applied.length}, failed ${res.failed.length}: ${res.failed.map((f) => `${f.verb}: ${f.error?.message}`).join("; ")}`
       : `Applied ${res.applied.length} change${res.applied.length === 1 ? "" : "s"}.`;
-    state.transcript.push({ kind: "assistant", text: summary, thinking: "", steps: [] });
+    state.transcript.push({ kind: "assistant", text: summary, thinking: "", steps: [], system: true });
     ensureCustomSlashCommands();
     refreshNextQueries();
     void persistConversation();
@@ -3276,7 +3359,7 @@ function discardPending() {
   state.unselectedChanges.clear();
   state.beforeCache.clear();
   state.deleteConfirmText = "";
-  state.transcript.push({ kind: "assistant", text: "Discarded pending changes.", thinking: "", steps: [] });
+  state.transcript.push({ kind: "assistant", text: "Discarded pending changes.", thinking: "", steps: [], system: true });
   ensureCustomSlashCommands();
   refreshNextQueries();
   render();
@@ -3295,12 +3378,11 @@ async function runUndo(kind, changeId = null) {
     const cs = new Changeset();
     for (const inv of plan.inverseChanges) cs.add({ ...inv, state: "approved" });
     const res = await applyChangeset(state.adapter, cs, { preserveOrder: true });
-    state.changeset.documentVersion = state.adapter.version();
     if (!res.failed.length) {
       state.journal = markReverted(state.journal, plan.entries);
       await state.docState.sync().catch(noop);
       void refreshDocumentHints();
-      state.transcript.push({ kind: "assistant", text: describeUndo(plan).replace(/\?$/, " — done."), thinking: "", steps: [] });
+      state.transcript.push({ kind: "assistant", text: describeUndo(plan).replace(/\?$/, " — done."), thinking: "", steps: [], system: true });
       void persistConversation();
     } else {
       state.transcript.push({ kind: "warning", text: `Undo partially failed: ${res.failed.map((f) => f.error.message).join("; ")}` });
@@ -3319,12 +3401,11 @@ async function runRedo(changeId) {
     const cs = new Changeset();
     for (const ch of plan.changes) cs.add({ ...ch, state: "approved" });
     const res = await applyChangeset(state.adapter, cs, { preserveOrder: true });
-    state.changeset.documentVersion = state.adapter.version();
     if (!res.failed.length) {
       state.journal = markRedone(state.journal, plan.entries);
       await state.docState.sync().catch(noop);
       void refreshDocumentHints();
-      state.transcript.push({ kind: "assistant", text: `Redid “${plan.entries[0].preview}”.`, thinking: "", steps: [] });
+      state.transcript.push({ kind: "assistant", text: `Redid “${plan.entries[0].preview}”.`, thinking: "", steps: [], system: true });
       void persistConversation();
     } else {
       state.transcript.push({ kind: "warning", text: `Redo failed: ${res.failed.map((f) => f.error.message).join("; ")}` });
@@ -3360,7 +3441,7 @@ async function rewindToIndex(index) {
       void refreshDocumentHints();
     }
     state.timelineOpen = false;
-    state.transcript.push({ kind: res.ok ? "assistant" : "warning", text: res.message, thinking: "", steps: [] });
+    state.transcript.push({ kind: res.ok ? "assistant" : "warning", text: res.message, thinking: "", steps: [], ...(res.ok ? { system: true } : {}) });
     void persistConversation();
   } finally {
     state.applying = false;
@@ -3507,12 +3588,14 @@ async function send() {
           activeSkill,
           recommendedSkills,
           extra: extraContext,
+          today: new Date().toISOString().slice(0, 10),
         })
       : "";
 
+    const visionAllowed = isVisionAllowed();
     const offeredTools = useOfficeTools
       ? toolDefinitions({ supported: state.supportedVerbs, allowExecuteJs: false }).filter(
-          (tool) => mode !== "read-only" || tool.function.name !== "meta.plan",
+          (tool) => (mode !== "read-only" || tool.function.name !== "meta.plan") && (visionAllowed || !CAPTURE_VERBS.has(tool.function.name)),
         )
       : [];
     const skillTools = createSkillTools({
@@ -3560,7 +3643,11 @@ async function send() {
       const blocks = textAttachments.map((a) => attachedText(a.name, a.text)).join("\n\n");
       textBody = `${text}\n\n${blocks}`;
     }
-    const userMsg = imageAttachments.length
+    const sendImages = imageAttachments.length && state.settings.visionMode !== "off";
+    if (imageAttachments.length && !sendImages) {
+      state.transcript.push({ kind: "warning", text: "Vision is disabled in Settings — attached images were not sent to the model." });
+    }
+    const userMsg = sendImages
       ? attachmentMessage(
           textBody,
           imageAttachments.map((img) => `data:${img.mime};base64,${img.base64}`),
@@ -3623,6 +3710,12 @@ async function send() {
     bubble.setPhase(`Waiting for ${shortModelName(state.settings.model)}…`);
     let failed = null;
     let sawToolSinceText = false;
+    const flushThinking = () => {
+      if (!thinkingStart) return;
+      entry.thinkingMs += Date.now() - thinkingStart;
+      thinkingStart = 0;
+      bubble.finishThinking(entry.thinkingMs);
+    };
     for await (const event of runAgent({
       messages: working,
       chat: (msgs) =>
@@ -3637,14 +3730,14 @@ async function send() {
         ),
       runTool,
       signal: state.abort.signal,
+      visionAllowed,
+      modelLabel: state.settings.model,
+      prepareCapture: fitImage,
       readsDocument: readsDocumentContent,
       maxRounds: 24,
     })) {
       if (event.type === "text") {
-        if (thinkingStart && !entry.thinkingMs) {
-          entry.thinkingMs = Date.now() - thinkingStart;
-          bubble.finishThinking(entry.thinkingMs);
-        }
+        flushThinking();
         if (sawToolSinceText && entry.text && !entry.text.endsWith("\n")) {
           entry.text += "\n\n";
           bubble.appendText("\n\n");
@@ -3659,9 +3752,11 @@ async function send() {
       } else if (event.type === "retry") {
         entry.text = "";
         entry.thinking = "";
+        entry.thinkingMs = 0;
         thinkingStart = 0;
         bubble.resetForRetry(event.reason);
       } else if (event.type === "tool_call") {
+        flushThinking();
         sawToolSinceText = true;
         const callKey = event.id || `${event.name}:${entry.steps.length}`;
         pendingStepStarts.set(callKey, { start: Date.now(), args: event.args ?? {} });
@@ -3678,6 +3773,8 @@ async function send() {
           ms: meta ? Date.now() - meta.start : 0,
         });
         bubble.afterTool(event.name, event.ok, entry.steps.length);
+      } else if (event.type === "image") {
+        entry.captures = [...(entry.captures ?? []), { label: event.label, mime: event.mime, base64: event.base64, width: event.width, height: event.height }];
       } else if (event.type === "interrupted") {
         entry.text += "\n(stopped)";
         bubble.appendText("\n(stopped)");
@@ -3695,7 +3792,7 @@ async function send() {
     }
 
     entry.durationMs = Date.now() - turnStart;
-    if (thinkingStart && !entry.thinkingMs) entry.thinkingMs = Date.now() - thinkingStart;
+    flushThinking();
 
     if (failed) {
       const display = failed.message === UNREACHABLE ? "Could not reach the model server." : failed.message;
@@ -3719,6 +3816,9 @@ async function send() {
     state.abort = null;
     state.lastTurnActions = turnActions;
     state.journal = appendToJournal(state.journal, state.changeset, { turnIndex: state.messages.length });
+    if (appliedThisTurn > 0 && state.changeset.pending.length > 0) {
+      state.changeset.documentVersion = state.adapter.version();
+    }
     pruneUnselectedChanges();
     if (state.changeset.pending.length) await prefetchDiffsForPending();
     if (state.docState && appliedThisTurn > 0) await state.docState.sync().catch(noop);
@@ -3916,9 +4016,9 @@ function historyView() {
     h(
       "p",
       { class: "lede" },
-      "Encrypted at rest with built-in Web Crypto AES-256-GCM (zero external libraries) so Spotlight and disk indexers cannot index your chats. Use ",
+      "Stored locally in this Office app's WebKit IndexedDB, encrypted at rest with built-in Web Crypto AES-256-GCM (zero external libraries). Export encrypted JSON to back up or inspect archives with ",
       h("code", {}, "npm run history"),
-      " to manage ~/.llm-office/history/.",
+      ".",
     ),
     state.historyNotice ? h("p", { class: "field-hint sync-ok" }, state.historyNotice) : null,
     state.historyError ? h("p", { class: "field-error" }, state.historyError) : null,
@@ -3929,7 +4029,10 @@ function historyView() {
       h(
         "p",
         { class: "field-hint" },
-        `${state.transcript.filter((t) => t.kind === "user").length} turns · ${state.journal.length} edit${state.journal.length === 1 ? "" : "s"} in changelog`,
+        (() => {
+          const turns = state.transcript.filter((t) => t.kind === "user").length;
+          return `${turns} turn${turns === 1 ? "" : "s"} · ${state.journal.length} edit${state.journal.length === 1 ? "" : "s"} in changelog`;
+        })(),
       ),
       h(
         "label",
@@ -4195,9 +4298,6 @@ async function boot() {
       refreshSlashCommands();
       subscribeSelectionEvents();
       await refreshLabel();
-      refreshDocumentHints().then(() => {
-        if (state.view === "chat" && !state.transcript.length) render();
-      });
     } catch (error) {
       console.error("[llm-office] failed to initialize host adapter:", error);
     }
@@ -4228,6 +4328,11 @@ async function boot() {
     state.view = "settings";
   }
   render();
+  if (state.adapter) {
+    refreshDocumentHints().then(() => {
+      if (state.view === "chat" && !state.transcript.length) render();
+    });
+  }
 }
 
 boot();

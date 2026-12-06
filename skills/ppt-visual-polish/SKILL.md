@@ -19,7 +19,7 @@ version: 1
    - Resolve overlapping shapes with `ppt.move_shape` or `ppt.arrange_shape`.
    - Equalise card/column sizes with `ppt.match_size` (`width`, `height`, or `both`) and align with `ppt.align_shapes` (`top`, `left`, `distribute_h`, `distribute_v`).
    - Unify inconsistent title/body font sizes and colours across the deck with `ppt.normalize_typography`.
-   - Tighten slides over 80 words into crisp bullets (`ppt.set_shape_bullets`) and move detail into speaker notes (`ppt.set_notes`).
+   - Tighten slides over 80 words into crisp bullets (`ppt.set_shape_bullets`) and move detail into speaker notes (`ppt.set_notes` when available; otherwise provide the speaker notes in your reply).
 4. Upgrade key content into scannable visual structures using one-call composite builders:
    - 2–4 KPI/feature cards: `ppt.add_card_grid` (or single `ppt.add_callout_card`).
    - Sequential stages: `ppt.add_process_flow`.

@@ -284,18 +284,24 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
   }
 
   const paragraphInfo = (p, i) => ({ index: i, text: p.text ?? "", style: p.style ?? "Normal" });
+  /** Models sometimes emit literal two-character "\\n" escapes inside text; turn them into real newlines unless inside a Windows path. */
+  const unescapeNewlines = (text) => String(text ?? "").replace(/(^|[^\\])\\n(?![A-Za-z0-9_.-]*\\)/g, "$1\n");
+  const activeTracking = (doc) => (doc?.changeTrackingMode && doc.changeTrackingMode !== "Off" ? doc.changeTrackingMode : null);
 
   const impl = {
     async "word.snapshot"() {
       return run(async (ctx) => {
         const body = ctx.document.body;
         const paragraphs = body.paragraphs;
+        ctx.document.load?.("changeTrackingMode");
         paragraphs.load("items/text,items/style");
         await ctx.sync();
         const all = paragraphs.items.map(paragraphInfo);
+        const tracking = activeTracking(ctx.document);
         return {
           paragraphs: all.length,
           outline: all.filter((p) => /^Heading/i.test(p.style)).slice(0, 60),
+          ...(tracking ? { track_changes: tracking } : {}),
         };
       });
     },
@@ -305,16 +311,19 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       const count = Math.min(args.count ?? 20, LIMITS.paragraphs);
       return run(async (ctx) => {
         const paragraphs = ctx.document.body.paragraphs;
+        ctx.document.load?.("changeTrackingMode");
         paragraphs.load("items/text,items/style");
         await ctx.sync();
         const items = paragraphs.items.slice(start, start + count).map((p, i) => paragraphInfo(p, start + i));
         const total = paragraphs.items.length;
+        const tracking = activeTracking(ctx.document);
         return {
           start,
           count: items.length,
           total,
           paragraphs: items.map((p) => ({ ...p, anchor: wordAnchor(p.index, p.text) })),
           truncated: start + count < total,
+          ...(tracking ? { track_changes: tracking } : {}),
         };
       });
     },
@@ -582,23 +591,37 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
 
     async "word.insert_text"(args = {}) {
       const where = args.location ?? "end";
-      const location = { start: "Start", end: "End", after_selection: "After", before_selection: "Before" }[where];
+      const text = unescapeNewlines(args.text);
       return run(async (ctx) => {
+        if (where === "before_paragraph" || where === "after_paragraph") {
+          const paragraphs = ctx.document.body.paragraphs;
+          paragraphs.load("items");
+          await ctx.sync();
+          const idx = args.index ?? 0;
+          const anchor = paragraphs.items[idx];
+          if (!anchor) throw new HostError(CODES.BOUNDS, `there is no paragraph ${idx}`);
+          const para = anchor.insertParagraph(text, where === "before_paragraph" ? "Before" : "After");
+          if (args.style) para.style = args.style;
+          await ctx.sync();
+          const landed = where === "before_paragraph" ? idx : idx + 1;
+          return { inserted: clip(text, 80), location: where, as: "paragraph", ...landedAt(landed) };
+        }
+        const location = { start: "Start", end: "End", after_selection: "After", before_selection: "Before" }[where];
         // At the start or end of the document the text is a paragraph of its own; text
         // run straight into the first heading ("DRAFTQuarterly review") is never meant.
         const whole = where === "start" || where === "end";
         const before = await paragraphCount(ctx);
         const at = whole ? null : await selectionParagraph(ctx);
-        const range = whole ? ctx.document.body.insertParagraph(args.text ?? "", location) : ctx.document.getSelection().insertText(args.text ?? "", location);
+        const range = whole ? ctx.document.body.insertParagraph(text, location) : ctx.document.getSelection().insertText(text, location);
         if (args.style) range.style = args.style;
         await ctx.sync();
         const index = whole ? (where === "start" ? 0 : before) : Math.max(0, (at?.index ?? 0) + (where === "after_selection" ? 1 : 0));
-        return { inserted: clip(args.text, 80), location: where, as: whole ? "paragraph" : "text", ...landedAt(index) };
+        return { inserted: clip(text, 80), location: where, as: whole ? "paragraph" : "text", ...landedAt(index) };
       });
     },
 
     async "word.append_paragraphs"(args = {}) {
-      const items = args.paragraphs ?? [];
+      const items = (args.paragraphs ?? []).map(unescapeNewlines);
       return run(async (ctx) => {
         const body = ctx.document.body;
         const before = await paragraphCount(ctx);
@@ -614,18 +637,21 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
 
     async "word.replace_paragraph"(args = {}) {
       const keepStyle = args.keep_style !== false;
+      const text = unescapeNewlines(args.text);
       return run(async (ctx) => {
         const paragraphs = ctx.document.body.paragraphs;
+        ctx.document.load?.("changeTrackingMode");
         paragraphs.load("items/text,items/style");
         await ctx.sync();
         const target = paragraphs.items[args.index];
         if (!target) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index}`);
+        const tracking = activeTracking(ctx.document);
         const before = { text: target.text, style: target.style };
         // What makes a paragraph look the way it does besides its style (docs/08 §4.2):
         // where it sits on the line, and its place in a list. Replacing the text can
         // reset any of the three.
         const shape = keepStyle ? await shapeOf(ctx, target) : null;
-        const range = target.insertText(args.text ?? "", "Replace");
+        const range = target.insertText(text, "Replace");
         if (keepStyle) range.style = before.style;
         await ctx.sync();
         let lost = [];
@@ -634,13 +660,14 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
           lost = await restoreShape(ctx, target, { style: before.style, ...shape });
           if (lost.length) lost = await restoreShape(ctx, target, { style: before.style, ...shape });
         }
+        const notes = [];
+        if (lost.length) notes.push(`Word changed this paragraph's ${lost.join(" and ")} when its text was replaced, and would not take ${lost.length === 1 ? "it" : "them"} back. Check paragraph ${args.index + 1}.`);
+        if (tracking) notes.push("Track Changes is active: Word retains the deleted text as a tracked revision alongside the new text until accepted or rejected.");
         return {
           index: args.index,
           before,
-          anchor: wordAnchor(args.index, args.text ?? ""),
-          // The text is in; saying "failed" would be untrue and would lose the undo. But
-          // the person has to know the paragraph no longer looks as it did.
-          ...(lost.length ? { note: `Word changed this paragraph's ${lost.join(" and ")} when its text was replaced, and would not take ${lost.length === 1 ? "it" : "them"} back. Check paragraph ${args.index + 1}.` } : {}),
+          anchor: wordAnchor(args.index, text),
+          ...(notes.length ? { note: notes.join(" ") } : {}),
         };
       });
     },
@@ -751,26 +778,58 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       if (!Number.isInteger(cols) || cols < 1 || cols > 20) {
         throw new HostError(CODES.INVALID, `cols must be an integer between 1 and 20, and “${clip(args.cols, 20)}” is not`);
       }
+      const loc = args.location ?? "end";
       return run(async (ctx) => {
         const values = args.cells ?? Array.from({ length: rows }, () => Array(cols).fill(""));
-        // A table goes in at the end of the body: the paragraph index is where it starts, so
-        // "at the start of the document" is said in words rather than left to be discovered
-        // by reading the document back (seen live, 2026-12-01).
-        const before = await paragraphCount(ctx);
-        const table = ctx.document.body.insertTable(rows, cols, "End", values);
+        let table;
+        let landed;
+        if (loc === "before_paragraph" || loc === "after_paragraph") {
+          const paragraphs = ctx.document.body.paragraphs;
+          paragraphs.load("items");
+          await ctx.sync();
+          const idx = args.index ?? 0;
+          const anchor = paragraphs.items[idx];
+          if (!anchor) throw new HostError(CODES.BOUNDS, `there is no paragraph ${idx}`);
+          table = anchor.insertTable(rows, cols, loc === "before_paragraph" ? "Before" : "After", values);
+          landed = loc === "before_paragraph" ? idx : idx + 1;
+        } else {
+          const before = await paragraphCount(ctx);
+          table = ctx.document.body.insertTable(rows, cols, loc === "start" ? "Start" : "End", values);
+          landed = loc === "start" ? 0 : before;
+        }
         if (args.style) table.style = args.style;
+        // Prevent newly inserted tables from inheriting a preceding Heading style into every cell.
+        if (typeof table?.getRange === "function") table.getRange("Whole").style = "Normal";
         await ctx.sync();
-        return { rows, cols, style: args.style ?? null, ...landedAt(before) };
+        return { rows, cols, style: args.style ?? null, ...landedAt(landed) };
       });
     },
 
     async "word.insert_comment"(args = {}) {
       return run(async (ctx) => {
+        if (Number.isInteger(args.index)) {
+          const paragraphs = ctx.document.body.paragraphs;
+          paragraphs.load("items/text");
+          await ctx.sync();
+          const target = paragraphs.items[args.index];
+          if (!target) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index}`);
+          const comment = target.getRange().insertComment(args.text ?? "");
+          comment.load("id");
+          await ctx.sync();
+          return {
+            comment_id: String(comment.id),
+            text: clip(args.text, 80),
+            paragraph: args.index,
+            on_text: clip(target.text, 80),
+            anchor: wordAnchor(args.index, target.text),
+          };
+        }
         const sel = ctx.document.getSelection();
+        sel.load("text");
         const comment = sel.insertComment(args.text ?? "");
         comment.load("id");
         await ctx.sync();
-        return { comment_id: String(comment.id), text: clip(args.text, 80) };
+        return { comment_id: String(comment.id), text: clip(args.text, 80), on_text: clip(sel.text, 80) };
       });
     },
 
@@ -1033,11 +1092,13 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
           const paragraphs = ctx.document.body.paragraphs;
           paragraphs.load("items/text");
           await ctx.sync();
-          const p = paragraphs.items[args.index];
-          if (!p) throw new HostError(CODES.BOUNDS, `there is no paragraph ${Number(args.index) + 1}; the document has ${paragraphs.items.length}`);
-          const text = p.text;
+          const count = Math.max(1, Number(args.count ?? 1));
+          const targets = paragraphs.items.slice(args.index, args.index + count);
+          if (!targets.length) throw new HostError(CODES.BOUNDS, `there is no paragraph ${Number(args.index) + 1}; the document has ${paragraphs.items.length}`);
+          const text = targets[0].text;
           try {
-            p.delete();
+            // Delete from the end backwards so indexes remain valid inside Word.
+            for (let i = targets.length - 1; i >= 0; i -= 1) targets[i].delete();
             await ctx.sync();
           } catch (err) {
             // Word refuses, with a bare GeneralException, to delete a paragraph that belongs
@@ -1045,7 +1106,7 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
             if (!/GeneralException/i.test(String(err?.code ?? err?.message ?? err))) throw err;
             throw new HostError(CODES.INVALID, `Word would not delete paragraph ${Number(args.index) + 1} (“${clip(text, 60)}”). It is most likely part of a table of contents, a field's result or a locked content control, which Word only removes as a whole; read the paragraphs around it to see what it belongs to.`);
           }
-          return { deleted: "paragraph", index: args.index, text: clip(text, 120) };
+          return { deleted: "paragraph", index: args.index, ...(targets.length > 1 ? { count: targets.length } : {}), text: clip(text, 120) };
         }
         const selection = ctx.document.getSelection();
         selection.load("text");
@@ -1392,68 +1453,72 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         throw new HostError(CODES.INVALID, `paragraph index must be a non-negative integer; got ${JSON.stringify(args.index)}`);
       }
       const nextText = String(args.new_text ?? "");
-      return run(async (ctx) => {
-        const paragraphs = ctx.document.body.paragraphs;
-        paragraphs.load("items/text");
-        await ctx.sync();
-        const p = paragraphs.items[args.index];
-        if (!p) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index}`);
-        const before = String(p.text ?? "");
-        if (before === nextText) {
-          return { index: args.index, changed: false, edits: 0, anchor: wordAnchor(args.index, before) };
-        }
-        const ops = wordDiff(before, nextText);
-        const hunks = [];
-        for (let i = 0; i < ops.length; i += 1) {
-          if (ops[i].op === "same") continue;
-          let removed = "";
-          let added = "";
-          let j = i;
-          while (j < ops.length && ops[j].op !== "same") {
-            if (ops[j].op === "del") removed += ops[j].text;
-            else if (ops[j].op === "ins") added += ops[j].text;
-            j += 1;
-          }
-          const leftCtx = i > 0 && ops[i - 1].op === "same" ? ops[i - 1].text.slice(-24) : "";
-          const rightCtx = j < ops.length && ops[j].op === "same" ? ops[j].text.slice(0, 24) : "";
-          hunks.push({ find: `${leftCtx}${removed}${rightCtx}`, replace: `${leftCtx}${added}${rightCtx}` });
-          i = j - 1;
-        }
-        let surgicalApplied = 0;
-        let fallbackUsed = false;
-        if (hunks.length > 0 && hunks.length <= 12 && hunks.every((hk) => hk.find.length > 0 && hk.find.length <= 240)) {
-          const searches = hunks.map((hk) => {
-            const found = p.search(hk.find, { matchCase: true });
-            found.load("items");
-            return { hk, found };
-          });
+      const doEdit = () =>
+        run(async (ctx) => {
+          const paragraphs = ctx.document.body.paragraphs;
+          paragraphs.load("items/text");
           await ctx.sync();
-          const allUnique = searches.every((s) => s.found.items.length === 1);
-          if (allUnique) {
-            for (const s of searches) {
-              s.found.items[0].insertText(s.hk.replace, "Replace");
-              surgicalApplied += 1;
+          const p = paragraphs.items[args.index];
+          if (!p) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index}`);
+          const before = String(p.text ?? "");
+          if (before === nextText) {
+            return { index: args.index, changed: false, edits: 0, anchor: wordAnchor(args.index, before) };
+          }
+          const ops = wordDiff(before, nextText);
+          const hunks = [];
+          for (let i = 0; i < ops.length; i += 1) {
+            if (ops[i].op === "same") continue;
+            let removed = "";
+            let added = "";
+            let j = i;
+            while (j < ops.length && ops[j].op !== "same") {
+              if (ops[j].op === "del") removed += ops[j].text;
+              else if (ops[j].op === "ins") added += ops[j].text;
+              j += 1;
             }
+            const leftCtx = i > 0 && ops[i - 1].op === "same" ? ops[i - 1].text.slice(-24) : "";
+            const rightCtx = j < ops.length && ops[j].op === "same" ? ops[j].text.slice(0, 24) : "";
+            hunks.push({ find: `${leftCtx}${removed}${rightCtx}`, replace: `${leftCtx}${added}${rightCtx}` });
+            i = j - 1;
+          }
+          let surgicalApplied = 0;
+          let fallbackUsed = false;
+          if (hunks.length > 0 && hunks.length <= 12 && hunks.every((hk) => hk.find.length > 0 && hk.find.length <= 240)) {
+            const searches = hunks.map((hk) => {
+              const found = p.search(hk.find, { matchCase: true });
+              found.load("items");
+              return { hk, found };
+            });
             await ctx.sync();
+            const allUnique = searches.every((s) => s.found.items.length === 1);
+            if (allUnique) {
+              for (const s of searches) {
+                s.found.items[0].insertText(s.hk.replace, "Replace");
+                surgicalApplied += 1;
+              }
+              await ctx.sync();
+            } else {
+              fallbackUsed = true;
+            }
           } else {
             fallbackUsed = true;
           }
-        } else {
-          fallbackUsed = true;
-        }
-        if (fallbackUsed) {
-          p.insertText(nextText, "Replace");
-          await ctx.sync();
-          surgicalApplied = 1;
-        }
-        return {
-          index: args.index,
-          changed: true,
-          surgical: !fallbackUsed,
-          edits: surgicalApplied,
-          anchor: wordAnchor(args.index, nextText),
-        };
-      });
+          if (fallbackUsed) {
+            p.insertText(nextText, "Replace");
+            await ctx.sync();
+            surgicalApplied = 1;
+          }
+          return {
+            index: args.index,
+            changed: true,
+            surgical: !fallbackUsed,
+            edits: surgicalApplied,
+            anchor: wordAnchor(args.index, nextText),
+          };
+        });
+      const canTrack = args.track !== false && (await run((ctx) => typeof ctx.document?.load === "function"));
+      const out = canTrack ? await withTracking(doEdit) : await doEdit();
+      return { ...out, tracked: canTrack };
     },
 
     async "word.list_content_controls"() {
@@ -1477,9 +1542,31 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     async "word.insert_content_control"(args = {}) {
       const tag = String(args.tag ?? "").trim();
       if (!tag) throw new HostError(CODES.INVALID, "tag is required for insert_content_control");
+      const loc = args.location ?? null;
       return run(async (ctx) => {
         let range;
-        if (args.index !== undefined && args.index !== null) {
+        let landed = null;
+        let createdPara = false;
+        if (loc === "start" || loc === "end") {
+          const before = await paragraphCount(ctx);
+          const para = ctx.document.body.insertParagraph(args.text !== undefined ? String(args.text) : "", loc === "start" ? "Start" : "End");
+          para.style = "Normal";
+          range = para.getRange("Whole");
+          landed = loc === "start" ? 0 : before;
+          createdPara = true;
+        } else if (loc === "before_paragraph" || loc === "after_paragraph") {
+          const paragraphs = ctx.document.body.paragraphs;
+          paragraphs.load("items");
+          await ctx.sync();
+          const idx = args.index ?? 0;
+          const anchor = paragraphs.items[idx];
+          if (!anchor) throw new HostError(CODES.BOUNDS, `there is no paragraph ${idx}`);
+          const para = anchor.insertParagraph(args.text !== undefined ? String(args.text) : "", loc === "before_paragraph" ? "Before" : "After");
+          para.style = "Normal";
+          range = para.getRange("Whole");
+          landed = loc === "before_paragraph" ? idx : idx + 1;
+          createdPara = true;
+        } else if (args.index !== undefined && args.index !== null) {
           if (!Number.isInteger(args.index) || args.index < 0) throw new HostError(CODES.INVALID, "paragraph index must be a non-negative integer");
           const paragraphs = ctx.document.body.paragraphs;
           paragraphs.load("items");
@@ -1487,16 +1574,17 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
           const p = paragraphs.items[args.index];
           if (!p) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index}`);
           range = p.getRange("Whole");
+          landed = args.index;
         } else {
           range = ctx.document.getSelection();
         }
         const cc = range.insertContentControl();
         cc.tag = tag;
         if (args.title) cc.title = String(args.title);
-        if (args.text !== undefined) cc.insertText(String(args.text), "Replace");
+        if (args.text !== undefined && !createdPara) cc.insertText(String(args.text), "Replace");
         cc.load("id,tag,title");
         await ctx.sync();
-        return { ok: true, id: cc.id, tag: cc.tag, title: cc.title ?? "" };
+        return { ok: true, id: cc.id, tag: cc.tag, title: cc.title ?? "", ...(landed !== null ? landedAt(landed) : {}) };
       });
     },
 
@@ -1903,10 +1991,16 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       return out ? { verb: "word.replace_selection", args: { text: out } } : null;
     }
     if (verb === "word.search_replace") {
-      // Replacing A→B is undone by replacing B→A only when B is non-empty and only a
-      // single occurrence was replaced (all=true or empty replace cannot be safely inverted).
+      // Replacing A→B is undone by replacing B→A only when B is non-empty, only a single
+      // occurrence is replaced, and at least one occurrence of A actually exists.
       if (!args.replace || args.all) return null;
-      return { verb: "word.search_replace", args: { query: args.replace, replace: args.query, all: false } };
+      const hasMatch = await run(async (ctx) => {
+        const results = ctx.document.body.search(args.query, { matchCase: false, matchWholeWord: false });
+        results.load("items/text");
+        await ctx.sync();
+        return results.items.length > 0;
+      }).catch(() => false);
+      return hasMatch ? { verb: "word.search_replace", args: { query: args.replace, replace: args.query, all: false } } : null;
     }
     if (verb === "word.set_style_format") {
       const HEX = /^#[0-9A-Fa-f]{6}$/;
@@ -2036,6 +2130,39 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         if (args[k] !== undefined) back[k] = before[k];
       }
       return Object.keys(back).length ? { verb: "word.set_properties", args: back } : null;
+    }
+    if (verb === "word.append_paragraphs") {
+      const count = (args.paragraphs ?? []).length;
+      if (!count) return null;
+      const before = await run((ctx) => paragraphCount(ctx));
+      return { verb: "word.delete_range", args: { target: "paragraph", index: before, count } };
+    }
+    if (verb === "word.insert_text") {
+      const where = args.location ?? "end";
+      if (where === "after_selection" || where === "before_selection") return null;
+      const index =
+        where === "start" ? 0
+        : where === "before_paragraph" ? (args.index ?? 0)
+        : where === "after_paragraph" ? (args.index ?? 0) + 1
+        : await run((ctx) => paragraphCount(ctx));
+      return { verb: "word.delete_range", args: { target: "paragraph", index } };
+    }
+    if (verb === "word.insert_heading") {
+      const loc = args.location ?? "end";
+      if (loc === "after_selection") return null;
+      const index =
+        loc === "start" ? 0
+        : loc === "before_paragraph" ? (args.index ?? 0)
+        : loc === "after_paragraph" ? (args.index ?? 0) + 1
+        : await run((ctx) => paragraphCount(ctx));
+      return { verb: "word.delete_range", args: { target: "paragraph", index } };
+    }
+    if (verb === "word.insert_list") {
+      const count = (args.items ?? []).map((t) => String(t ?? "")).filter((t) => t.trim()).length;
+      const where = args.location ?? "end";
+      if (!count || (where !== "start" && where !== "end")) return null;
+      const index = where === "start" ? 0 : await run((ctx) => paragraphCount(ctx));
+      return { verb: "word.delete_range", args: { target: "paragraph", index, count } };
     }
     if (verb === "word.resolve_comment") return { verb: "word.resolve_comment", args: { comment_id: args.comment_id, resolved: args.resolved === false } };
     if (verb === "word.set_page_setup") {

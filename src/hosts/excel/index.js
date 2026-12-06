@@ -740,27 +740,51 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
       const max = Math.min(args.max ?? LIMITS.searchHits, LIMITS.searchHits);
       const used = await usedRangeOf(args.sheet);
       if (!used) return { query: args.query, hits: [] };
-      const data = await impl["excel.read_range"]({ sheet: args.sheet, address: used, include_formulas: true });
-      const formulaAt = new Map((data.formulas ?? []).map((f) => [f.cell, f.formula]));
+      const parsed = parseRange(used);
+      const cols = Math.max(1, parsed.end.col - parsed.start.col + 1);
+      const totalRows = parsed.end.row - parsed.start.row + 1;
+      const bandRows = Math.max(1, Math.floor(LIMITS.readCells / cols));
+      const maxScanRows = Math.min(totalRows, Math.max(bandRows, Math.floor(25000 / cols)));
       const hits = [];
-      const start = parseRange(used).start;
-      for (let r = 0; r < data.values.length && hits.length < max; r++) {
-        for (let c = 0; c < data.values[r].length && hits.length < max; c++) {
-          const v = data.values[r][c];
-          const cell = formatCell({ row: start.row + r, col: start.col + c });
-          const f = formulaAt.get(cell);
-          const matchVal = v != null && String(v).toLowerCase().includes(query);
-          const matchFormula = typeof f === "string" && f.toLowerCase().includes(query);
-          if (matchVal || matchFormula) {
-            hits.push({
-              cell,
-              value: v,
-              ...(f ? { formula: f } : {}),
-            });
+      let sheetName = args.sheet ?? null;
+      let scannedRows = 0;
+      let scannedCols = 0;
+      for (let rowOff = 0; rowOff < maxScanRows && hits.length < max; rowOff += bandRows) {
+        const bandEndRow = parsed.start.row + Math.min(rowOff + bandRows, maxScanRows) - 1;
+        const bandAddr = formatRange({
+          start: { row: parsed.start.row + rowOff, col: parsed.start.col },
+          end: { row: bandEndRow, col: parsed.end.col },
+        });
+        const data = await impl["excel.read_range"]({ sheet: args.sheet, address: bandAddr, include_formulas: true });
+        sheetName = data.sheet;
+        const formulaAt = new Map((data.formulas ?? []).map((f) => [f.cell, f.formula]));
+        const bandStart = parseRange(bandAddr).start;
+        scannedRows += data.values.length;
+        scannedCols = Math.max(scannedCols, data.values[0]?.length ?? 0);
+        for (let r = 0; r < data.values.length && hits.length < max; r++) {
+          for (let c = 0; c < data.values[r].length && hits.length < max; c++) {
+            const v = data.values[r][c];
+            const cell = formatCell({ row: bandStart.row + r, col: bandStart.col + c });
+            const f = formulaAt.get(cell);
+            const matchVal = v != null && String(v).toLowerCase().includes(query);
+            const matchFormula = typeof f === "string" && f.toLowerCase().includes(query);
+            if (matchVal || matchFormula) {
+              hits.push({
+                cell,
+                value: v,
+                ...(f ? { formula: f } : {}),
+              });
+            }
           }
         }
       }
-      return { query: args.query, sheet: data.sheet, hits, scanned: `${data.values.length}×${data.values[0]?.length ?? 0}` };
+      return {
+        query: args.query,
+        sheet: sheetName,
+        hits,
+        scanned: `${scannedRows}×${scannedCols}`,
+        ...(maxScanRows < totalRows ? { truncated: true } : {}),
+      };
     },
 
     async "excel.calculate"(args = {}) {

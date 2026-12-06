@@ -58,6 +58,7 @@ const buttonIn = (root, pattern) => [...(root?.querySelectorAll("button") ?? [])
 
 // ── a write applies in Auto mode, and the undo bar offers a way back
 
+buttonIn(document.getElementById("mode-bar"), /^Auto/).click();
 await say("put the numbers in");
 await waitFor(() => writes() > 0, "the write to reach the adapter");
 await waitFor(() => document.getElementById("undo-bar"), "the undo bar");

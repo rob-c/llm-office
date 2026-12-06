@@ -22,6 +22,23 @@ export function dataUrl({ mime = "image/png", base64 }) {
   return `data:${mime};base64,${raw}`;
 }
 
+/** Read width & height from a PNG IHDR chunk (bytes 16..23), or null if not a valid PNG. */
+export function pngDimensions(base64) {
+  const raw = String(base64 ?? "").replace(/^data:[^;]+;base64,/, "");
+  if (raw.length < 32) return null;
+  try {
+    const bin = atob(raw.slice(0, 36));
+    if (bin.length < 24) return null;
+    if (bin.charCodeAt(0) !== 0x89 || bin.charCodeAt(1) !== 0x50 || bin.charCodeAt(2) !== 0x4e || bin.charCodeAt(3) !== 0x47) return null;
+    const u32 = (off) => ((bin.charCodeAt(off) << 24) | (bin.charCodeAt(off + 1) << 16) | (bin.charCodeAt(off + 2) << 8) | bin.charCodeAt(off + 3)) >>> 0;
+    const width = u32(16);
+    const height = u32(20);
+    return width > 0 && height > 0 ? { width, height } : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Validate a capture. Returns the image as the wire shape, or throws with a message the
  * model can read ("too large; ask for a smaller width").
@@ -40,7 +57,90 @@ export function acceptCapture({ base64, mime = "image/png", width = null, height
     err.code = "TOO_LARGE";
     throw err;
   }
-  return { mime, base64: String(base64).replace(/^data:[^;]+;base64,/, ""), bytes, width, height, label };
+  const clean = String(base64).replace(/^data:[^;]+;base64,/, "");
+  const dims = width == null || height == null ? pngDimensions(clean) : null;
+  const w = width ?? dims?.width ?? null;
+  const h = height ?? dims?.height ?? null;
+  if ((w && w > MAX_IMAGE_WIDTH) || (h && h > MAX_IMAGE_WIDTH)) {
+    const err = new Error(
+      `the ${label} image is ${w ?? "?"}×${h ?? "?"} px, over the ${MAX_IMAGE_WIDTH} px limit; capture a smaller range or a lower width`,
+    );
+    err.code = "TOO_LARGE";
+    throw err;
+  }
+  return { mime, base64: clean, bytes, width: w, height: h, label };
+}
+
+/**
+ * Downscale a data-URL image locally using an in-memory HTMLCanvasElement (zero external
+ * libraries, data: URLs only so strict CSP `img-src data:` is never violated).
+ */
+export async function canvasResize({ base64, mime = "image/png", maxWidth = MAX_IMAGE_WIDTH, maxBytes = MAX_IMAGE_BYTES } = {}) {
+  if (typeof document === "undefined" || typeof Image === "undefined") return null;
+  const img = new Image();
+  const loaded = await new Promise((resolve) => {
+    img.onload = () => resolve(true);
+    img.onerror = () => resolve(false);
+    img.src = dataUrl({ mime, base64 });
+  });
+  if (!loaded || !(img.width > 0 && img.height > 0)) return null;
+  let scale = Math.min(1, maxWidth / Math.max(img.width, img.height));
+  const render = (s, outMime, quality) => {
+    const w = Math.max(1, Math.round(img.width * s));
+    const h = Math.max(1, Math.round(img.height * s));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(img, 0, 0, w, h);
+    const out = quality === undefined ? canvas.toDataURL(outMime) : canvas.toDataURL(outMime, quality);
+    const clean = String(out).replace(/^data:[^;]+;base64,/, "");
+    return { base64: clean, mime: outMime, width: w, height: h, bytes: byteLength(clean) };
+  };
+  const png = render(scale, "image/png");
+  if (png.bytes <= maxBytes) return png;
+  for (const [s, q] of [[scale, 0.85], [scale, 0.7], [scale * 0.7, 0.65], [scale * 0.5, 0.55]]) {
+    const jpg = render(s, "image/jpeg", q);
+    if (jpg.bytes <= maxBytes) return jpg;
+  }
+  return render(scale * 0.5, "image/jpeg", 0.5);
+}
+
+/**
+ * Ensure an image (document capture or user attachment) fits within MAX_IMAGE_WIDTH and
+ * MAX_IMAGE_BYTES, downscaling locally via canvas when oversized, then validating via acceptCapture.
+ */
+export async function fitImage({
+  base64,
+  mime = "image/png",
+  width = null,
+  height = null,
+  maxWidth = MAX_IMAGE_WIDTH,
+  maxBytes = MAX_IMAGE_BYTES,
+  label = "image",
+  resize = canvasResize,
+} = {}) {
+  const clean = String(base64 ?? "").replace(/^data:[^;]+;base64,/, "");
+  if (!clean) return acceptCapture({ base64: "", mime, label });
+  const capW = Math.min(Math.max(1, Number(maxWidth) || MAX_IMAGE_WIDTH), MAX_IMAGE_WIDTH);
+  const bytes = byteLength(clean);
+  const dims = width != null && height != null ? { width, height } : pngDimensions(clean);
+  const tooWide = Boolean(dims && (dims.width > capW || dims.height > capW));
+  const needsResize = bytes > maxBytes || tooWide || (dims === null && mime !== "image/png");
+  if (needsResize && typeof resize === "function") {
+    const resized = await resize({ base64: clean, mime, maxWidth: capW, maxBytes });
+    if (resized?.base64) {
+      return { ...acceptCapture({ ...resized, label }), resized: true };
+    }
+  }
+  return { ...acceptCapture({ base64: clean, mime, width, height, label }), resized: false };
+}
+
+/** Resolve effective vision capability from Settings (`auto` | `on` | `off`) and server model info. */
+export function resolveVision({ visionMode = "auto", modelInfo = null } = {}) {
+  if (visionMode === "on") return true;
+  if (visionMode === "off") return false;
+  return canSee(modelInfo);
 }
 
 /**
@@ -50,14 +150,16 @@ export function acceptCapture({ base64, mime = "image/png", width = null, height
  * so the agent loop turns a capture into this shape and keeps a text summary in the tool
  * message beside it.
  */
+/** Structural registry of capture content arrays — never serialized on the wire and never confused with user prose. */
+const CAPTURE_CONTENTS = new WeakSet();
+
 export function imageMessage(capture, { caption = "" } = {}) {
-  return {
-    role: "user",
-    content: [
-      { type: "text", text: caption || `Here is how the ${capture.label} looks now (${capture.width ?? "?"}×${capture.height ?? "?"} px). Judge the formatting from this image rather than assuming the change worked.` },
-      { type: "image_url", image_url: { url: dataUrl(capture) } },
-    ],
-  };
+  const content = [
+    { type: "text", text: caption || `Here is how the ${capture.label} looks now (${capture.width ?? "?"}×${capture.height ?? "?"} px). Judge the formatting from this image rather than assuming the change worked.` },
+    { type: "image_url", image_url: { url: dataUrl(capture) } },
+  ];
+  CAPTURE_CONTENTS.add(content);
+  return { role: "user", content };
 }
 
 /** Can this model see? Unknown models answer no — silently dropping an image is worse. */
@@ -90,16 +192,13 @@ export function textOf(content) {
 
 export const imagesOf = (content) => (Array.isArray(content) ? content.filter((part) => part?.type === "image_url").map((part) => part.image_url?.url).filter(Boolean) : []);
 
-/** Every caption this module and its callers write for a capture says this. */
-const CAPTURE = /Judge the formatting/;
-
 /**
  * A user-role message with an image is one of two things: a capture the *pane* showed the
  * model (a render of the result), or something the *user* attached. They look alike on
- * the wire; the caption tells them apart.
+ * the wire; CAPTURE_CONTENTS tells them apart structurally so user prose is never misclassified.
  */
 export function isCapture(message) {
-  return message?.role === "user" && Array.isArray(message.content) && CAPTURE.test(textOf(message.content));
+  return message?.role === "user" && Array.isArray(message.content) && CAPTURE_CONTENTS.has(message.content);
 }
 
 /** What the user typed, for a message they wrote; null for anything else. */

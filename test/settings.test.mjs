@@ -277,14 +277,17 @@ test("followConventions, onboardedAt, and labelPolicy normalise cleanly and surv
   const custom = normalise({
     ...FILLED,
     followConventions: false,
+    visionMode: "on",
     onboardedAt: "2026-12-05T10:00:00.000Z",
     labelPolicy: { threshold: "Highly Confidential", unknownIsRestricted: true },
   });
   assert.equal(custom.followConventions, false);
+  assert.equal(custom.visionMode, "on");
   assert.equal(custom.onboardedAt, "2026-12-05T10:00:00.000Z");
   assert.deepEqual(custom.labelPolicy, { threshold: "highly confidential", unknownIsRestricted: true });
 
-  const fallback = normalise({ labelPolicy: { threshold: "unknown-tier" } });
+  const fallback = normalise({ visionMode: "invalid", labelPolicy: { threshold: "unknown-tier" } });
+  assert.equal(fallback.visionMode, "auto");
   assert.deepEqual(fallback.labelPolicy, { threshold: "confidential", unknownIsRestricted: false });
 
   const roundTrip = importConfig(exportConfig(custom));

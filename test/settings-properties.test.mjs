@@ -107,6 +107,7 @@ for (const [index, blob] of BLOBS.entries()) {
       "profiles",
       "toolsEnabled",
       "username",
+      "visionMode",
     ]);
     assert.equal(typeof settings.toolsEnabled, "boolean");
     assert.equal(typeof settings.allowWrites, "boolean");

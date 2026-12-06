@@ -211,6 +211,20 @@ test("no file in the repository or the bundle mentions the sibling project, its 
   assert.deepEqual(offenders, []);
 });
 
+test("no file in the repository carries an AI contributor stamp", () => {
+  const aiStamps = [
+    new RegExp(`^Co-Authored-By:.*(${"clau"}${"de"}|${"anthr"}${"opic"}|noreply@${"anthr"}${"opic"}\\.com)`, "im"),
+    new RegExp(`Generated with \\[?${"Clau"}${"de"}`, "i"),
+  ];
+  const offenders = [];
+  for (const file of textFiles()) {
+    const name = relative(ROOT, file);
+    const text = readFileSync(file, "utf8");
+    for (const re of aiStamps) if (re.test(text)) offenders.push(name);
+  }
+  assert.deepEqual(offenders, []);
+});
+
 test("the licence asks derived works to thank the author and keep the logo, and the README says so", () => {
   const licence = readFileSync(join(ROOT, "LICENSE"), "utf8");
   assert.ok(licence.includes(`Copyright (c) 2026 ${AUTHOR_CREDIT}`), "the licence names its copyright holder");
@@ -266,6 +280,7 @@ test("network-contract.txt names the destinations, and only destinations; the RE
   // contract has to account for it in words a reader can follow.
   assert.ok(/served-from/.test(contract), "network-contract.txt does not say where the page itself comes from");
   assert.ok(/connect-src/.test(contract), "network-contract.txt does not mention the policy's permitted sources");
+  assert.ok(/rendered PNG images/.test(contract), "network-contract.txt must disclose that vision captures can send rendered PNG images");
 
   const readme = readFileSync(join(ROOT, "README.md"), "utf8");
   assert.ok(

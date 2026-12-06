@@ -15,6 +15,8 @@ import { fitToBudget, snapshotText, clip } from "../../core/snapshot.js";
 // How many slides to load per PowerPoint.run() chunk in outlineOf: avoids PowerPoint RichApi
 // payload/COM failures on real multi-slide decks, and isolates any failure to a fresh context.
 const OUTLINE_CHUNK = 8;
+const READ_SLIDES_MAX = 20;
+const READ_SLIDES_DEFAULT = 10;
 
 export const LIMITS = { slides: 5, chars: 4000, shapes: 40 };
 // How big a deck gets before it is handled differently (docs/09 §4.6): past `warn` the
@@ -438,6 +440,43 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       });
     },
 
+    async "ppt.read_slides"(args = {}) {
+      const total = await run(async (ctx) => {
+        const slides = ctx.presentation.slides;
+        slides.load("items/id");
+        await ctx.sync();
+        return slides.items.length;
+      });
+      if (total === 0) return { count: 0, from: 0, to: -1, slides: [] };
+      const from = Number(args.from ?? 0);
+      const rawTo = args.to != null ? Number(args.to) : Math.min(total - 1, from + READ_SLIDES_DEFAULT - 1);
+      if (!Number.isInteger(from) || !Number.isInteger(rawTo) || from < 0 || from >= total || rawTo < from) {
+        throw new HostError(CODES.INVALID, `from and to must be valid slide indexes (0..${total - 1}) with from <= to`);
+      }
+      const to = Math.min(total - 1, rawTo);
+      if (to - from + 1 > READ_SLIDES_MAX) {
+        throw new HostError(
+          CODES.TOO_LARGE,
+          `ppt.read_slides reads at most ${READ_SLIDES_MAX} slides per call (asked for ${to - from + 1}); pass from: ${from}, to: ${from + READ_SLIDES_MAX - 1} and continue in chunks.`,
+        );
+      }
+      const slides = [];
+      for (let i = from; i <= to; i += 1) {
+        try {
+          slides.push(await impl["ppt.read_slide"]({ index: i, include_notes: Boolean(args.include_notes) }));
+        } catch (err) {
+          slides.push({ index: i, shapes: [], notes: null, anchor: pptAnchor(i), error: err?.message ?? String(err) });
+        }
+      }
+      return {
+        count: total,
+        from,
+        to,
+        slides,
+        ...(to < total - 1 ? { next_from: to + 1 } : {}),
+      };
+    },
+
     async "ppt.list_layouts"() {
       return run(async (ctx) => {
         const layouts = ctx.presentation.slideMasters.getItemAt(0).layouts;
@@ -602,7 +641,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         const slide = slides.items[index];
         if (!slide) throw new HostError(CODES.BOUNDS, `there is no slide ${(index ?? 0) + 1}`);
         if (typeof slide.getImageAsBase64 !== "function") {
-          throw new HostError(CODES.UNSUPPORTED, "this PowerPoint build cannot render a slide as an image (needs PowerPointApi 1.2 with getImageAsBase64)");
+          throw new HostError(CODES.UNSUPPORTED, "this PowerPoint build cannot render a slide as an image (needs PowerPointApi 1.8 with getImageAsBase64)");
         }
         const out = slide.getImageAsBase64({ width });
         await ctx.sync();
@@ -1188,7 +1227,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       const color = normaliseColour(args.color, "color");
       if (!color) throw new HostError(CODES.INVALID, "color is required (#RRGGBB)");
       const slideIdx = targetIndex(args);
-      return impl["ppt.add_shape"]({
+      const res = await impl["ppt.add_shape"]({
         slide: slideIdx,
         shape: "rectangle",
         left: 0,
@@ -1198,11 +1237,26 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         fill: color,
         outline: "none",
         send_to_back: true,
-      }).then((res) => ({
+      });
+      const readable = readableOn(color);
+      let contrastWarning = null;
+      if (readable === "#FFFFFF") {
+        const textShapes = await run(async (ctx) => {
+          const slide = await shapesOf(ctx, slideIdx);
+          const items = (await shapesOn(ctx, slide)).filter((s) => s.name !== res.shape);
+          const texts = await textsOf(ctx, items);
+          return items.filter((_, i) => String(texts[i] ?? "").trim()).map((s) => s.name);
+        });
+        if (textShapes.length) {
+          contrastWarning = `Dark background ${color} sits behind existing text (${textShapes.slice(0, 6).join(", ")}); set their font color to ${readable} with ppt.format_shape so they stay readable.`;
+        }
+      }
+      return {
         ...res,
         background: color,
-        recommended_text_color: readableOn(color),
-      }));
+        recommended_text_color: readable,
+        ...(contrastWarning ? { contrast_warning: contrastWarning } : {}),
+      };
     },
 
     async "ppt.set_shape_style"(args = {}) {
@@ -1311,9 +1365,9 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       const bar = await impl["ppt.add_shape"]({
         slide: slideIdx,
         shape: "rectangle",
-        left: left + 10,
-        top: top + 10,
-        width: Math.max(40, width - 20),
+        left: left + 16,
+        top: top + 12,
+        width: Math.max(40, width - 32),
         height: 5,
         fill: accent,
         outline: "none",
@@ -1436,21 +1490,36 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           let words = 0;
           let hasTitle = false;
           const textBoxes = [];
+          const emptyPlaceholders = [];
 
           for (let idx = 0; idx < items.length; idx += 1) {
             const shape = items[idx];
+            const kind = kindOf(shape);
             let text = String(texts[idx] ?? "").trim();
-            if (!text && kindOf(shape) === "table") {
+            if (!text && kind === "table") {
               const rows = await tableValuesOf(ctx, shape);
               if (rows) text = rows.flat().map((c) => c.trim()).filter(Boolean).join(" ");
             }
-            if (!text) continue;
+            const box = rectOf(shape);
+            if (!text) {
+              if (box && (kind === "image" || kind === "table")) {
+                textBoxes.push({ name: shape.name, box });
+              } else if (box && /content|body|placeholder/i.test(shape.name)) {
+                emptyPlaceholders.push({ name: shape.name, box });
+              }
+              continue;
+            }
             const wc = text.split(/\s+/).filter(Boolean).length;
             words += wc;
-            if (/^title/i.test(shape.name)) hasTitle = true;
+            if (/^title/i.test(shape.name) || (/^textbox/i.test(shape.name) && box && box.top < 120 && wc <= 15)) hasTitle = true;
             if (PLACEHOLDER.test(text)) placeholders.push({ slide: i, slide_number: i + 1, shape: shape.name, text: clip(text, 60) });
-            const box = rectOf(shape);
             if (box) textBoxes.push({ name: shape.name, box });
+          }
+
+          for (const ep of emptyPlaceholders) {
+            if (textBoxes.some((tb) => coveredFraction(tb.box, ep.box) >= 0.25)) {
+              placeholders.push({ slide: i, slide_number: i + 1, shape: ep.name, text: "(empty placeholder behind added shape)" });
+            }
           }
 
           if (!hasTitle) untitled.push(i);
@@ -1566,9 +1635,9 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         const bar = await impl["ppt.add_shape"]({
           slide: slideIdx,
           shape: "rectangle",
-          left: left + 12,
-          top: top + 12,
-          width: cardW - 24,
+          left: left + 24,
+          top: top + 14,
+          width: cardW - 48,
           height: 5,
           fill: accent,
           outline: "none",
@@ -1831,7 +1900,8 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           const slide = slides.items[i];
           const items = await namedShapes(ctx, slide);
           const texts = await textsOf(ctx, items);
-          const titleIdx = items.findIndex((s, n) => /^title/i.test(s.name) && String(texts[n] ?? "").trim());
+          let titleIdx = items.findIndex((s, n) => /^title/i.test(s.name) && String(texts[n] ?? "").trim());
+          if (titleIdx < 0) titleIdx = items.findIndex((s, n) => /^textbox/i.test(s.name) && String(texts[n] ?? "").trim());
           const title = titleIdx >= 0 ? String(texts[titleIdx]).trim() : `Slide ${i + 1}`;
           let notes = "";
           if (!notesMissing && slide.notesSlide) {
@@ -1857,6 +1927,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           words_per_minute: wpm,
           total_words: totalWords,
           est_minutes: Math.round((totalWords / wpm) * 10) / 10,
+          ...(notesMissing ? { notes_supported: false, note: NO_NOTES } : {}),
           script,
         };
       });
@@ -2037,10 +2108,13 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
     const bottoms = [];
     behind.forEach((other, i) => {
       const box = rectOf(other);
+      if (!box) return;
       const text = String(texts[i] ?? "").replace(/\s+/g, " ").trim();
-      if (!box || !text) return;
+      const kind = text ? null : kindOf(other);
+      const label = text || (kind === "table" || kind === "image" ? `[${kind}]` : "");
+      if (!label) return;
       if (coveredFraction(mine, box) < COVERED) return;
-      covers.push({ name: other.name, text: clip(text, 40) });
+      covers.push({ name: other.name, text: clip(label, 40) });
       bottoms.push(box.top + box.height);
     });
     if (!covers.length) return null;
@@ -2055,7 +2129,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
     return {
       covers,
       fix: { verb: "ppt.move_shape", args: { slide: slideIndex ?? 0, shape: shapeName, top } },
-      hint: `Move it clear with ppt.move_shape: slide ${(slideIndex ?? 0) + 1}, shape "${shapeName}", ${where} — or send_to_back if it is meant to sit behind the text, or put the text inside the shape.`,
+      hint: `Move it clear with ppt.move_shape: slide ${(slideIndex ?? 0) + 1} (index ${slideIndex ?? 0}), shape "${shapeName}", ${where} — or send_to_back if it is meant to sit behind the text, or put the text inside the shape.`,
     };
   }
 

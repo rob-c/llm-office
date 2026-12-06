@@ -240,3 +240,12 @@ test("plain prose passes through unchanged", () => {
   assert.equal(linkifyCitations("no citations here"), "no citations here");
   assert.equal(linkifyCitations(null), "");
 });
+
+test("ordered lists preserve start numbers after nested bullets or blank lines, and linkifyCitations strips bogus file:// tails", () => {
+  const md = "1. First\n2. Second\n- nested bullet\n3. Third\n\n4. Fourth";
+  const html = renderMarkdown(md);
+  assert.match(html, /<ol><li>First<\/li><li>Second<\/li><\/ol><ul><li>nested bullet<\/li><\/ul><ol start="3"><li>Third<\/li><\/ol><ol start="4"><li>Fourth<\/li><\/ol>/);
+
+  assert.equal(linkifyCitations("See [Sheet1!A2:A7](file://Sheet1!A2:A7) now"), "See [Sheet1!A2:A7](office:excel:Sheet1!A2:A7) now");
+  assert.equal(linkifyCitations("Already [Sheet1!A2:A7](office:excel:Sheet1!A2:A7)"), "Already [Sheet1!A2:A7](office:excel:Sheet1!A2:A7)");
+});

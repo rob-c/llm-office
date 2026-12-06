@@ -248,16 +248,23 @@ export function readHostSettings({ home, host, origin }) {
   }
 }
 
+export function sameSyncConfig(a, b) {
+  return JSON.stringify({ ...normalise(a), onboardedAt: "" }) === JSON.stringify({ ...normalise(b), onboardedAt: "" });
+}
+
 /** Write `llm-office.settings.v1` into a macOS Office host's WKWebView LocalStorage SQLite DB. */
 export function writeHostSettings({ home, host, origin, settings, dryRun = false }) {
   if (!existsSync(hostContainerDataDir(home, host))) {
     return { status: "missing-container", dbPath: null };
   }
-  const clean = normalise(settings);
   const existing = readHostSettings({ home, host, origin });
-  if (existing.status === "present" && JSON.stringify(existing.settings) === JSON.stringify(clean)) {
+  if (existing.status === "present" && sameSyncConfig(existing.settings, settings)) {
     return { status: "unchanged", dbPath: existing.dbPath };
   }
+  const clean = normalise({
+    ...settings,
+    onboardedAt: settings.onboardedAt || existing.settings?.onboardedAt || "",
+  });
   if (dryRun) {
     const dir = locateHostOriginDir({ home, host, origin, create: false });
     return { status: "would-sync", dbPath: dir ? join(dir, "LocalStorage", "localstorage.sqlite3") : join(hostDefaultWebsiteDataDir(home, host), "<origin>", "LocalStorage", "localstorage.sqlite3") };
@@ -437,13 +444,13 @@ export function parseArgs(argv) {
 }
 
 const OUTLOOK_HOST = { key: "outlook", label: "Outlook", container: "com.microsoft.Outlook" };
-const ALL_HOSTS = [...HOSTS, OUTLOOK_HOST];
+export const CONFIG_HOSTS = [...HOSTS, OUTLOOK_HOST];
 
 function selectHosts(requested) {
-  if (!requested) return HOSTS;
+  if (!requested) return CONFIG_HOSTS;
   const out = [];
   for (const key of requested) {
-    const hit = ALL_HOSTS.find((h) => h.key === key);
+    const hit = CONFIG_HOSTS.find((h) => h.key === key);
     if (!hit) throw new Error(`unknown host “${key}” (expected excel, word, powerpoint, or outlook)`);
     if (!out.includes(hit)) out.push(hit);
   }
@@ -461,15 +468,15 @@ function summaryLine(settings) {
 
 function findNewestHostConfig({ home, origin, fromKey }) {
   if (fromKey) {
-    const host = HOSTS.find((h) => h.key === fromKey);
-    if (!host) throw new Error(`unknown host “${fromKey}” (expected excel, word, or powerpoint)`);
+    const host = CONFIG_HOSTS.find((h) => h.key === fromKey);
+    if (!host) throw new Error(`unknown host “${fromKey}” (expected excel, word, powerpoint, or outlook)`);
     const read = readHostSettings({ home, host, origin });
     if (read.status !== "present") {
       throw new Error(`${host.label} has no saved llm-office settings for ${origin} (${read.status}).`);
     }
     return { host, ...read };
   }
-  const found = HOSTS.map((host) => ({ host, ...readHostSettings({ home, host, origin }) }))
+  const found = CONFIG_HOSTS.map((host) => ({ host, ...readHostSettings({ home, host, origin }) }))
     .filter((entry) => entry.status === "present" && (entry.settings.baseUrl || entry.settings.model))
     .sort((a, b) => b.mtimeMs - a.mtimeMs);
   return found[0] ?? null;
@@ -526,7 +533,7 @@ export function main(argv, { out = process.stdout, err = process.stderr, env = p
           const read = readHostSettings({ home, host, origin });
           let sync = read.status;
           if (read.status === "present" && unified) {
-            sync = JSON.stringify(read.settings) === JSON.stringify(unified) ? "in-sync" : "differs";
+            sync = sameSyncConfig(read.settings, unified) ? "in-sync" : "differs";
           }
           return { host: host.key, label: host.label, status: sync, summary: read.settings ? summaryLine(read.settings) : null };
         })

@@ -64,11 +64,29 @@ export async function readErrorBody(res) {
   return text.replace(/\s+/g, " ").trim().slice(0, 300);
 }
 
-/** `{ data: [...] }` → `[{ id, name, ownedBy }]`, in the server's order. */
+/** Read optional vision capability metadata already returned by GET {base}/models, or null if absent. */
+function detectModelVision(m) {
+  if (typeof m?.vision === "boolean") return m.vision;
+  if (Array.isArray(m?.capabilities)) return m.capabilities.some((c) => /vision|image/i.test(String(c)));
+  const mods = m?.architecture?.input_modalities ?? m?.modalities;
+  if (Array.isArray(mods)) return mods.some((x) => /image|vision/i.test(String(x)));
+  return null;
+}
+
+/** `{ data: [...] }` → `[{ id, name, ownedBy, vision? }]`, in the server's order. */
 export function modelsFrom(body) {
   const data = Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : [];
   return data
-    .map((m) => (typeof m === "string" ? { id: m, name: m, ownedBy: "" } : { id: String(m?.id ?? ""), name: String(m?.name || m?.id || ""), ownedBy: String(m?.owned_by ?? "") }))
+    .map((m) => {
+      if (typeof m === "string") return { id: m, name: m, ownedBy: "" };
+      const vision = detectModelVision(m);
+      return {
+        id: String(m?.id ?? ""),
+        name: String(m?.name || m?.id || ""),
+        ownedBy: String(m?.owned_by ?? ""),
+        ...(vision !== null ? { vision } : {}),
+      };
+    })
     .filter((m) => m.id);
 }
 
@@ -183,8 +201,11 @@ export function createLlmClient({
     let last = null;
 
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
-      const timeout = AbortSignal.timeout(timeoutMs);
-      const combined = signal ? AbortSignal.any([timeout, signal]) : timeout;
+      // Timeout covers connecting and receiving response headers; once the stream begins,
+      // clear it so long actively-streaming replies are not cut off mid-sentence.
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(new DOMException("The operation timed out.", "TimeoutError")), timeoutMs);
+      const combined = signal ? AbortSignal.any([ctrl.signal, signal]) : ctrl.signal;
       let res;
       try {
         res = await call(url, {
@@ -195,11 +216,13 @@ export function createLlmClient({
           redirect: "error",
         });
       } catch (error) {
+        clearTimeout(timer);
         if (signal?.aborted) throw error; // the person pressed Stop: never retry that
         last = asUnreachable(error, base);
         if (attempt < attempts) await sleep(retryDelay(attempt), signal);
         continue;
       }
+      clearTimeout(timer);
       if (res.ok) return res;
       const detail = await readErrorBody(res);
       last = new LlmError(`The server answered ${res.status}.`, { status: res.status, code: codeForStatus(res.status), detail });

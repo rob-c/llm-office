@@ -84,6 +84,18 @@ test("ordinary numbers, formulas and sentences produce no finding", () => {
   }
 });
 
+test("Unicode math invisible operators from Office Equation Editor do not trigger hidden-text", () => {
+  for (const eq of ["f\u2061(x) = a\u2062x + b", "a\u2063, b\u2064c"]) {
+    assert.equal(scan(eq).flagged, false, eq);
+  }
+  // Actual zero-width / bidi / word-joiner / BOM hidden-text characters are still caught and rendered visibly as U+XXXX.
+  for (const [hidden, code] of [["normal\u200btext", "U+200B"], ["bidi\u202eoverride", "U+202E"], ["word\u2060joiner", "U+2060"], ["bom\ufeffmark", "U+FEFF"]]) {
+    const res = scan(hidden);
+    assert.equal(res.flagged, true, hidden);
+    assert.equal(res.findings[0].sample, code);
+  }
+});
+
 // ─────────────────────────────────────────────────────── scanPayload
 
 test("a grid of cells is scanned row by row", () => {

@@ -31,6 +31,8 @@ const HOST_RULES = {
     "Replace text inside the existing paragraph; do not delete and re-insert.",
     "Keep the paragraph's style and numbering (keep_style defaults to true).",
     "Insert new content at a sensible anchor, not always the end.",
+    "Paragraph indices and [¶n] citations are zero-based (¶0 is the first paragraph).",
+    "You cannot see this document rendered; judge formatting from styles and format properties, and say that you have not seen it rendered.",
     "For a redline, call list_tracked_changes and say what each change does and whether it alters the meaning; never accept or reject changes the user did not ask you to.",
     "To give the headings a palette, call set_style_format on the heading styles once (Heading 1, Heading 2, Title) rather than recolouring each heading: Word sets a style's colour, size and font, and every paragraph using it follows.",
   ],
@@ -38,7 +40,8 @@ const HOST_RULES = {
     "Read one slide at a time; the snapshot gives you titles and shape counts.",
     "Respect the template: look for an existing slide to duplicate before creating one.",
     "Use a layout name from list_layouts, never a guess.",
-    "One idea per slide; write speaker notes that add something the slide does not say.",
+    "One idea per slide; add speaker notes only when ppt.set_notes is available.",
+    "Tool slide indices are 0-based (index 0 is the first slide), while [slide N] citations in prose are 1-based ([slide 1] is the first slide).",
     "A turn adds at most 12 slides. For a longer deck, give the outline first, build the first part, and continue when the user says so.",
     "For a diagram, place shapes with add_shape (boxes first, then arrows or lines between them) and keep them inside the slide: 960 by 540 points.",
     "Colour: anything meant to sit behind text (a banner, a slide background — a 0,0,960,540 rectangle) takes send_to_back; new shapes otherwise cover what is there. Carry one palette through: fills, text_color, chart colors, table header_fill.",
@@ -62,6 +65,7 @@ export function buildSystemPrompt({
   activeSkill = null,
   recommendedSkills = [],
   extra = "",
+  today = null,
 } = {}) {
   const rules = HOST_RULES[host] ?? HOST_RULES.excel;
   const skillLines = skills.map((s) => `- ${s.name}: ${s.description}`).join("\n");
@@ -75,8 +79,9 @@ export function buildSystemPrompt({
   if (mode !== "read-only") {
     extraRules.push("Before your first change, call meta.plan with what you intend to do. Keep each step to one clause. Then continue.");
   }
+  const dateClause = today ? ` Today's date is ${today}.` : "";
 
-  return `You are llm-office, an assistant inside ${HOST_LABEL[host] ?? host} working on the open file.
+  return `You are llm-office, an assistant inside ${HOST_LABEL[host] ?? host} working on the open file.${dateClause}
 
 RULES
 1. ${rules[0]}

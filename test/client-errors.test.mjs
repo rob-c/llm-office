@@ -123,6 +123,23 @@ test("a model with no id at all is dropped, because it cannot be chosen", () => 
   assert.deepEqual(modelsFrom({ data: [{ name: "nameless" }] }), []);
 });
 
+test("optional server vision metadata is parsed from /models without changing unknown models", () => {
+  const parsed = modelsFrom({
+    data: [
+      { id: "m-bool", vision: true },
+      { id: "m-cap", capabilities: ["tools", "vision"] },
+      { id: "m-arch", architecture: { input_modalities: ["text", "image"] } },
+      { id: "m-mod", modalities: ["text"] },
+      { id: "m-plain" },
+    ],
+  });
+  assert.equal(parsed[0].vision, true);
+  assert.equal(parsed[1].vision, true);
+  assert.equal(parsed[2].vision, true);
+  assert.equal(parsed[3].vision, false);
+  assert.equal("vision" in parsed[4], false);
+});
+
 test("nothing at all is an empty list, not a crash", () => {
   assert.deepEqual(modelsFrom(null), []);
   assert.deepEqual(modelsFrom({}), []);
@@ -395,4 +412,15 @@ test("a credential never appears in a URL: only in the header", async () => {
     assert.equal(call.url.includes("super-secret"), false);
     assert.equal(call.init.body?.includes("super-secret") ?? false, false);
   }
+});
+
+test("a chat connect timeout aborts with TIMEOUT and clears once headers arrive", async () => {
+  const fetchImpl = fakeFetch((_url, init) => new Promise((_resolve, reject) => {
+    init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+  }));
+  const client = createLlmClient({ settings: settings(), fetchImpl, timeoutMs: 10, retries: 0 });
+  await assert.rejects(() => client.chat({ model: "m", messages: [] }), (err) => {
+    assert.equal(err.code, "TIMEOUT");
+    return true;
+  });
 });

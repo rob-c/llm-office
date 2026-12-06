@@ -45,20 +45,25 @@ export async function fetchApiIndex(url = INDEX_URL, { fetchImpl = fetch, platfo
  * @param {{host?: string, limit?: number, index?: object}} [opts]
  */
 export function searchApi(query, { host = null, limit = 5, index = null } = {}) {
-  const q = String(query ?? "").trim().toLowerCase();
+  const q = String(query ?? "").trim();
   if (!q) return { query, matches: [], note: "give an API name, a host, or a task word" };
   const data = index ?? loadApiIndex();
-  const words = q.split(/\s+/).filter(Boolean);
+  const words = q.split(/\s+/).filter(Boolean).map((raw) => ({
+    low: raw.toLowerCase(),
+    parts: raw.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean),
+  }));
 
   const scored = [];
   for (const entry of data.entries) {
     if (host && entry.host.toLowerCase() !== host.toLowerCase()) continue;
+    const nameLow = entry.name.toLowerCase();
     const haystack = `${entry.host} ${entry.name} ${entry.signature} ${entry.note}`.toLowerCase();
     let score = 0;
-    for (const word of words) {
-      if (entry.name.toLowerCase() === word) score += 10;
-      else if (entry.name.toLowerCase().includes(word)) score += 5;
-      else if (haystack.includes(word)) score += 1;
+    for (const { low, parts } of words) {
+      if (nameLow === low) score += 10;
+      else if (nameLow.includes(low)) score += 5;
+      else if (haystack.includes(low)) score += 1;
+      else if (parts.length > 1 && parts.every((p) => haystack.includes(p))) score += 1;
     }
     if (score > 0) scored.push({ entry, score });
   }

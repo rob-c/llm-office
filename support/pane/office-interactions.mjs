@@ -625,13 +625,28 @@ await waitFor(() => /Applied 1 change/.test(textOf(app())), "single item applied
 document.querySelectorAll("#review-card button").find((b) => b.textContent === "Discard").click();
 await new Promise((r) => setTimeout(r, 30));
 
-// 8. Scenario 6: Append mode -> append_rows bumps adapter.version() while write_range is queued -> Apply hits res.stale!
+// 8. Scenario 6: Append mode -> append_rows applies and re-baselines documentVersion so queued write_range applies cleanly on first click;
+//    then in Review mode, undoing an earlier edit while a new review card is queued triggers res.stale!
 document.querySelectorAll("button").find((b) => b.textContent === "Append").click();
 await new Promise((r) => setTimeout(r, 20));
 scenarioStep = 6;
 sendPrompt("append and overwrite");
 await settled(document);
 await waitFor(() => document.getElementById("review-card"), "append mode review card");
+document.getElementById("apply-all-btn").click();
+await settled(document);
+await waitFor(() => !document.getElementById("review-card"), "append queued write applied on first click");
+
+// Now trigger genuine res.stale: queue a Review edit, click Undo (bumping adapter.version()), then click Apply!
+document.querySelectorAll("button").find((b) => b.textContent === "Review").click();
+await new Promise((r) => setTimeout(r, 20));
+scenarioStep = 6;
+sendPrompt("review edit before undo");
+await settled(document);
+await waitFor(() => document.getElementById("review-card"), "review card before undo");
+const undoBtnBeforeApply = document.querySelectorAll("#undo-bar button").find((b) => /^Undo/.test(b.textContent));
+undoBtnBeforeApply.click();
+await waitFor(() => /— done\./.test(textOf(app())), "undo completed before stale apply");
 document.getElementById("apply-all-btn").click();
 await settled(document);
 await waitFor(() => /document changed since these edits were queued/i.test(textOf(app())), "res.stale warning");
@@ -729,18 +744,54 @@ composer().dispatchEvent({
     items: [
       { kind: "file", type: "image/png", getAsFile: () => ({ name: "", type: "image/png" }) },
       { kind: "file", type: "image/png", getAsFile: () => ({ name: "snap.png", type: "image/png" }) },
+      { kind: "file", type: "image/png", getAsFile: () => ({ name: "extra.png", type: "image/png" }) },
     ],
   },
   preventDefault() {},
 });
-await waitFor(() => document.querySelectorAll(".attachment-pill").length === 2, "two attachments added");
-// Remove first attachment via × button (hits onclick@1908)
+await waitFor(() => document.querySelectorAll(".attachment-pill").length === 2, "two valid attachments added (empty first one rejected cleanly)");
+// Remove one attachment via × button (hits onclick@1908)
 document.querySelectorAll(".attachment-pill button")[0].click();
 await waitFor(() => document.querySelectorAll(".attachment-pill").length === 1, "one attachment removed");
 
 scenarioStep = 9;
 sendPrompt("use attached image");
 await settled(document);
+
+// 12b. Vision settings selector (on -> Look button in Excel -> off -> attached image warning)
+const gearForVision = document.querySelectorAll(".topbar-actions .icon-button").find((b) => b.textContent === "⚙");
+gearForVision.click();
+await waitFor(() => app().dataset.view === "settings", "settings view for visionMode");
+const visionSelect = document.getElementById("field-visionMode");
+visionSelect.value = "on";
+visionSelect.dispatchEvent({ type: "change", target: visionSelect });
+document.querySelector("form.settings").dispatchEvent({ type: "submit", preventDefault() {} });
+await waitFor(() => app().dataset.view === "chat", "back to chat with visionMode on");
+const lookBtn = document.getElementById("look-selection");
+assert.ok(lookBtn, "Look button appears in Excel when vision is enabled");
+scenarioStep = 0;
+lookBtn.click();
+await settled(document);
+
+// Switch visionMode to "off" and send an attached image -> warns instead of sending image_url
+document.querySelectorAll(".topbar-actions .icon-button").find((b) => b.textContent === "⚙").click();
+await waitFor(() => app().dataset.view === "settings", "settings view to disable vision");
+const visionSelectOff = document.getElementById("field-visionMode");
+visionSelectOff.value = "off";
+visionSelectOff.dispatchEvent({ type: "change", target: visionSelectOff });
+document.querySelector("form.settings").dispatchEvent({ type: "submit", preventDefault() {} });
+await waitFor(() => app().dataset.view === "chat", "back to chat with visionMode off");
+assert.equal(document.getElementById("look-selection"), null, "Look button hidden when vision is off");
+composer().dispatchEvent({
+  type: "paste",
+  clipboardData: { items: [{ kind: "file", type: "image/png", getAsFile: () => ({ name: "blocked.png", type: "image/png" }) }] },
+  preventDefault() {},
+});
+await waitFor(() => document.querySelectorAll(".attachment-pill").length === 1, "attachment queued before vision-off send");
+scenarioStep = 0;
+sendPrompt("check blocked image");
+await settled(document);
+await waitFor(() => /Vision is disabled in Settings/i.test(textOf(app())), "vision-off warning rendered");
 
 // 13. Prompt history > 40 & restorePoints > 20 caps (hits BR0 2890 & BR0 2702)
 document.querySelectorAll("button").find((b) => b.textContent === "Auto").click();

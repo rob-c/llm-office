@@ -7,6 +7,7 @@
 // network access at all.
 
 import { createServer } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
 
 /** One SSE frame, exactly as a server writes it. */
 export const frame = (chunk) => `data: ${JSON.stringify(chunk)}\n\n`;
@@ -45,10 +46,10 @@ function defaultFrames(payload) {
  * @param {Function} [o.chat]       (payload, requestNumber) → {frames} | {json} | {status, body}
  * @param {string} [o.requireKey]   answer 401 unless the bearer token is this one
  */
-export async function startStub({ models = ["stub-small", "stub-large"], chat = null, requireKey = null } = {}) {
+export async function startStub({ models = ["stub-small", "stub-large"], chat = null, requireKey = null, tls = null } = {}) {
   const requests = [];
 
-  const server = createServer((req, res) => {
+  const handler = (req, res) => {
     let raw = "";
     req.on("data", (chunk) => {
       raw += chunk;
@@ -64,17 +65,17 @@ export async function startStub({ models = ["stub-small", "stub-large"], chat = 
       requests.push({ method: req.method, path: url.pathname, headers: req.headers, body });
       res.setHeader("access-control-allow-origin", "*");
 
-      if (requireKey && req.headers.authorization !== `Bearer ${requireKey}`) {
-        res.statusCode = 401;
-        res.setHeader("content-type", "application/json");
-        res.end(JSON.stringify({ error: { message: "invalid api key" } }));
-        return;
-      }
-
       if (req.method === "OPTIONS") {
         res.setHeader("access-control-allow-headers", "authorization, content-type, x-api-key");
         res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
         res.end();
+        return;
+      }
+
+      if (requireKey && req.headers.authorization !== `Bearer ${requireKey}`) {
+        res.statusCode = 401;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ error: { message: "invalid api key" } }));
         return;
       }
 
@@ -120,14 +121,16 @@ export async function startStub({ models = ["stub-small", "stub-large"], chat = 
       res.end("not found");
     });
     req.on("error", () => res.end());
-  });
+  };
+  const server = tls ? createHttpsServer(tls, handler) : createServer(handler);
 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const { port } = server.address();
+  const scheme = tls ? "https" : "http";
 
   return {
-    url: `http://127.0.0.1:${port}/v1`,
-    origin: `http://127.0.0.1:${port}`,
+    url: `${scheme}://127.0.0.1:${port}/v1`,
+    origin: `${scheme}://127.0.0.1:${port}`,
     port,
     requests,
     close: () => new Promise((resolve) => server.close(resolve)),

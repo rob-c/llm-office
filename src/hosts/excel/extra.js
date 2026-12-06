@@ -185,9 +185,18 @@ export function extraVerbs(h) {
 
     async "excel.create_pivot"(args = {}) {
       return run(async (ctx) => {
-        const src = args.source.includes("!") ? args.source : `${args.dest_sheet}!${args.source}`;
-        const { sheet: srcSheet, address: srcAddr } = splitAddress(src);
-        const sourceRange = ctx.workbook.worksheets.getItem(srcSheet || args.dest_sheet).getRange(srcAddr);
+        let sourceRange = null;
+        if (!args.source.includes("!") && !args.source.includes(":") && typeof ctx.workbook.tables?.getItemOrNullObject === "function") {
+          const tbl = ctx.workbook.tables.getItemOrNullObject(args.source);
+          tbl.load("isNullObject");
+          await ctx.sync();
+          if (!tbl.isNullObject) sourceRange = tbl.getRange();
+        }
+        if (!sourceRange) {
+          const src = args.source.includes("!") ? args.source : `${args.dest_sheet}!${args.source}`;
+          const { sheet: srcSheet, address: srcAddr } = splitAddress(src);
+          sourceRange = ctx.workbook.worksheets.getItem(srcSheet || args.dest_sheet).getRange(srcAddr);
+        }
         const dest = ctx.workbook.worksheets.getItem(args.dest_sheet).getRange(args.dest);
         const pivot = ctx.workbook.worksheets.getItem(args.dest_sheet).pivotTables.add(args.name, sourceRange, dest);
         for (const field of args.rows ?? []) pivot.rowHierarchies.add(pivot.hierarchies.getItem(field));
@@ -480,10 +489,17 @@ export function extraVerbs(h) {
           const cf = formats.add("TopBottom");
           paint(cf.topBottom.format);
           cf.topBottom.rule = { rank: Math.max(1, Math.round(Number(args.value ?? 10))), type: rule === "top" ? "TopItems" : "BottomItems" };
-        } else if (rule === "duplicates") {
+        } else if (rule === "duplicates" || rule === "above_average" || rule === "below_average") {
           const cf = formats.add("PresetCriteria");
           paint(cf.preset.format);
-          cf.preset.rule = { criterion: "DuplicateValues" };
+          const criterion = { duplicates: "DuplicateValues", above_average: "AboveAverage", below_average: "BelowAverage" }[rule];
+          cf.preset.rule = { criterion };
+        } else if (rule === "custom_formula") {
+          const raw = String(args.formula ?? args.value ?? "").trim();
+          if (!raw) throw new HostError(CODES.INVALID, "custom_formula needs a formula, e.g. '=C2<AVERAGE($C$2:$C$100)'");
+          const cf = formats.add("Custom");
+          paint(cf.custom.format);
+          cf.custom.rule.formula = raw.startsWith("=") ? raw : `=${raw}`;
         } else if (rule === "color_scale") {
           const cf = formats.add("ColorScale");
           cf.colorScale.criteria = {
@@ -721,8 +737,11 @@ export function extraVerbs(h) {
         if ((fa - goal) * (fb - goal) > 0) {
           throw new HostError(CODES.INVALID, `goal seek could not bracket a solution for ${args.set_cell} = ${goal} within ±${step}`);
         }
+        // Check bracket endpoints before bisecting so an exact hit converges immediately.
+        if (Math.abs(fa - goal) < best.err) best = { x: a, y: fa, err: Math.abs(fa - goal) };
+        if (Math.abs(fb - goal) < best.err) best = { x: b, y: fb, err: Math.abs(fb - goal) };
         // 2. bisect
-        for (let i = 0; i < 32; i++) {
+        for (let i = 0; i < 32 && best.err > tolerance; i++) {
           const m = (a + b) / 2;
           const fm = await f(m);
           const err = Math.abs(fm - goal);
@@ -1036,12 +1055,25 @@ export function extraVerbs(h) {
 
     async "excel.freeze_panes"(args = {}) {
       const freeze = asBoolean(args.freeze, "freeze") ?? true;
+      const addr = args.address ?? "A2";
       return run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
-        if (freeze) ws.freezePanes.freezeAt(ws.getRange(args.address ?? "A2"));
-        else ws.freezePanes.unfreeze();
+        if (freeze) {
+          const { row, col } = parseRange(addr).start;
+          // Excel's freezeAt(A2) freezes BOTH row 1 and column A in desktop builds;
+          // freezeRows / freezeColumns freeze only the intended axis cleanly.
+          if (col === 1 && row > 1 && typeof ws.freezePanes.freezeRows === "function") {
+            ws.freezePanes.freezeRows(row - 1);
+          } else if (row === 1 && col > 1 && typeof ws.freezePanes.freezeColumns === "function") {
+            ws.freezePanes.freezeColumns(col - 1);
+          } else {
+            ws.freezePanes.freezeAt(ws.getRange(addr));
+          }
+        } else {
+          ws.freezePanes.unfreeze();
+        }
         await ctx.sync();
-        return { sheet: ws.name, frozen: freeze, at: freeze ? args.address ?? "A2" : null };
+        return { sheet: ws.name, frozen: freeze, at: freeze ? addr : null };
       });
     },
 
@@ -1081,6 +1113,10 @@ export function extraVerbs(h) {
         const source = ws.getRange(args.source);
         const chart = ws.charts.add(type, source, "Auto");
         if (args.title) chart.title.text = args.title;
+        if (typeof args.left === "number") chart.left = args.left;
+        if (typeof args.top === "number") chart.top = args.top;
+        if (typeof args.width === "number") chart.width = args.width;
+        if (typeof args.height === "number") chart.height = args.height;
         chart.load(["name", "chartType"]);
         await ctx.sync();
         return { sheet: ws.name, chart: chart.name, chart_type: chart.chartType, title: args.title ?? null };

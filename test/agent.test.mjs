@@ -481,3 +481,22 @@ test("a model that cannot see is told so, rather than being sent an image it wil
   assert.equal(result.ok, false);
   assert.match(result.summary, /^llama-local cannot see images/);
 });
+
+test("prepareCapture downscales oversized captures before handing them to the model", async () => {
+  const messages = [{ role: "user", content: "look at it" }];
+  let round = 0;
+  const seenWidths = [];
+  const events = await drain(
+    runAgent({
+      messages,
+      prepareCapture: async (cap) => {
+        seenWidths.push(cap.maxWidth);
+        return { base64: "A".repeat(400), mime: "image/png", bytes: 300, width: 640, height: 360, label: cap.label };
+      },
+      chat: async () => (++round === 1 ? sse([toolCall("c1", "excel.capture_range", JSON.stringify({ width: 640 }))]) : sse([text("resized and legible")])),
+      runTool: async () => ({ base64: "A".repeat(400), mime: "image/png", width: 2400, height: 1350, label: "Sheet1!A1:Z40" }),
+    }),
+  );
+  assert.deepEqual(seenWidths, [640]);
+  assert.ok(types(events).includes("image"));
+});

@@ -105,6 +105,12 @@ function makeWord(opts = {}) {
         state.paragraphs.push(np);
         return wrapParagraph(np);
       },
+      insertTable(rows, cols, loc, values) {
+        const range = { style: null };
+        const tbl = { rows, cols, loc, values: values ?? [], style: null, range, getRange: () => range };
+        state.tables.push(tbl);
+        return tbl;
+      },
       insertOoxml(xml, loc) {
         state.log.push({ op: "para.insertOoxml", xml, loc });
         if (opts.onInsertOoxml) opts.onInsertOoxml(xml, loc);
@@ -130,6 +136,11 @@ function makeWord(opts = {}) {
         if (!opts.noInsertFootnote) range.insertFootnote = (t) => state.log.push({ op: "insertFootnote", t });
         if (!opts.noInsertBookmark) range.insertBookmark = (n) => state.log.push({ op: "insertBookmark", n });
         if (!opts.noInsertEndnote) range.insertEndnote = (t) => state.log.push({ op: "insertEndnote", t });
+        range.insertComment = (t) => {
+          const c = { id: `c_${state.comments.length + 1}`, content: t, load() {} };
+          state.comments.push(c);
+          return c;
+        };
         range.insertContentControl = () => {
           const cc = {
             id: state.contentControls.length + 1,
@@ -1342,4 +1353,169 @@ test("selection error path, snapshot with documentUrl & selection error, navigat
   await assert.rejects(() => word.withLock(async () => { throw new Error("task failed"); }), /task failed/);
   const afterLock = await word.withLock(async () => "recovered");
   assert.equal(afterLock, "recovered");
+});
+
+test("Word append/insert verbs provide 1-click Undo inverses and multi-paragraph delete_range", async () => {
+  const { VERBS } = await import("../src/core/catalogue.js");
+  assert.equal(VERBS["word.delete_range"].preview({ target: "paragraph", index: 1, count: 3 }), "Delete 3 paragraphs from ¶1");
+  assert.equal(VERBS["word.delete_range"].preview({ target: "paragraph", count: 2 }), "Delete 2 paragraphs from ¶0");
+  assert.equal(VERBS["word.delete_range"].preview({ target: "paragraph", index: 0 }), "Delete ¶0");
+
+  const { word, state } = makeWord({ paragraphs: [{ text: "Intro" }] });
+
+  // word.append_paragraphs -> inverse deletes the appended count
+  assert.equal(await word.captureInverse({ verb: "word.append_paragraphs", args: { paragraphs: [] } }), null);
+  assert.equal(await word.captureInverse({ verb: "word.append_paragraphs", args: {} }), null);
+  const invAppend = await word.captureInverse({ verb: "word.append_paragraphs", args: { paragraphs: ["One", "Two"] } });
+  assert.deepEqual(invAppend, { verb: "word.delete_range", args: { target: "paragraph", index: 1, count: 2 } });
+  await word.execute({ verb: "word.append_paragraphs", args: { paragraphs: ["One", "Two"] } });
+  assert.equal(state.paragraphs.length, 3);
+  const undoneAppend = await word.execute(invAppend);
+  assert.equal(undoneAppend.count, 2);
+  assert.equal(state.paragraphs.length, 1);
+
+  // word.insert_text (start, end, after_selection)
+  assert.deepEqual(await word.captureInverse({ verb: "word.insert_text", args: { text: "Top", location: "start" } }), {
+    verb: "word.delete_range",
+    args: { target: "paragraph", index: 0 },
+  });
+  assert.deepEqual(await word.captureInverse({ verb: "word.insert_text", args: { text: "Tail" } }), {
+    verb: "word.delete_range",
+    args: { target: "paragraph", index: 1 },
+  });
+  assert.equal(await word.captureInverse({ verb: "word.insert_text", args: { text: "Mid", location: "after_selection" } }), null);
+
+  // word.insert_heading (start, end, before_paragraph, after_paragraph, after_selection)
+  assert.deepEqual(await word.captureInverse({ verb: "word.insert_heading", args: { text: "H", location: "start" } }), {
+    verb: "word.delete_range",
+    args: { target: "paragraph", index: 0 },
+  });
+  assert.deepEqual(await word.captureInverse({ verb: "word.insert_heading", args: { text: "H", location: "before_paragraph", index: 0 } }), {
+    verb: "word.delete_range",
+    args: { target: "paragraph", index: 0 },
+  });
+  assert.deepEqual(await word.captureInverse({ verb: "word.insert_heading", args: { text: "H", location: "before_paragraph" } }), {
+    verb: "word.delete_range",
+    args: { target: "paragraph", index: 0 },
+  });
+  assert.deepEqual(await word.captureInverse({ verb: "word.insert_heading", args: { text: "H", location: "after_paragraph", index: 0 } }), {
+    verb: "word.delete_range",
+    args: { target: "paragraph", index: 1 },
+  });
+  assert.deepEqual(await word.captureInverse({ verb: "word.insert_heading", args: { text: "H", location: "after_paragraph" } }), {
+    verb: "word.delete_range",
+    args: { target: "paragraph", index: 1 },
+  });
+  assert.deepEqual(await word.captureInverse({ verb: "word.insert_heading", args: { text: "H" } }), {
+    verb: "word.delete_range",
+    args: { target: "paragraph", index: 1 },
+  });
+  assert.equal(await word.captureInverse({ verb: "word.insert_heading", args: { text: "H", location: "after_selection" } }), null);
+
+  // word.insert_list (start, end, after_selection, empty)
+  assert.deepEqual(await word.captureInverse({ verb: "word.insert_list", args: { items: ["A", "B"], location: "start" } }), {
+    verb: "word.delete_range",
+    args: { target: "paragraph", index: 0, count: 2 },
+  });
+  assert.deepEqual(await word.captureInverse({ verb: "word.insert_list", args: { items: ["A", null, "B"] } }), {
+    verb: "word.delete_range",
+    args: { target: "paragraph", index: 1, count: 2 },
+  });
+  assert.equal(await word.captureInverse({ verb: "word.insert_list", args: { items: ["A"], location: "after_selection" } }), null);
+  assert.equal(await word.captureInverse({ verb: "word.insert_list", args: {} }), null);
+
+  // word.apply_redline_diff enables Track Changes by default and respects track: false
+  const red = makeWord({ paragraphs: [{ text: "Old alpha text." }] });
+  const rTracked = await red.word.execute({ verb: "word.apply_redline_diff", args: { index: 0, new_text: "New beta text." } });
+  assert.equal(rTracked.tracked, true);
+  assert.equal(red.state.changeTrackingMode, "Off");
+  const rUntracked = await red.word.execute({ verb: "word.apply_redline_diff", args: { index: 0, new_text: "Final gamma text.", track: false } });
+  assert.equal(rUntracked.tracked, false);
+});
+
+test("Word paragraph-anchored insert_text/insert_table/insert_comment, literal newline cleanup, and tracking mode reporting", async () => {
+  const { word, state } = makeWord({ paragraphs: [{ text: "Alpha" }, { text: "Beta" }] });
+  state.changeTrackingMode = "TrackAll";
+
+  // snapshot & read_paragraphs report active track_changes
+  const snap = await word.execute({ verb: "word.snapshot", args: {} });
+  assert.equal(snap.track_changes, "TrackAll");
+  const read = await word.execute({ verb: "word.read_paragraphs", args: { start: 0, count: 5 } });
+  assert.equal(read.track_changes, "TrackAll");
+
+  // replace_paragraph reports Track Changes note & normalises literal \n while keeping Windows paths
+  const rep = await word.execute({ verb: "word.replace_paragraph", args: { index: 0, text: "Line1\\nLine2 C:\\new\\file" } });
+  assert.match(rep.note, /Track Changes is active/);
+  assert.equal(state.paragraphs[0].text, "Line1\nLine2 C:\\new\\file");
+
+  // insert_text before_paragraph & after_paragraph (plus bounds error & captureInverse)
+  await assert.rejects(() => word.execute({ verb: "word.insert_text", args: { text: "X", location: "before_paragraph", index: 99 } }), /no paragraph 99/);
+  const insBefore = await word.execute({ verb: "word.insert_text", args: { text: "Before\\nZero", location: "before_paragraph", index: 0, style: "Normal" } });
+  assert.equal(insBefore.paragraph, 0);
+  const insAfter = await word.execute({ verb: "word.insert_text", args: { text: "AfterZero", location: "after_paragraph" } });
+  assert.equal(insAfter.paragraph, 1);
+  assert.deepEqual(await word.captureInverse({ verb: "word.insert_text", args: { text: "X", location: "before_paragraph", index: 2 } }), { verb: "word.delete_range", args: { target: "paragraph", index: 2 } });
+  assert.deepEqual(await word.captureInverse({ verb: "word.insert_text", args: { text: "X", location: "before_paragraph" } }), { verb: "word.delete_range", args: { target: "paragraph", index: 0 } });
+  assert.deepEqual(await word.captureInverse({ verb: "word.insert_text", args: { text: "X", location: "after_paragraph", index: 1 } }), { verb: "word.delete_range", args: { target: "paragraph", index: 2 } });
+  assert.deepEqual(await word.captureInverse({ verb: "word.insert_text", args: { text: "X", location: "after_paragraph" } }), { verb: "word.delete_range", args: { target: "paragraph", index: 1 } });
+  assert.equal(await word.captureInverse({ verb: "word.insert_text", args: { text: "X", location: "before_selection" } }), null);
+
+  // insert_table start, before_paragraph, after_paragraph, bounds error
+  await assert.rejects(() => word.execute({ verb: "word.insert_table", args: { rows: 1, cols: 1, location: "before_paragraph", index: 99 } }), /no paragraph 99/);
+  const tblStart = await word.execute({ verb: "word.insert_table", args: { rows: 1, cols: 2, location: "start" } });
+  assert.equal(tblStart.paragraph, 0);
+  const tblBefore = await word.execute({ verb: "word.insert_table", args: { rows: 1, cols: 2, location: "before_paragraph", index: 0 } });
+  assert.equal(tblBefore.paragraph, 0);
+  const tblAfter = await word.execute({ verb: "word.insert_table", args: { rows: 1, cols: 2, location: "after_paragraph" } });
+  assert.equal(tblAfter.paragraph, 1);
+
+  // insert_comment with paragraph index (and bounds error) + selection fallback
+  await assert.rejects(() => word.execute({ verb: "word.insert_comment", args: { index: 99, text: "OOB" } }), /no paragraph 99/);
+  const cIdx = await word.execute({ verb: "word.insert_comment", args: { index: 0, text: "Check ¶0" } });
+  assert.equal(cIdx.paragraph, 0);
+  assert.ok(cIdx.anchor);
+  const cIdxEmpty = await word.execute({ verb: "word.insert_comment", args: { index: 0 } });
+  assert.equal(cIdxEmpty.paragraph, 0);
+  const cSel = await word.execute({ verb: "word.insert_comment", args: { text: "Selection note" } });
+  assert.equal(typeof cSel.on_text, "string");
+
+  // insert_table resets cell paragraph style to Normal (never inherits Heading 1)
+  assert.equal(state.tables.at(-1).range.style, "Normal");
+
+  // insert_content_control with location start/end/before_paragraph/after_paragraph (+ bounds error)
+  const ccStart = await word.execute({ verb: "word.insert_content_control", args: { tag: "t_start", location: "start", text: "Top" } });
+  assert.equal(ccStart.paragraph, 0);
+  const ccEnd = await word.execute({ verb: "word.insert_content_control", args: { tag: "t_end", location: "end" } });
+  assert.equal(typeof ccEnd.paragraph, "number");
+  const ccBefore = await word.execute({ verb: "word.insert_content_control", args: { tag: "t_bef", location: "before_paragraph", index: 0, text: "Before" } });
+  assert.equal(ccBefore.paragraph, 0);
+  const ccAfter = await word.execute({ verb: "word.insert_content_control", args: { tag: "t_aft", location: "after_paragraph" } });
+  assert.equal(ccAfter.paragraph, 1);
+  const ccSel = await word.execute({ verb: "word.insert_content_control", args: { tag: "t_sel", location: "selection", text: "SelText" } });
+  assert.equal(ccSel.tag, "t_sel");
+  assert.equal(ccSel.paragraph, undefined);
+  await assert.rejects(
+    () => word.execute({ verb: "word.insert_content_control", args: { tag: "t_oob", location: "before_paragraph", index: 99 } }),
+    /no paragraph 99/,
+  );
+
+  // search_replace inverse checks whether query exists (returns inverse on match, null on 0 matches or search error)
+  state.changeTrackingMode = "Off";
+  const invMatch = await word.captureInverse({ verb: "word.search_replace", args: { query: "Top", replace: "Bottom" } });
+  assert.deepEqual(invMatch, { verb: "word.search_replace", args: { query: "Bottom", replace: "Top", all: false } });
+  const invNoMatch = await word.captureInverse({ verb: "word.search_replace", args: { query: "NOT_PRESENT_999", replace: "X" } });
+  assert.equal(invNoMatch, null);
+  const badWord = createWordAdapter({
+    Word: {
+      run: (fn) => fn({
+        document: {
+          body: { search() { throw new Error("search failed"); } },
+          changeTrackingMode: "Off",
+          load() {},
+        },
+        sync: async () => {},
+      }),
+    },
+  });
+  assert.equal(await badWord.captureInverse({ verb: "word.search_replace", args: { query: "Top", replace: "X" } }), null);
 });

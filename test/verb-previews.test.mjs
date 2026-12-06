@@ -211,7 +211,13 @@ test("remaining preview branches across Outlook, PowerPoint, Word, and Excel", (
   assert.match(preview("word.insert_list", { style: "number", items: ["a", "b"] }), /numbered list of 2/);
   assert.match(preview("word.insert_image", { attachment: "pic.png", location: "after_selection" }), /attached picture pic\.png at the selection/);
   assert.match(preview("word.resolve_comment", { comment_id: "c1", resolved: false }), /Reopen comment c1/);
-  assert.match(preview("word.delete_range", { target: "paragraph", index: 2 }), /Delete paragraph 3/);
+  assert.match(preview("word.delete_range", { target: "paragraph", index: 2 }), /Delete ¶2/);
+  assert.match(preview("word.delete_range", { target: "paragraph" }), /Delete ¶0/);
+  assert.match(preview("word.insert_text", { location: "before_paragraph", index: 1, text: "Hello" }), /before ¶1/);
+  assert.match(preview("word.insert_text", { location: "after_paragraph", text: "Hello" }), /after ¶0/);
+  assert.match(preview("word.insert_table", { rows: 2, cols: 2, location: "before_paragraph", index: 1 }), /before ¶1/);
+  assert.match(preview("word.insert_table", { rows: 2, cols: 2, location: "after_paragraph" }), /after ¶0/);
+  assert.match(preview("word.insert_comment", { index: 3, text: "Check" }), /Comment on ¶3/);
   assert.match(preview("word.format_paragraph", { target: "selection" }), /Format selected text/);
   assert.match(preview("word.insert_section_break", { kind: "continuous" }), /continuous section break/);
   assert.match(preview("word.read_tables", { index: 1 }), /Read table 2/);
@@ -248,6 +254,10 @@ test("remaining preview branches across Outlook, PowerPoint, Word, and Excel", (
   assert.match(preview("excel.sort_pivot", { pivot: "P1", field: "Sales", order: "desc" }), /by Sales, largest first/);
   assert.match(preview("excel.conditional_format", { address: "A1:A5", rule: "color_scale" }), /Colour scale/);
   assert.match(preview("excel.conditional_format", { address: "A1:A5", rule: "data_bar" }), /Data bars/);
+  assert.match(preview("excel.conditional_format", { address: "A1:A5", rule: "above_average" }), /above average/);
+  assert.match(preview("excel.conditional_format", { address: "A1:A5", rule: "below_average" }), /below average/);
+  assert.match(preview("excel.conditional_format", { address: "A1:A5", rule: "custom_formula", formula: "=A1>0" }), /matching =A1>0/);
+  assert.match(preview("excel.conditional_format", { address: "A1:A5", rule: "custom_formula", value: "=A1<0" }), /matching =A1<0/);
   assert.match(preview("excel.data_validation", { address: "A1", type: "clear" }), /Remove data validation/);
   assert.match(preview("excel.data_validation", { address: "A1", type: "list", values: ["Yes", "No"] }), /Drop-down list.*Yes, No/);
   assert.match(preview("excel.data_validation", { address: "A1", type: "list" }), /Drop-down list/);

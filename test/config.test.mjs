@@ -13,6 +13,7 @@ import {
   upsertProfile,
 } from "../src/core/settings.js";
 import {
+  CONFIG_HOSTS,
   configFilePath,
   decodeWebKitOrigin,
   encodeWebKitOrigin,
@@ -31,7 +32,7 @@ process.on("exit", () => {
   for (const h of homes) rmSync(h, { recursive: true, force: true });
 });
 
-function fakeHome(containers = HOSTS.map((h) => h.container)) {
+function fakeHome(containers = CONFIG_HOSTS.map((h) => h.container)) {
   const home = mkdtempSync(join(tmpdir(), "llm-office-config-"));
   homes.push(home);
   for (const c of containers) {
@@ -142,12 +143,12 @@ test("CLI set --sync writes 0600 unified config and syncs Excel, Word, and Power
     assert.equal(read.settings.allowWrites, true);
   }
 
-  // show --json redacts secrets and reports all 3 hosts in-sync
+  // show --json redacts secrets and reports all 4 hosts in-sync
   const show = runCli(["show", "--home", home, "--platform", "darwin", "--url", PAGES_URL, "--json"]);
   assert.equal(show.code, 0);
   assert.ok(!show.out.includes("sk-local-test-123"), "show must redact secrets by default");
   const parsed = JSON.parse(show.out);
-  assert.deepEqual(parsed.hosts.map((h) => h.status), ["in-sync", "in-sync", "in-sync"]);
+  assert.deepEqual(parsed.hosts.map((h) => h.status), ["in-sync", "in-sync", "in-sync", "in-sync"]);
 
   // Re-syncing when already identical is a clean no-op ("unchanged")
   const again = runCli(["sync", "--home", home, "--platform", "darwin", "--url", PAGES_URL]);

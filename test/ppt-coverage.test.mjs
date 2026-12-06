@@ -1482,6 +1482,18 @@ test("match_size, normalize_typography, and export_rehearsal_script cover all re
   assert.equal(script.total_words, 5);
   assert.equal(script.script[1].title, "Slide 2");
   assert.equal(script.script[2].notes, "");
+
+  // export_rehearsal_script on host without notesSlide reports notes_supported: false and picks TextBox title
+  const noNotesDeck = makeDeck({
+    withNotes: false,
+    slideConfigs: [{ shapes: [makeShape("TextBox 1", "Appendix")] }],
+  });
+  noNotesDeck.PowerPoint.Slide = class {};
+  const ptNoNotes = createPptAdapter({ PowerPoint: noNotesDeck.PowerPoint, office: noNotesDeck.office });
+  const noNotesScript = await ptNoNotes.execute({ verb: "ppt.export_rehearsal_script", args: {} });
+  assert.equal(noNotesScript.notes_supported, false);
+  assert.match(noNotesScript.note, /notes/i);
+  assert.equal(noNotesScript.script[0].title, "Appendix");
 });
 
 // ────────────────────────────────────────── completeInverse, captureInverse, selection, navigate, preview, withLock
@@ -1617,4 +1629,124 @@ test("selection, navigate, preview, and withLock cover every branch", async () =
   await assert.rejects(() => nav.pt.withLock(async () => { throw new Error("fail lock"); }), /fail lock/);
   const afterReject = await nav.pt.withLock(async () => "recovered");
   assert.equal(afterReject, "recovered");
+});
+
+test("ppt.read_slides batch reader covers empty, default, explicit ranges, errors, and per-slide isolation", async () => {
+  const { VERBS } = await import("../src/core/catalogue.js");
+  assert.equal(VERBS["ppt.read_slides"].preview({}), "Read slides 1–10");
+  assert.equal(VERBS["ppt.read_slides"].preview({ from: 5, to: 14 }), "Read slides 6–15");
+
+  // Empty deck
+  const empty = makeDeck({ slides: 0 });
+  assert.deepEqual(await empty.pt.execute({ verb: "ppt.read_slides", args: {} }), { count: 0, from: 0, to: -1, slides: [] });
+
+  // Multi-slide deck (25 slides): default 10-slide chunk returns next_from
+  const big = makeDeck({ slides: 25 });
+  const firstBatch = await big.pt.execute({ verb: "ppt.read_slides", args: {} });
+  assert.equal(firstBatch.count, 25);
+  assert.equal(firstBatch.from, 0);
+  assert.equal(firstBatch.to, 9);
+  assert.equal(firstBatch.slides.length, 10);
+  assert.equal(firstBatch.next_from, 10);
+
+  // Explicit final chunk omits next_from and clamps `to` to total - 1
+  const tail = await big.pt.execute({ verb: "ppt.read_slides", args: { from: 20, to: 30, include_notes: true } });
+  assert.equal(tail.from, 20);
+  assert.equal(tail.to, 24);
+  assert.equal(tail.slides.length, 5);
+  assert.equal(tail.next_from, undefined);
+
+  // Validation: invalid bounds and > 20 slides refused
+  await assert.rejects(() => big.pt.execute({ verb: "ppt.read_slides", args: { from: -1, to: 2 } }), /valid slide indexes/);
+  await assert.rejects(() => big.pt.execute({ verb: "ppt.read_slides", args: { from: 5, to: 2 } }), /valid slide indexes/);
+  await assert.rejects(() => big.pt.execute({ verb: "ppt.read_slides", args: { from: 0, to: 24 } }), /at most 20 slides/);
+
+  // Per-slide isolation: if one slide throws inside read_slide, sibling slides still succeed
+  const flaky = makeDeck({ slides: 3 });
+  const origSync = flaky.PowerPoint.run;
+  let calls = 0;
+  flaky.PowerPoint.run = async (fn) => {
+    calls += 1;
+    if (calls === 3) throw new Error("slide 1 sync boom"); // 1=total count, 2=slide 0, 3=slide 1
+    if (calls === 4) throw "string boom"; // slide 2 non-Error throw
+    return origSync(fn);
+  };
+  const partial = await flaky.pt.execute({ verb: "ppt.read_slides", args: { from: 0, to: 2 } });
+  assert.equal(partial.slides.length, 3);
+  assert.equal(partial.slides[0].error, undefined);
+  assert.match(partial.slides[1].error, /slide 1 sync boom/);
+  assert.match(partial.slides[2].error, /string boom/);
+});
+
+test("ppt.set_slide_background warns on dark background behind existing text and coverReport catches tables and images", async () => {
+  // Dark background behind existing text (plus a textless picture) -> contrast_warning
+  const darkWithText = makeDeck({
+    slideConfigs: [
+      {
+        shapes: [
+          makeShape("Title 1", "Executive Overview", { left: 40, top: 40, width: 600, height: 60 }),
+          makeShape("Pic 1", "", { type: "Image", left: 40, top: 200, width: 100, height: 100, textFrame: null }),
+        ],
+      },
+    ],
+  });
+  const bgWarn = await darkWithText.pt.execute({ verb: "ppt.set_slide_background", args: { slide: 0, color: "#0B2545" } });
+  assert.equal(bgWarn.recommended_text_color, "#FFFFFF");
+  assert.match(bgWarn.contrast_warning, /Dark background #0B2545.*Title 1/);
+
+  // Dark background on blank slide (no text shapes) -> no contrast_warning
+  const darkBlank = makeDeck({ slides: 1 });
+  darkBlank.slides[0].shapes.items = [];
+  const bgBlank = await darkBlank.pt.execute({ verb: "ppt.set_slide_background", args: { slide: 0, color: "#0B2545" } });
+  assert.equal(bgBlank.contrast_warning, undefined);
+
+  // Light background -> no contrast_warning
+  const lightDeck = makeDeck({ slides: 1 });
+  const bgLight = await lightDeck.pt.execute({ verb: "ppt.set_slide_background", args: { slide: 0, color: "#F8FAFC" } });
+  assert.equal(bgLight.contrast_warning, undefined);
+
+  // coverReport catches covering a table ([table]) and an image ([image]) while ignoring bare textless geometry & zero-box shapes
+  const overlapDeck = makeDeck({
+    slideConfigs: [
+      {
+        shapes: [
+          makeShape("NoBox", "Hidden", { left: NaN, top: NaN, width: NaN, height: NaN }),
+          makeShape("Table 1", "", { type: "Table", left: 40, top: 100, width: 400, height: 200, textFrame: null }),
+          makeShape("Picture 1", "", { type: "Image", left: 500, top: 100, width: 300, height: 200, textFrame: null }),
+          makeShape("Decor 1", "", { type: "GeometricShape", left: 40, top: 100, width: 800, height: 200 }),
+        ],
+      },
+    ],
+  });
+  const cov = await overlapDeck.pt.execute({
+    verb: "ppt.add_shape",
+    args: { slide: 0, shape: "rectangle", left: 40, top: 100, width: 760, height: 200, fill: "#FFFFFF" },
+  });
+  assert.ok(cov.covers.some((c) => c.name === "Table 1" && c.text === "[table]"), JSON.stringify(cov.covers));
+  assert.ok(cov.covers.some((c) => c.name === "Picture 1" && c.text === "[image]"), JSON.stringify(cov.covers));
+  assert.ok(!cov.covers.some((c) => c.name === "Decor 1"));
+
+  // deck_audit catches image-over-bullets overlap and empty body placeholders behind added shapes
+  const auditDeck = makeDeck({
+    slideConfigs: [
+      {
+        shapes: [
+          makeShape("Title 1", "Q3 Results", { left: 40, top: 20, width: 800, height: 60 }),
+          makeShape("Content Placeholder 2", "", { left: 40, top: 120, width: 600, height: 300 }),
+          makeShape("Body Text", "Bullet one\nBullet two", { left: 40, top: 120, width: 500, height: 260 }),
+          makeShape("Chart Picture", "", { type: "Image", left: 40, top: 120, width: 500, height: 260, textFrame: null }),
+        ],
+      },
+      {
+        // Blank slide with a top-band TextBox title -> NOT flagged as untitled!
+        shapes: [
+          makeShape("TextBox 1", "Q4 Performance Overview", { left: 40, top: 24, width: 700, height: 50 }),
+        ],
+      },
+    ],
+  });
+  const audited = await auditDeck.pt.execute({ verb: "ppt.deck_audit", args: {} });
+  assert.deepEqual(audited.untitled_slides, []);
+  assert.ok(audited.overlaps.some((o) => o.shapes.includes("Chart Picture") && o.shapes.includes("Body Text")), JSON.stringify(audited.overlaps));
+  assert.ok(audited.placeholders.some((p) => p.shape === "Content Placeholder 2"), JSON.stringify(audited.placeholders));
 });

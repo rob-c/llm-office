@@ -24,10 +24,21 @@ def("ppt", "snapshot", {
 
 def("ppt", "read_slide", {
   risk: RISK.READ,
-  description: "Read one slide's shapes and text.",
+  description: "Read one slide's shapes and text. For reviewing multiple slides, prefer ppt.read_slides to read up to 20 slides per call.",
   parameters: { index: S.index, include_notes: { type: "boolean" } },
   required: ["index"],
   preview: (a) => `Read slide ${(a.index ?? 0) + 1}`,
+});
+
+def("ppt", "read_slides", {
+  risk: RISK.READ,
+  description: "Read shapes and text for a range of slides in one call (up to 20 slides at a time). Use this instead of calling ppt.read_slide repeatedly when reviewing or auditing multi-slide decks.",
+  parameters: {
+    from: { type: "integer", description: "First slide, as an index from 0. Default 0." },
+    to: { type: "integer", description: "Last slide, inclusive. Default: up to 10 slides from `from` (max 20 slides per call)." },
+    include_notes: { type: "boolean", description: "Include speaker notes for each slide when available." },
+  },
+  preview: (a) => `Read slides ${(a.from ?? 0) + 1}–${a.to != null ? a.to + 1 : (a.from ?? 0) + 10}`,
 });
 
 def("ppt", "list_layouts", {
@@ -95,7 +106,7 @@ def("ppt", "add_slide", {
     layout: { type: "string", description: "Layout name or index. Use list_layouts first." },
     title: { type: "string" },
     bullets: { type: "array", items: { type: "string" }, description: "Body bullets, one per paragraph." },
-    notes: { type: "string", description: "Speaker notes for this slide. Write them in the same call when the user asks for notes." },
+    notes: { type: "string", description: "Speaker notes for this new slide (when speaker notes are supported in this PowerPoint build). Never use add_slide to add notes to an existing slide." },
     position: { type: "integer", description: "Zero-based insert position; default end." },
   },
   required: ["layout"],

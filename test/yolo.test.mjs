@@ -95,7 +95,7 @@ test("a tick past the expiry drops back to review and says why", () => {
   const tick = tickYolo({ armed: { expiresAt: 1000 }, now: 5000 });
   assert.equal(tick.mode, "review");
   assert.equal(tick.drop, true);
-  assert.match(tick.notice, /^YOLO ended \(no activity for 30 minutes\) — back to review mode\.$/);
+  assert.match(tick.notice, /^Auto mode ended \(no activity for 30 minutes\) — back to review mode\.$/);
 });
 
 test("a tick with nothing armed changes nothing at all", () => {
@@ -113,7 +113,7 @@ test("a live tick keeps yolo, and carries the countdown", () => {
 test("a live tick in the last minute warns without dropping", () => {
   const tick = tickYolo({ armed: { expiresAt: 10 * MINUTE }, now: 10 * MINUTE - 1000 });
   assert.equal(tick.mode, "yolo");
-  assert.equal(tick.notice, "YOLO ends in under a minute.");
+  assert.equal(tick.notice, "Auto mode ends in under a minute.");
 });
 
 test("a document change drops yolo on the next tick", () => {
@@ -141,5 +141,5 @@ test("a part-second counts up, so the pill never shows 0:00 while yolo is still 
 });
 
 test("the notice for an ending from outside the clock is one sentence", () => {
-  assert.equal(endedBecause("the document changed"), "YOLO ended (the document changed) — back to review mode.");
+  assert.equal(endedBecause("the document changed"), "Auto mode ended (the document changed) — back to review mode.");
 });

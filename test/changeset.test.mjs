@@ -543,3 +543,15 @@ test("every verb the runner accepts is a verb the catalogue defines", () => {
     assert.ok(VERBS[name], name);
   }
 });
+
+test("identical queued pending changes are deduplicated instead of piling up", async () => {
+  const set = new Changeset();
+  const runner = createActionRunner({ adapter: fakeAdapter({ kind: "word" }), changeset: set, mode: "yolo" });
+  const first = await runner.run("word.delete_range", { target: "paragraph", index: 2 });
+  const second = await runner.run("word.delete_range", { target: "paragraph", index: 2 });
+  assert.equal(first.queued, true);
+  assert.equal(second.queued, true);
+  assert.equal(second.duplicate, true);
+  assert.equal(second.changeId, first.changeId);
+  assert.equal(set.pending.length, 1);
+});

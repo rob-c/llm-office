@@ -138,20 +138,24 @@ def("word", "read_fields", {
 
 def("word", "insert_text", {
   risk: RISK.ADDITIVE,
-  reversible: false,
-  description: "Insert a new paragraph at the start or end of the document, or text just before or after the selection. The result says which paragraph it landed at.",
+  reversible: true,
+  description: "Insert a new paragraph at the start or end of the document, before or after a paragraph by zero-based index, or text just before or after the selection. The result says which paragraph it landed at.",
   parameters: {
-    location: { type: "string", enum: ["start", "end", "after_selection", "before_selection"] },
+    location: { type: "string", enum: ["start", "end", "before_paragraph", "after_paragraph", "after_selection", "before_selection"] },
+    index: { type: "integer", description: "Zero-based paragraph index; required for before_paragraph / after_paragraph." },
     text: S.text,
     style: { type: "string" },
   },
   required: ["text"],
-  preview: (a) => `Insert ${clip(a.text, 50)} at the ${a.location ?? "end"}`,
+  preview: (a) =>
+    a.location === "before_paragraph" || a.location === "after_paragraph"
+      ? `Insert “${clip(a.text, 50)}” ${a.location === "before_paragraph" ? "before" : "after"} ¶${a.index ?? 0}`
+      : `Insert ${clip(a.text, 50)} at the ${a.location ?? "end"}`,
 });
 
 def("word", "append_paragraphs", {
   risk: RISK.ADDITIVE,
-  reversible: false,
+  reversible: true,
   description: "Append paragraphs at the end of the document. The result says which paragraph they start at.",
   parameters: {
     paragraphs: { type: "array", items: { type: "string" } },
@@ -242,7 +246,7 @@ def("word", "insert_table", {
   risk: RISK.ADDITIVE,
   reversible: false,
   requires: { set: "WordApi", version: "1.3" },
-  description: "Insert a table at the end of the document, or at the start of an empty one. The result says which paragraph the table landed at; colour a cell with set_table_cell rather than rebuilding the table.",
+  description: "Insert a table at the end or start of the document, or before/after a paragraph by zero-based index. The result says which paragraph the table landed at; colour a cell with set_table_cell rather than rebuilding the table.",
   parameters: {
     rows: { type: "integer" },
     cols: { type: "integer" },
@@ -251,20 +255,28 @@ def("word", "insert_table", {
       description: "Optional rows of cell text: [[\"a\",\"b\"],[\"c\",\"d\"]].",
       items: { type: "array", items: { type: "string" } },
     },
+    location: { type: "string", enum: ["end", "start", "before_paragraph", "after_paragraph"] },
+    index: { type: "integer", description: "Zero-based paragraph index for before_paragraph / after_paragraph." },
     style: { type: "string" },
   },
   required: ["rows", "cols"],
-  preview: (a) => `Insert a ${a.rows}×${a.cols} table`,
+  preview: (a) =>
+    a.location === "before_paragraph" || a.location === "after_paragraph"
+      ? `Insert a ${a.rows}×${a.cols} table ${a.location === "before_paragraph" ? "before" : "after"} ¶${a.index ?? 0}`
+      : `Insert a ${a.rows}×${a.cols} table`,
 });
 
 def("word", "insert_comment", {
   risk: RISK.ADDITIVE,
   reversible: true,
   requires: { set: "WordApi", version: "1.4" },
-  description: "Attach a comment to the selection.",
-  parameters: { text: S.text },
+  description: "Attach a comment to a specific paragraph (by zero-based index) or to the current selection.",
+  parameters: {
+    text: S.text,
+    index: { type: "integer", description: "Zero-based paragraph index to anchor the comment on. Omit to comment on the selection." },
+  },
   required: ["text"],
-  preview: (a) => `Comment on the selection: “${clip(a.text, 40)}”`,
+  preview: (a) => `${Number.isInteger(a.index) ? `Comment on ¶${a.index}` : "Comment on the selection"}: “${clip(a.text, 40)}”`,
 });
 
 def("word", "delete_comment", {
@@ -364,7 +376,7 @@ def("word", "delete_table_row", {
 
 def("word", "insert_list", {
   risk: RISK.ADDITIVE,
-  reversible: false,
+  reversible: true,
   requires: { set: "WordApi", version: "1.3" },
   description: "Insert a bulleted or numbered list, one paragraph per item, using the document's own list style. The result says which paragraph the first item landed at.",
   parameters: {
@@ -439,10 +451,14 @@ def("word", "set_page_setup", {
 def("word", "delete_range", {
   risk: RISK.DESTRUCTIVE,
   reversible: false,
-  description: "Delete the selection, or one paragraph by index. Cannot be undone.",
-  parameters: { target: { type: "string", enum: ["selection", "paragraph"] }, index: S.index },
+  description: "Delete the selection, or one or more consecutive paragraphs by index. Cannot be undone.",
+  parameters: {
+    target: { type: "string", enum: ["selection", "paragraph"] },
+    index: S.index,
+    count: { type: "integer", description: "How many consecutive paragraphs to delete starting at index. Default 1." },
+  },
   required: ["target"],
-  preview: (a) => (a.target === "paragraph" ? `Delete paragraph ${(a.index ?? 0) + 1}` : "Delete the selection"),
+  preview: (a) => (a.target === "paragraph" ? (a.count > 1 ? `Delete ${a.count} paragraphs from ¶${a.index ?? 0}` : `Delete ¶${a.index ?? 0}`) : "Delete the selection"),
 });
 
 def("word", "list_tracked_changes", {
@@ -498,7 +514,7 @@ def("word", "format_paragraph", {
 
 def("word", "insert_heading", {
   risk: RISK.ADDITIVE,
-  reversible: false,
+  reversible: true,
   description: "Insert a styled heading (Heading 1–6) at the start, end, selection, or before/after a paragraph index.",
   parameters: {
     text: S.text,
@@ -592,10 +608,11 @@ def("word", "apply_redline_diff", {
   risk: RISK.OVERWRITE,
   reversible: true,
   description:
-    "Surgically edit one paragraph by applying only the minimal word-level changes between its current text and `new_text`. With Track Changes enabled, produces clean word-by-word redlines instead of deleting and retyping the whole paragraph.",
+    "Surgically edit one paragraph by applying only the minimal word-level changes between its current text and `new_text`. Automatically enables Track Changes for the edit (restoring the previous setting afterwards) unless `track: false` is passed, producing clean word-by-word redlines.",
   parameters: {
     index: { ...S.index, description: "Zero-based paragraph index." },
     new_text: { type: "string", description: "Target text for the paragraph." },
+    track: { type: "boolean", description: "Automatically wrap this edit in Track Changes and restore afterwards. Default true." },
   },
   required: ["index", "new_text"],
   preview: (a) => `Apply surgical redline diff to paragraph ${a.index ?? 0}`,
@@ -611,12 +628,13 @@ def("word", "list_content_controls", {
 def("word", "insert_content_control", {
   risk: RISK.ADDITIVE,
   reversible: false,
-  description: "Wrap a paragraph (by index) or the current selection in a tagged Word Content Control for reusable templates and forms.",
+  description: "Insert or wrap a tagged Word Content Control for reusable templates and forms. Give location ('end', 'start', 'before_paragraph', 'after_paragraph') to create a clean new paragraph for it, index to wrap an existing paragraph, or omit both to wrap the selection.",
   parameters: {
     tag: { type: "string", description: "Machine-readable tag name, e.g. 'ClientName'." },
     title: { type: "string", description: "Visible label shown on the control tab." },
     text: { type: "string", description: "Optional text to place inside the control." },
-    index: { type: "integer", description: "Optional zero-based paragraph index; omit to wrap the selection." },
+    location: { type: "string", enum: ["end", "start", "before_paragraph", "after_paragraph", "selection"], description: "Where to place a new paragraph for the control. Default: wrap paragraph at index, or selection." },
+    index: { type: "integer", description: "Optional zero-based paragraph index." },
   },
   required: ["tag"],
   preview: (a) => `Insert content control “${a.title || a.tag}”`,

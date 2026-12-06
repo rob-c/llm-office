@@ -15,12 +15,42 @@ function clip(text, max = 140) {
   return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean;
 }
 
+const TRAILING_STOP = new Set([
+  "a", "about", "an", "and", "as", "at", "between", "by", "comparing", "containing",
+  "for", "from", "highlighting", "in", "including", "into", "its", "matching",
+  "my", "of", "on", "or", "our", "showing", "that", "the", "their",
+  "these", "this", "those", "to", "using", "via", "when", "where", "which",
+  "with", "without", "your",
+]);
+
+const TRAILING_INFINITIVE = new Set([
+  "add", "apply", "be", "build", "check", "compare", "confirm", "create",
+  "do", "edit", "find", "format", "get", "have", "keep", "make", "review",
+  "run", "see", "set", "show", "update", "use", "verify", "view",
+]);
+
 function shortLabel(prompt) {
   const clean = String(prompt).replace(/^[/•\-*\d.)\s]+/, "").trim();
-  const firstClause = clean.split(/[,.;:–—]/)[0].trim();
+  const firstClause = clean.split(/(?:[.;:–—]\s+|,\s+|\s+[–—]\s+)/)[0].trim();
   const words = firstClause.split(/\s+/);
   if (words.length <= 5 && firstClause.length <= 32) return firstClause;
-  return words.slice(0, 4).join(" ").replace(/[,:;]+$/, "");
+  const picked = [];
+  let len = 0;
+  for (const word of words) {
+    const nextLen = len ? len + 1 + word.length : word.length;
+    if (picked.length >= 2 && (picked.length >= 6 || nextLen > 32)) break;
+    picked.push(word);
+    len = nextLen;
+  }
+  while (
+    picked.length > 2 &&
+    (TRAILING_STOP.has(picked[picked.length - 1].toLowerCase()) ||
+      (picked[picked.length - 2].toLowerCase() === "to" &&
+        TRAILING_INFINITIVE.has(picked[picked.length - 1].toLowerCase())))
+  ) {
+    picked.pop();
+  }
+  return picked.join(" ").replace(/\s*\([^)]*$/, "").replace(/[,:;]+$/, "");
 }
 
 function normaliseKey(text) {
@@ -97,7 +127,7 @@ function targetRef(action) {
   return addr || sheet || "";
 }
 
-function workflowSuggestions({ host, actions = [], selection = null, turnCount = 0 }) {
+function workflowSuggestions({ host, actions = [], selection = null, turnCount = 0, supportedVerbs = null }) {
   const names = new Set(actions.map((a) => a?.name).filter(Boolean));
   const out = [];
   const add = (label, prompt, source = "workflow") => out.push({ label, prompt, source });
@@ -185,19 +215,22 @@ function workflowSuggestions({ host, actions = [], selection = null, turnCount =
   } else if (host === "powerpoint") {
     const audited = lastActionOf(actions, ["ppt.deck_audit"]);
     const built = lastActionOf(actions, ["ppt.add_slide", "ppt.add_callout_card", "ppt.add_chart", "ppt.add_shape", "ppt.add_table"]);
+    const canNotes = !Array.isArray(supportedVerbs) || supportedVerbs.length === 0 || supportedVerbs.includes("ppt.set_notes");
 
     if (audited) {
       add("Fix layout issues", "Fix overlapping shapes, align elements cleanly, and trim overly dense slides");
-      add("Add speaker notes", "Write concise 3-bullet presenter speaker notes for every slide missing them");
+      if (canNotes) add("Add speaker notes", "Write concise 3-bullet presenter speaker notes for every slide missing them");
       add("Polish typography", "Standardize fonts, visual hierarchy, and callout card styling across the deck");
     } else if (built || turnCount > 0) {
-      add("Audit deck", "Run a deck audit to check for overlapping shapes, dense slides, and missing speaker notes");
+      add("Audit deck", "Run a deck audit to check for overlapping shapes, dense slides, and layout issues");
       add("Align shapes", "Align and evenly distribute shapes on the current slide");
-      add("Add speaker notes", "Add concise presenter speaker notes to the slides we just updated");
+      if (canNotes) add("Add speaker notes", "Add concise presenter speaker notes to the slides we just updated");
+      else add("Polish typography", "Standardize title and body typography across the deck");
     } else {
-      add("Audit deck", "Run a full deck audit for layout overlaps, text density, and missing speaker notes", "starter");
+      add("Audit deck", "Run a full deck audit for layout overlaps, text density, and untitled slides", "starter");
       add("Add KPI slide", "Add an executive KPI summary slide with 3 styled callout cards", "starter");
-      add("Speaker notes", "Write crisp 3-bullet speaker notes for slides that currently have none", "starter");
+      if (canNotes) add("Speaker notes", "Write crisp 3-bullet speaker notes for slides that currently have none", "starter");
+      else add("Check theme", "Inspect the deck theme and summarize slide layouts and colors", "starter");
     }
   } else if (host === "outlook") {
     const readMsg = lastActionOf(actions, ["outlook.read_message", "outlook.read_appointment", "outlook.read_draft"]);
@@ -234,6 +267,7 @@ export function suggestNextQueries({
   selection = null,
   lastUserPrompt = "",
   turnCount = 0,
+  supportedVerbs = null,
   limit = 3,
 } = {}) {
   const merged = [];
@@ -260,7 +294,7 @@ export function suggestNextQueries({
       source: "workflow",
     });
   }
-  for (const s of workflowSuggestions({ host, actions, selection, turnCount })) {
+  for (const s of workflowSuggestions({ host, actions, selection, turnCount, supportedVerbs })) {
     if (merged.length >= limit) break;
     push(s);
   }

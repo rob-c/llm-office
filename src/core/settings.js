@@ -15,6 +15,8 @@ export const STORAGE_KEY = "llm-office.settings.v1";
 
 /** How a request proves who is asking. `none` is for servers with auth switched off. */
 export const AUTH_KINDS = ["bearer", "basic", "header", "none"];
+/** Whether the configured model can see images & document captures. */
+export const VISION_MODES = ["auto", "on", "off"];
 
 /** A settings object with nothing in it. Never a default server: there isn't one. */
 export const DEFAULTS = Object.freeze({
@@ -32,6 +34,8 @@ export const DEFAULTS = Object.freeze({
   allowWrites: false,
   /** Follow the open document's formatting conventions in the system prompt. */
   followConventions: true,
+  /** Whether the configured model can see images: auto (from /models metadata, off if unknown), on, or off. */
+  visionMode: "auto",
   /** ISO timestamp once the in-pane first-run walkthrough has been completed. */
   onboardedAt: "",
   /** Local-only sensitivity label policy (never contacts any service). */
@@ -138,6 +142,7 @@ export function normalise(settings) {
   out.toolsEnabled = settings?.toolsEnabled === undefined ? DEFAULTS.toolsEnabled : Boolean(settings.toolsEnabled);
   out.allowWrites = Boolean(settings?.allowWrites);
   out.followConventions = settings?.followConventions === undefined ? DEFAULTS.followConventions : Boolean(settings.followConventions);
+  out.visionMode = VISION_MODES.includes(settings?.visionMode) ? settings.visionMode : DEFAULTS.visionMode;
   out.onboardedAt = String(settings?.onboardedAt ?? "").trim();
   out.labelPolicy = normaliseLabelPolicy(settings?.labelPolicy);
   const seen = new Set();

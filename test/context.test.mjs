@@ -7,7 +7,8 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_RATIO, KEEP_TOOL_RESULTS, TOOL_MARKER, trimForContext } from "../src/core/context.js";
+import { CAPTURE_MARKER, DEFAULT_RATIO, IMAGE_TOKEN_COST, KEEP_TOOL_RESULTS, TOOL_MARKER, trimForContext } from "../src/core/context.js";
+import { acceptCapture, attachmentMessage, imageMessage } from "../src/core/vision.js";
 
 /** A conversation with `n` tool results of `chars` each, plus a system prompt and a question. */
 function conversation({ tools = 10, chars = 4000, question = "hi" } = {}) {
@@ -210,4 +211,39 @@ test("a history with no user message at all has no last exchange, and is not cut
   // after the system prompt — which is summarised rather than dropped.
   assert.ok(fitted.messages.length >= 1, "something is returned");
   assert.ok(fitted.messages.some((message) => /Earlier in this session: \(no user turns\)/.test(message.content)), "the head becomes a summary that says there were no user turns");
+});
+
+test("image tokens are counted and stale document captures are trimmed before user attachments", () => {
+  const cap1 = imageMessage(acceptCapture({ base64: "A".repeat(400), label: "slide 1" }));
+  const cap2 = imageMessage(acceptCapture({ base64: "A".repeat(400), label: "slide 2" }));
+  const cap3 = imageMessage(acceptCapture({ base64: "A".repeat(400), label: "slide 3" }));
+  const userPic = attachmentMessage("My chart screenshot", ["data:image/png;base64,AAAA"]);
+  const messages = [
+    { role: "system", content: "sys" },
+    userPic,
+    cap1,
+    cap2,
+    cap3,
+    { role: "user", content: "polish slide 3" },
+  ];
+  const fitted = trimForContext({ messages, contextTokens: 4000, summarise: false });
+  assert.ok(fitted.tokensBefore >= 4 * IMAGE_TOKEN_COST);
+  assert.equal(fitted.trimmedCaptures, 2);
+  assert.equal(fitted.messages[2].content, CAPTURE_MARKER);
+  assert.equal(fitted.messages[3].content, CAPTURE_MARKER);
+  assert.ok(Array.isArray(fitted.messages[4].content), "most recent capture is kept");
+  assert.ok(Array.isArray(fitted.messages[1].content), "user-attached picture is preserved");
+  assert.match(fitted.note, /2 earlier captures trimmed/);
+
+  // Singular capture trim + early break once back under budget
+  const twoCaps = [
+    { role: "system", content: "sys" },
+    imageMessage(acceptCapture({ base64: "A".repeat(400), label: "s1" })),
+    imageMessage(acceptCapture({ base64: "A".repeat(400), label: "s2" })),
+    imageMessage(acceptCapture({ base64: "A".repeat(400), label: "s3" })),
+    { role: "user", content: "check" },
+  ];
+  const oneTrim = trimForContext({ messages: twoCaps, contextTokens: 4000, summarise: false });
+  assert.equal(oneTrim.trimmedCaptures, 1);
+  assert.match(oneTrim.note, /^1 earlier capture trimmed/);
 });

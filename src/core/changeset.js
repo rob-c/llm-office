@@ -347,8 +347,22 @@ export function createActionRunner({
 
     // Fifty changes waiting is more than anyone reviews (docs/01 §7.1): past that the
     // model is told to stop and let the user catch up, not allowed to keep piling on.
-    if (decision === "ask" && changeset.pending.length >= MAX_PENDING_CHANGES) {
-      throw new HostError(CODES.POLICY, `${MAX_PENDING_CHANGES} changes are already waiting for the user to review. Stop proposing more: say what is waiting and ask them to apply or discard it first.`);
+    if (decision === "ask") {
+      const sig = JSON.stringify(args);
+      const dup = changeset.pending.find((c) => c.verb === verb && JSON.stringify(c.args) === sig);
+      if (dup) {
+        return {
+          queued: true,
+          duplicate: true,
+          changeId: dup.id,
+          preview: dup.preview,
+          risk: dup.risk,
+          note: "already queued for the user to review and apply — do not call it again",
+        };
+      }
+      if (changeset.pending.length >= MAX_PENDING_CHANGES) {
+        throw new HostError(CODES.POLICY, `${MAX_PENDING_CHANGES} changes are already waiting for the user to review. Stop proposing more: say what is waiting and ask them to apply or discard it first.`);
+      }
     }
 
     if (NEW_SLIDE.has(verb)) {

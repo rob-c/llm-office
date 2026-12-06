@@ -79,9 +79,13 @@ export function contractParagraphs({ officeJs = OFFICE_JS } = {}) {
       title: "What it sends there",
       body:
         "The messages you type, the conversation so far, the model id, the tools you allowed, and your " +
-        "credential as a request header. If you leave the document tools on, it sends the text you have " +
-        "selected only when the model asks for it. It does not send the file, its path, your name, or " +
-        "anything about the machine you are on.",
+        "credential as a request header. If you leave the document tools on, it sends a short outline " +
+        "snapshot of the open file, whatever ranges, paragraphs, or slides the assistant reads via " +
+        "tools, and — when vision is enabled in Excel or PowerPoint — rendered PNG images of a " +
+        "requested range or slide (which can show visible comments, charts, or watermarks) plus any " +
+        "image you paste or attach. Images travel only inside the chat request to your configured " +
+        "model server. It does not send the raw file, its path, your name, or anything about the " +
+        "machine you are on.",
     },
     {
       id: "credentials",

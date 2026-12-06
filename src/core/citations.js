@@ -147,16 +147,17 @@ export function renderMarkdown(text) {
     }
 
     const bullet = /^\s*[-*·•]\s+(.*)$/.exec(line);
-    const numbered = /^\s*\d{1,3}[.)]\s+(.*)$/.exec(line);
+    const numbered = /^\s*(\d{1,3})[.)]\s+(.*)$/.exec(line);
     if (bullet || numbered) {
       closePara();
       const kind = bullet ? "ul" : "ol";
       if (list !== kind) {
         closeList();
-        out.push(`<${kind}>`);
+        const startNum = numbered ? Number(numbered[1]) : 1;
+        out.push(kind === "ol" && startNum > 1 ? `<ol start="${startNum}">` : `<${kind}>`);
         list = kind;
       }
-      out.push(`<li>${inline((bullet ?? numbered)[1])}</li>`);
+      out.push(`<li>${inline(bullet ? bullet[1] : numbered[2])}</li>`);
       continue;
     }
 
@@ -209,9 +210,9 @@ function escapeAttr(s) {
   return String(s).replace(/"/g, "&quot;").replace(/</g, "&lt;");
 }
 
-const EXCEL_CITE = /\[([A-Za-z0-9_ .'&-]{1,40})!(\$?[A-Z]{1,3}\$?\d{1,7}(?::\$?[A-Z]{1,3}\$?\d{1,7})?)\]/g;
-const WORD_CITE = /\[¶\s?(\d{1,5})(?:\s?[-–—]\s?¶?\s?(\d{1,5}))?\]/g;
-const PPT_CITE = /\[[Ss]lides?\s+(\d{1,4})(?:\s?[-–—]\s?(\d{1,4}))?\]/g;
+const EXCEL_CITE = /\[([A-Za-z0-9_ .'&-]{1,40})!(\$?[A-Z]{1,3}\$?\d{1,7}(?::\$?[A-Z]{1,3}\$?\d{1,7})?)\](?:\(file:\/\/[^)\s]+\))?(?!\(office:)/g;
+const WORD_CITE = /\[¶\s?(\d{1,5})(?:\s?[-–—]\s?¶?\s?(\d{1,5}))?\](?:\(file:\/\/[^)\s]+\))?(?!\(office:)/g;
+const PPT_CITE = /\[[Ss]lides?\s+(\d{1,4})(?:\s?[-–—]\s?(\d{1,4}))?\](?:\(file:\/\/[^)\s]+\))?(?!\(office:)/g;
 
 /**
  * Models are told to cite as [Sheet1!B12], [¶14] and [slide 3]; turn those into `office:`

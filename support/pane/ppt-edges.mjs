@@ -10,6 +10,7 @@ let failSnapshotCountdown = 6; // 1-2: facts(), 3: capabilities(), 4-5: mentiona
 
 const makeSlide = (id) => ({
   id,
+  getImageAsBase64: () => ({ value: "iVBORw0KGgo=" }),
   shapes: {
     items: [
       { id: "s1", name: "Title", type: "Placeholder", textFrame: { textRange: { text: "Hello", load() {} }, hasText: true, load() {} }, load() {} },
@@ -21,6 +22,7 @@ const makeSlide = (id) => ({
 });
 
 globalThis.PowerPoint = {
+  Slide: class Slide {},
   run: async (cb) => {
     const slides = [makeSlide("slide_1"), makeSlide("slide_2")];
     let threwSnapshot = false;
@@ -68,13 +70,15 @@ globalThis.PowerPoint = {
 
 const stub = await startStub({
   chat: (payload) => {
-    const last = (payload?.messages ?? []).at(-1);
-    if (last?.role === "tool") return { frames: [textChunk("Inspected slide.", { finish_reason: "stop" }), DONE] };
+    const msgs = payload?.messages ?? [];
+    if (msgs.some((m) => m.role === "tool")) return { frames: [textChunk("Inspected slide.", { finish_reason: "stop" }), DONE] };
     return {
       frames: [
         toolChunk(0, { id: "p1", name: "ppt.read_slide", args: JSON.stringify({ slide: 0, shape: "Title" }) }),
         toolChunk(1, { id: "p2", name: "ppt.list_shapes", args: JSON.stringify({ slide: 0 }) }),
         toolChunk(2, { id: "p3", name: "ppt.snapshot", args: "{}" }),
+        toolChunk(3, { id: "p4", name: "ppt.capture_slide", args: JSON.stringify({ index: 0, width: 640 }) }),
+        toolChunk(4, { id: "p5", name: "ppt.capture_slide", args: JSON.stringify({ index: 1, width: 0 }) }),
         textChunk("", { finish_reason: "tool_calls" }),
         DONE,
       ],
@@ -89,6 +93,7 @@ const page = openPage({
     authKind: "none",
     toolsEnabled: true,
     allowWrites: true,
+    visionMode: "on",
   },
   Office: {
     context: {
@@ -101,6 +106,10 @@ const page = openPage({
   },
   location: { href: `${stub.origin}/llm-office/index.html` },
 });
+globalThis.__LLM_OFFICE_SKILLS__ = [
+  { name: "ppt-speaker-notes", description: "Speaker notes", hosts: ["powerpoint"], body: "notes" },
+  { name: "ppt-visual-polish", description: "Visual polish", hosts: ["powerpoint"], body: "polish" },
+];
 const { document } = page;
 await startPane(document);
 
@@ -121,11 +130,12 @@ selMode = 3;
 document.getElementById("use-selection").click();
 await waitFor(() => document.getElementById("selection-pill")?.hidden === true, "empty selection hides pill");
 
-// 2. Run a turn with ppt.read_slide (slide+shape), ppt.list_shapes (slide only), and ppt.snapshot (no slide)
-const input = document.getElementById("input");
-typeInto(input, "inspect slide 1");
-input.dispatchEvent({ type: "keydown", key: "Enter", shiftKey: false, isComposing: false, preventDefault() {} });
+// 2. Click PowerPoint's "Look" button (when visionMode is on) and verify the turn finishes
+const lookPpt = document.getElementById("look-selection");
+assert.ok(lookPpt, "Look button appears in PowerPoint when vision is on");
+lookPpt.click();
 await settled(document);
 await waitFor(() => /Inspected slide/.test(textOf(app())), "ppt turn finished");
+assert.ok(document.querySelector(".capture-preview img"), "captured slide preview thumbnail rendered in transcript");
 
 process.exit(0);

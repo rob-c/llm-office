@@ -59,7 +59,23 @@ test("a bulleted list of steps is read just as well", () => {
 
 test("a label is a short version of the prompt, for the chip", () => {
   const { suggestions } = parseNextSteps('x <next_steps>["Build a chart from this table"]</next_steps>');
-  assert.equal(suggestions[0].label, "Build a chart from");
+  assert.equal(suggestions[0].label, "Build a chart from this table");
+});
+
+test("long labels never end on a dangling preposition or article", () => {
+  const { suggestions } = parseNextSteps(
+    'x <next_steps>["Add a title to every single untitled presentation slide right now", "Populate the summary table on the very next blank worksheet immediately", "Audit all quarterly metrics across regional divisions"]</next_steps>',
+  );
+  assert.ok(!/\b(to|on|in|for|of|with|from|the|a|an)$/i.test(suggestions[0].label), suggestions[0].label);
+  assert.ok(!/\b(to|on|in|for|of|with|from|the|a|an)$/i.test(suggestions[1].label), suggestions[1].label);
+  assert.equal(suggestions[1].label, "Populate the summary table");
+  assert.ok(suggestions[2].label.length <= 32, suggestions[2].label);
+
+  const more = parseNextSteps(
+    'x <next_steps>["Build a chart showing departmental profit across regions", "Unprotect Q1_Archive to make further edits to the sheet"]</next_steps>',
+  ).suggestions;
+  assert.equal(more[0].label, "Build a chart");
+  assert.equal(more[1].label, "Unprotect Q1_Archive");
 });
 
 test("a short label is kept whole when it fits", () => {
@@ -253,4 +269,30 @@ test("nothing to complete is nothing offered", () => {
 test("one word of a ghost suffix is taken at a time, for the right arrow key", () => {
   assert.equal(nextWordOf(" rest of the words"), " rest ");
   assert.equal(nextWordOf(""), "");
+});
+
+test("shortLabel preserves formulas, ranges, and dotted verb names without mid-token splits", () => {
+  const { suggestions } = parseNextSteps(
+    'x <next_steps>["Test =SUM(B2;B5) now", "Check Sheet1!A1:B5", "Review slide 4 (duplicated from slide 1) for layout"]</next_steps>',
+  );
+  assert.equal(suggestions[0].label, "Test =SUM(B2;B5) now");
+  assert.equal(suggestions[1].label, "Check Sheet1!A1:B5");
+  assert.equal(suggestions[2].label, "Review slide 4");
+});
+
+test("PowerPoint suggestions omit speaker notes when ppt.set_notes is unavailable on the host", () => {
+  const noNotes = ["ppt.snapshot", "ppt.deck_audit", "ppt.add_slide"];
+  const starter = suggestNextQueries({ host: "powerpoint", supportedVerbs: noNotes });
+  assert.ok(!starter.some((s) => /speaker notes/i.test(s.label + s.prompt)), JSON.stringify(starter));
+  assert.ok(starter.some((s) => /Check theme/i.test(s.label)));
+
+  const postBuild = suggestNextQueries({ host: "powerpoint", actions: [{ name: "ppt.add_slide" }], turnCount: 1, supportedVerbs: noNotes });
+  assert.ok(!postBuild.some((s) => /speaker notes/i.test(s.label + s.prompt)), JSON.stringify(postBuild));
+
+  const postAudit = suggestNextQueries({ host: "powerpoint", actions: [{ name: "ppt.deck_audit" }], turnCount: 1, supportedVerbs: noNotes });
+  assert.ok(!postAudit.some((s) => /speaker notes/i.test(s.label + s.prompt)), JSON.stringify(postAudit));
+
+  // When ppt.set_notes IS supported, speaker notes remain offered.
+  const withNotes = suggestNextQueries({ host: "powerpoint", supportedVerbs: [...noNotes, "ppt.set_notes"] });
+  assert.ok(withNotes.some((s) => /speaker notes/i.test(s.label)));
 });

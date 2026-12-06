@@ -187,6 +187,7 @@ test("the contract says what leaves the machine, rather than claiming nothing do
   const sends = contractParagraphs().find((p) => p.id === "sends").body;
   assert.match(sends, /The messages you type/);
   assert.match(sends, /credential as a request header/);
+  assert.match(sends, /rendered PNG images/);
   assert.equal(/no data leaves/i.test(sends), false);
 });
 

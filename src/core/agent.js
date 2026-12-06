@@ -9,7 +9,7 @@
 // nudged, a repeated call steered, a history that outgrows the window shortened.
 import { streamEvents } from "./sse.js";
 import { asDocumentContent } from "./injection.js";
-import { acceptCapture, cannotSeeMessage, describeCapture, imageMessage } from "./vision.js";
+import { MAX_IMAGE_WIDTH, acceptCapture, cannotSeeMessage, describeCapture, imageMessage } from "./vision.js";
 import { trimForContext } from "./context.js";
 
 const MAX_TOOL_RESULT_CHARS = 60_000;
@@ -95,6 +95,7 @@ export async function* runAgent({
    * user message that asks for the corrected block. Null disables the repair round. */
   repair = null,
   visionAllowed = true,
+  prepareCapture = null,
   // Which tools return what is *in* the document (reads). Their results are delimited as
   // document content, so text addressed to an assistant arrives labelled as data.
   readsDocument = () => false,
@@ -271,11 +272,14 @@ export async function* runAgent({
             // tool message (the wire format does not allow images there) and attach the
             // image as its own user message straight after.
             if (value && value.base64) {
-              const capture = acceptCapture({ ...value, label: value.label ?? name });
               if (!visionAllowed) {
                 payload = { ok: false, error: cannotSeeMessage(modelLabel) };
                 yield { type: "tool_result", id: call.id, name, ok: false, summary: payload.error };
               } else {
+                const raw = { ...value, label: value.label ?? name };
+                const capture = prepareCapture
+                  ? await prepareCapture({ ...raw, maxWidth: Math.min(Number(args.width) || MAX_IMAGE_WIDTH, MAX_IMAGE_WIDTH) })
+                  : acceptCapture(raw);
                 payload = { ok: true, result: { image: describeCapture(capture), note: "the image follows in its own message" } };
                 images.push({ id: call.id, capture });
                 yield { type: "image", id: call.id, name, ...capture };

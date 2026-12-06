@@ -103,10 +103,11 @@ def("excel", "capture_range", {
   risk: RISK.READ,
   requires: { set: "ExcelApi", version: "1.7" },
   description:
-    "Render a range as an image so you can see what it looks like. Use it to check a formatting change you just made. Returns an image at the range's own size, not cell values — keep the range small.",
+    "Render a range as an image so you can see what it looks like. Use it to check a formatting change you just made. Large captures are downscaled locally in the pane to at most 1024 px wide; keep the range focused so text stays legible.",
   parameters: {
     sheet: S.sheet,
     address: S.address,
+    width: { type: "integer", description: "Optional maximum pixel width (downscaled locally in the pane, default 1024)." },
   },
   preview: (a) => `Look at ${a.sheet ? `${a.sheet}!` : ""}${a.address ?? "the used range"}`,
 });
@@ -560,6 +561,10 @@ def("excel", "create_chart", {
     source: { type: "string", description: "Range the chart is built from." },
     chart_type: { type: "string", description: CHART_TYPE_DESCRIPTION },
     title: { type: "string" },
+    left: { type: "number", description: "Points from the left edge of the sheet." },
+    top: { type: "number", description: "Points from the top edge of the sheet." },
+    width: { type: "number", description: "Chart width in points." },
+    height: { type: "number", description: "Chart height in points." },
   },
   required: ["source"],
   preview: (a) => `Add a ${a.chart_type ?? "column"} chart of ${a.sheet ? `${a.sheet}!` : ""}${a.source}`,
@@ -777,7 +782,7 @@ def("excel", "create_pivot", {
     "Create a pivot table from a source range into a destination sheet. Summaries such as 'sum', 'count', 'average'.",
   parameters: {
     name: { type: "string" },
-    source: { type: "string", description: "Source range, e.g. Data!A1:D100." },
+    source: { type: "string", description: "Source range (e.g. Data!A1:D100) or Excel table name." },
     dest_sheet: { type: "string" },
     dest: { type: "string", description: "Top-left cell for the pivot, e.g. A3." },
     rows: { type: "array", items: { type: "string" }, description: "Field names for rows." },
@@ -849,20 +854,21 @@ def("excel", "delete_columns", {
   preview: (a) => `Delete ${a.count ?? 1} column(s) at ${a.address}`,
 });
 
-const CF_RULES = ["greater_than", "less_than", "between", "equal_to", "contains_text", "top", "bottom", "duplicates", "color_scale", "data_bar"];
+const CF_RULES = ["greater_than", "less_than", "between", "equal_to", "contains_text", "top", "bottom", "duplicates", "above_average", "below_average", "custom_formula", "color_scale", "data_bar"];
 
 def("excel", "conditional_format", {
   risk: RISK.ADDITIVE,
   reversible: false,
   requires: { set: "ExcelApi", version: "1.6" },
   description:
-    "Add a conditional formatting rule to a range: highlight cells by value or text, the top or bottom N, duplicates, or draw a colour scale or data bars. Formatting only: cell values are not changed.",
+    "Add a conditional formatting rule to a range: highlight cells by value, text, top/bottom N, duplicates, above/below average, a custom formula, or draw a colour scale or data bars. Formatting only: cell values are not changed.",
   parameters: {
     sheet: S.sheet,
     address: S.address,
     rule: { type: "string", enum: CF_RULES },
     value: { type: "number", description: "The number (or text, for contains_text) to compare with; N for top/bottom." },
     value2: { type: "number", description: "Upper bound, for between." },
+    formula: { type: "string", description: "Excel formula for custom_formula, e.g. '=C2<AVERAGE($C$2:$C$100)'." },
     fill: { type: "string", description: "Highlight fill as #RRGGBB. Default: a light red." },
     font_color: { type: "string", description: "Text colour as #RRGGBB." },
   },
@@ -878,6 +884,9 @@ def("excel", "conditional_format", {
       top: `top ${a.value ?? 10}`,
       bottom: `bottom ${a.value ?? 10}`,
       duplicates: "duplicates",
+      above_average: "above average",
+      below_average: "below average",
+      custom_formula: `matching ${clip(a.formula ?? a.value, 30)}`,
     }[a.rule];
     if (a.rule === "color_scale") return `Colour scale on ${where}`;
     if (a.rule === "data_bar") return `Data bars on ${where}`;

@@ -38,7 +38,7 @@ Four to eight slides is a deck. Twelve is a report. Ask before exceeding eight.
 For each planned slide, in one changeset:
 
 - If an exemplar exists: `ppt.duplicate_slide` at the right position, then
-  `ppt.set_shape_text` for each placeholder, then `ppt.set_notes`.
+  `ppt.set_shape_text` for each placeholder, and `ppt.set_notes` when available.
 - Otherwise: `ppt.add_slide {layout}` with a real layout name, then the same
   substitutions.
 

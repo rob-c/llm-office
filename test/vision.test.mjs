@@ -12,6 +12,7 @@ import test from "node:test";
 import {
   MAX_ATTACHED_TEXT,
   MAX_IMAGE_BYTES,
+  MAX_IMAGE_WIDTH,
   acceptCapture,
   attachedPictures,
   attachedText,
@@ -19,12 +20,16 @@ import {
   byteLength,
   canSee,
   cannotSeeMessage,
+  canvasResize,
   dataUrl,
   describeCapture,
+  fitImage,
   imageMessage,
   imagesOf,
+  pngDimensions,
   isCapture,
   resolveAttachment,
+  resolveVision,
   textOf,
   userText,
 } from "../src/core/vision.js";
@@ -258,5 +263,148 @@ test("no attachments at all is its own sentence, because the repair is different
     assert.fail("should have thrown");
   } catch (err) {
     assert.match(err.message, /ask them to attach one/);
+  }
+});
+
+test("pngDimensions parses IHDR width/height and acceptCapture auto-populates missing dimensions", () => {
+  // Minimal 24-byte PNG signature + IHDR chunk (width=320, height=180)
+  const buf = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buf, 0);
+  buf.writeUInt32BE(320, 16);
+  buf.writeUInt32BE(180, 20);
+  const b64 = buf.toString("base64");
+
+  assert.deepEqual(pngDimensions(b64), { width: 320, height: 180 });
+  assert.deepEqual(pngDimensions(`data:image/png;base64,${b64}`), { width: 320, height: 180 });
+  assert.equal(pngDimensions("short"), null);
+  assert.equal(pngDimensions(null), null);
+  assert.equal(pngDimensions("!".repeat(40)), null); // invalid base64 triggers catch
+  assert.equal(pngDimensions(Buffer.alloc(24, 0x41).toString("base64")), null); // non-PNG magic bytes
+  assert.equal(pngDimensions(Buffer.alloc(24, 0x41).toString("base64").slice(0, 32)), null); // <24 decoded bytes or wrong magic
+  const shortDecoded = Buffer.alloc(23);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(shortDecoded, 0);
+  assert.equal(pngDimensions(shortDecoded.toString("base64")), null);
+  const zeroDim = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(zeroDim, 0);
+  assert.equal(pngDimensions(zeroDim.toString("base64")), null);
+
+  const cap = acceptCapture({ base64: b64, label: "Summary!A1:B5" });
+  assert.equal(cap.width, 320);
+  assert.equal(cap.height, 180);
+  assert.match(describeCapture(cap), /320×180 px/);
+
+  // Explicit dimensions win over PNG header
+  const explicit = acceptCapture({ base64: b64, width: 640, height: 360 });
+  assert.equal(explicit.width, 640);
+  assert.equal(explicit.height, 360);
+});
+
+test("acceptCapture enforces MAX_IMAGE_WIDTH, and isCapture never misclassifies user prose", () => {
+  assert.throws(() => acceptCapture({ base64: SMALL, width: MAX_IMAGE_WIDTH + 1, height: 400 }), (err) => err.code === "TOO_LARGE" && /over the 1024 px limit/.test(err.message));
+  assert.throws(() => acceptCapture({ base64: SMALL, width: 400, height: MAX_IMAGE_WIDTH + 1 }), (err) => err.code === "TOO_LARGE" && /over the 1024 px limit/.test(err.message));
+  assert.throws(() => acceptCapture({ base64: SMALL, width: MAX_IMAGE_WIDTH + 1 }), (err) => err.code === "TOO_LARGE" && /1025×\? px/.test(err.message));
+  assert.throws(() => acceptCapture({ base64: SMALL, height: MAX_IMAGE_WIDTH + 1 }), (err) => err.code === "TOO_LARGE" && /\?×1025 px/.test(err.message));
+
+  // User typing "Judge the formatting" with an attachment is NOT a capture
+  const userAttached = attachmentMessage("Judge the formatting of this table please", ["data:image/png;base64,AAAA"]);
+  assert.equal(isCapture(userAttached), false);
+  assert.equal(userText(userAttached), "Judge the formatting of this table please");
+
+  // Shallow clone of imageMessage stays structurally recognised as a capture
+  const cap = imageMessage(acceptCapture({ base64: SMALL }));
+  assert.equal(isCapture({ ...cap }), true);
+});
+
+test("resolveVision honours on, off, and auto with server metadata", () => {
+  assert.equal(resolveVision({ visionMode: "on", modelInfo: null }), true);
+  assert.equal(resolveVision({ visionMode: "off", modelInfo: { vision: true } }), false);
+  assert.equal(resolveVision({ visionMode: "auto", modelInfo: { vision: true } }), true);
+  assert.equal(resolveVision({ visionMode: "auto", modelInfo: { vision: false } }), false);
+  assert.equal(resolveVision({ visionMode: "auto", modelInfo: null }), false);
+  assert.equal(resolveVision(), false);
+});
+
+test("fitImage and canvasResize downscale oversized images locally and reject unrecoverable ones", async () => {
+  // Without DOM (Node), canvasResize returns null cleanly
+  assert.equal(await canvasResize({ base64: SMALL }), null);
+
+  // Empty base64 throws UNSUPPORTED
+  await assert.rejects(() => fitImage({ base64: "", label: "photo" }), (err) => err.code === "UNSUPPORTED");
+  await assert.rejects(() => fitImage(), (err) => err.code === "UNSUPPORTED");
+
+  // Small PNG passes through untouched (including maxWidth: 0 fallback to MAX_IMAGE_WIDTH)
+  const ok = await fitImage({ base64: SMALL, width: 100, height: 100, maxWidth: 0 });
+  assert.equal(ok.resized, false);
+  assert.equal(ok.width, 100);
+
+  // Oversized image calls injected resize and validates result
+  const down = await fitImage({
+    base64: SMALL,
+    width: 2400,
+    height: 1200,
+    resize: async () => ({ base64: SMALL, mime: "image/jpeg", width: 1024, height: 512 }),
+  });
+  assert.equal(down.resized, true);
+  assert.equal(down.width, 1024);
+
+  // Non-PNG with unknown dims triggers resize; if resize returns null, falls through to acceptCapture
+  const jpegPassthrough = await fitImage({ base64: SMALL, mime: "image/jpeg", resize: async () => null });
+  assert.equal(jpegPassthrough.resized, false);
+
+  // Simulated browser Image + canvas exercises every branch of canvasResize
+  const origDoc = globalThis.document;
+  const origImg = globalThis.Image;
+  try {
+    let imgSpec = { ok: false, w: 0, h: 0 };
+    let pngOut = "data:image/png;base64,AAAA";
+    let jpgOuts = ["data:image/jpeg;base64,AAAA"];
+    let jpgIdx = 0;
+    globalThis.Image = class {
+      set src(_v) {
+        this.width = imgSpec.w;
+        this.height = imgSpec.h;
+        queueMicrotask(() => (imgSpec.ok ? this.onload?.() : this.onerror?.()));
+      }
+    };
+    globalThis.document = {
+      createElement() {
+        return {
+          width: 0,
+          height: 0,
+          getContext: () => ({ drawImage() {} }),
+          toDataURL: (m) => (m === "image/png" ? pngOut : jpgOuts[Math.min(jpgIdx++, jpgOuts.length - 1)]),
+        };
+      },
+    };
+
+    // Load error & zero dimensions -> null
+    assert.equal(await canvasResize({ base64: SMALL }), null);
+    imgSpec = { ok: true, w: 0, h: 0 };
+    assert.equal(await canvasResize({ base64: SMALL }), null);
+
+    // Fits as PNG on first try
+    imgSpec = { ok: true, w: 2048, h: 1024 };
+    const asPng = await canvasResize({ base64: SMALL, maxWidth: 1024, maxBytes: 100 });
+    assert.equal(asPng.mime, "image/png");
+    assert.equal(asPng.width, 1024);
+    assert.equal(asPng.height, 512);
+
+    // PNG too large -> steps down to JPEG
+    pngOut = `data:image/png;base64,${"A".repeat(400)}`;
+    jpgIdx = 0;
+    jpgOuts = [`data:image/jpeg;base64,${"A".repeat(400)}`, "data:image/jpeg;base64,AAAA"];
+    const asJpg = await canvasResize({ base64: SMALL, maxWidth: 1024, maxBytes: 20 });
+    assert.equal(asJpg.mime, "image/jpeg");
+    assert.equal(asJpg.bytes, 3);
+
+    // All JPEG steps still over maxBytes -> final 0.5x quality-0.5 render returned
+    jpgIdx = 0;
+    jpgOuts = [`data:image/jpeg;base64,${"A".repeat(400)}`];
+    const fallbackJpg = await canvasResize({ base64: SMALL, maxWidth: 1024, maxBytes: 20 });
+    assert.equal(fallbackJpg.mime, "image/jpeg");
+    assert.equal(fallbackJpg.width, 512);
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.Image = origImg;
   }
 });

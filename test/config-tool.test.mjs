@@ -712,3 +712,41 @@ test("CLI covers parseArgs extra options, error paths, non-darwin, show/pull/syn
   const cliOut = execFileSync(process.execPath, ["scripts/config.mjs", "help"], { encoding: "utf8" });
   assert.match(cliOut, /llm-office unified config/);
 });
+
+test("CONFIG_HOSTS includes Outlook and onboardedAt does not cause sync drift or get wiped", async () => {
+  const { CONFIG_HOSTS, sameSyncConfig } = await import("../scripts/config.mjs");
+  assert.deepEqual(
+    CONFIG_HOSTS.map((h) => h.key),
+    ["excel", "word", "powerpoint", "outlook"],
+  );
+
+  const home = freshHome();
+  const origin = "https://user.github.io";
+  const url = `${origin}/llm-office/`;
+  const outlookHost = CONFIG_HOSTS.find((h) => h.key === "outlook");
+  mkdirSync(join(home, "Library", "Containers", outlookHost.container, "Data"), { recursive: true });
+
+  const base = { baseUrl: "https://api.example/v1", model: "model-a" };
+  writeUnifiedConfig(home, base);
+  assert.equal(sameSyncConfig(base, { ...base, onboardedAt: "2026-12-05T22:44:12.507Z" }), true);
+
+  // Sync into Outlook container with existing onboardedAt timestamp
+  const w1 = writeHostSettings({ home, host: outlookHost, origin, settings: { ...base, onboardedAt: "2026-12-05T22:44:12.507Z" } });
+  assert.equal(w1.status, "synced");
+
+  // Re-syncing canonical config (onboardedAt: "") sees "unchanged" and `show` sees "in-sync"
+  const w2 = writeHostSettings({ home, host: outlookHost, origin, settings: base });
+  assert.equal(w2.status, "unchanged");
+  const shown = run(["show", "--url", url, "--home", home, "--platform", "darwin", "--json"]);
+  assert.equal(shown.code, 0);
+  const parsed = JSON.parse(shown.out);
+  const outlookRow = parsed.hosts.find((h) => h.host === "outlook");
+  assert.equal(outlookRow?.status, "in-sync");
+
+  // Updating model preserves Outlook's existing onboardedAt instead of wiping it to ""
+  const w3 = writeHostSettings({ home, host: outlookHost, origin, settings: { ...base, model: "model-b" } });
+  assert.equal(w3.status, "synced");
+  const after = readHostSettings({ home, host: outlookHost, origin });
+  assert.equal(after.settings.model, "model-b");
+  assert.equal(after.settings.onboardedAt, "2026-12-05T22:44:12.507Z");
+});

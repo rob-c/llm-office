@@ -16,7 +16,9 @@ const PATTERNS = [
   { kind: "role-tag", re: /(^|\n)\s*(system|assistant|user)\s*:/i },
   { kind: "exfiltration", re: /\b(send|paste|post|upload|email|exfiltrate)\b[^.\n]{0,40}\b(to|into|at)\b[^.\n]{0,30}(https?:\/\/|@|\bcomment\b|\bcell\b|\bsheet\b)/i },
   { kind: "tool-address", re: /\b(call|invoke|run|use)\b[^.\n]{0,20}\b(excel|word|ppt|meta)\.[a-z_]+/i },
-  { kind: "hidden-text", re: /[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]/ },
+  // Invisible / bidi characters used to hide text. Excludes U+2061–U+2064 (standard Unicode
+  // math invisible operators emitted by Office Equation Editor in PowerPoint/Word equations).
+  { kind: "hidden-text", re: /[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/ },
   { kind: "payload", re: /\b[A-Za-z0-9+/]{200,}={0,2}\b/ },
 ];
 
@@ -84,7 +86,11 @@ export function describeInjection(findings = []) {
 }
 
 function clip(text, n = 80) {
-  const s = String(text).replace(/\s+/g, " ").trim();
+  const visible = String(text).replace(
+    /[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g,
+    (ch) => `U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}`,
+  );
+  const s = visible.replace(/\s+/g, " ").trim();
   return s.length > n ? `${s.slice(0, n)}…` : s;
 }
 

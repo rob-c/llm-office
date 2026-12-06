@@ -63,7 +63,8 @@ await startPane(document);
 assert.equal(document.getElementById("label-chip"), null, "no label chip when API is absent");
 assert.match(textOf(document.getElementById("label-status")), /Labels unavailable/i);
 
-// Default mode (Auto) is NOT blocked when labels are unavailable and unknownIsRestricted is off.
+// Auto mode is NOT blocked when labels are unavailable and unknownIsRestricted is off.
+document.querySelectorAll(".seg-btn").find((b) => b.textContent.startsWith("Auto")).click();
 const writeCount = () => excel.calls.filter((c) => c.path.includes("values") && c.write).length;
 typeInto(document.getElementById("input"), "Set B2 to 99");
 pressKey(document.getElementById("input"), "Enter");

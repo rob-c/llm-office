@@ -156,6 +156,7 @@ test("no skills means no skills block", () => {
 
 test("extra text is appended last, where standing instructions belong", () => {
   assert.match(prompt({ extra: "The user prefers GBP." }), /The user prefers GBP\.$/);
+  assert.match(prompt({ today: "2026-06-15" }), /Today's date is 2026-06-15\./);
 });
 
 test("skills come before the extra text, so instructions cannot swallow the list", () => {

@@ -46,10 +46,14 @@ const stub = await startStub({
       frames: [
         // word.replace_paragraph with before="" and after="" -> wordDiff returns [] (empty diffPreviewEl!)
         toolChunk(0, { id: "w1", name: "word.replace_paragraph", args: JSON.stringify({ index: 0 }) }),
+        // word.replace_selection and word.apply_redline_diff -> prefetchDiffsForPending word diff branches
+        toolChunk(1, { id: "w1b", name: "word.replace_selection", args: JSON.stringify({ text: "Selected replacement" }) }),
+        toolChunk(2, { id: "w1d", name: "word.replace_selection", args: "{}" }),
+        toolChunk(3, { id: "w1c", name: "word.apply_redline_diff", args: JSON.stringify({ index: 0, revised: "Revised text" }) }),
         // word.* calls without `index` to exercise targetLabelOfCall: args.target, args.style, and ""
-        toolChunk(1, { id: "w2", name: "word.insert_text", args: JSON.stringify({ target: "end", text: "Hello" }) }),
-        toolChunk(2, { id: "w3", name: "word.set_paragraph_style", args: JSON.stringify({ style: "Heading 1" }) }),
-        toolChunk(3, { id: "w4", name: "word.snapshot", args: "{}" }),
+        toolChunk(4, { id: "w2", name: "word.insert_text", args: JSON.stringify({ target: "end", text: "Hello" }) }),
+        toolChunk(5, { id: "w3", name: "word.set_paragraph_style", args: JSON.stringify({ style: "Heading 1" }) }),
+        toolChunk(6, { id: "w4", name: "word.snapshot", args: "{}" }),
         textChunk("", { finish_reason: "tool_calls" }),
         DONE,
       ],
@@ -87,6 +91,8 @@ const app = () => document.getElementById("app");
 
 // 1. Wait for Word info insight chip ("1 open comment") and "Enable edits" link in mode bar
 await waitFor(() => document.querySelectorAll(".insight-chip").length > 0, "Word info insight chip");
+// Clicking #selection-pill while liveSelection is null must be a safe no-op (never crash).
+document.getElementById("selection-pill")?.click();
 const enableEditsBtn = document.querySelectorAll("button").find((b) => b.textContent === "Enable edits");
 assert.ok(enableEditsBtn, "Enable edits link appears when allowWrites is false");
 enableEditsBtn.click();

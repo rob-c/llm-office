@@ -1,0 +1,17 @@
+// Real CoreGraphics left-click at screen coordinates (x, y).
+// Used for Office popovers (such as the Add-ins menu) that ignore synthetic AXPress.
+// Run with: osascript -l JavaScript click.jxa <x> <y>
+
+ObjC.import("CoreGraphics");
+ObjC.import("Foundation");
+
+function run(argv) {
+  if (argv.length < 2) throw new Error("usage: click.jxa <x> <y>");
+  var point = $.CGPointMake(Number(argv[0]), Number(argv[1]));
+  var down = $.CGEventCreateMouseEvent($(), $.kCGEventLeftMouseDown, point, $.kCGMouseButtonLeft);
+  var up = $.CGEventCreateMouseEvent($(), $.kCGEventLeftMouseUp, point, $.kCGMouseButtonLeft);
+  $.CGEventPost($.kCGHIDEventTap, down);
+  $.NSThread.sleepForTimeInterval(0.05);
+  $.CGEventPost($.kCGHIDEventTap, up);
+  return "clicked " + point.x + "," + point.y;
+}

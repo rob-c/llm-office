@@ -76,6 +76,12 @@ assert.ok(document.getElementById("skills-btn"), "the skills palette is offered:
 assert.ok([...document.querySelectorAll(".tool-btn")].some((button) => button.textContent === "Selection"), "and the Selection button, which an Excel pane also has");
 assert.match(textOf(document.getElementById("next-strip") ?? document.createElement("div")), /Audit document|Next/, "the quick prompts are Word's own");
 
+// Focus refresh while Settings is open (no #selection-pill in DOM) is a safe no-op.
+[...document.querySelectorAll("button")].find((b) => b.title === "Settings")?.click();
+assert.equal(app().dataset.view, "settings");
+globalThis.window.dispatchEvent(new Event("focus"));
+await new Promise((r) => setTimeout(r, 20));
+
 await stub.close();
 // The pane keeps a ticker and a five-second yolo timer running, as a page does.
 process.exit(0);
