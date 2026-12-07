@@ -7,7 +7,7 @@
     <!-- The policy is written here by scripts/build.mjs, first in the head, before
          anything that could make a request. It is a meta element because GitHub Pages
          sends no CSP header and a static file cannot. -->
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-yqri1EEchuXk6dkD+5l5/F+d4clZ5MTJKAQZSWO3VTk=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-90g33YQRA9k4CnajilNAecDngrgz52bukwhL96FTFGk=' https://appsforoffice.microsoft.com; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src https: http://localhost:* http://127.0.0.1:*; frame-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; manifest-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'" />
   <meta name="referrer" content="no-referrer" />
   <meta http-equiv="X-DNS-Prefetch-Control" content="off" />
     <!--
@@ -110,6 +110,8 @@ html,
 body {
   margin: 0;
   height: 100%;
+  width: 100%;
+  overflow-x: hidden;
 }
 
 body {
@@ -127,7 +129,10 @@ body {
   display: flex;
   flex-direction: column;
   height: 100%;
-  min-width: 240px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: hidden;
 }
 
 /* ── compact topbar ─────────────────────────────────────────────────────── */
@@ -1684,17 +1689,26 @@ h3 {
 
 .composer-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 4px;
+  gap: 3px 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.composer-actions .spacer {
+  flex: 1 0 4px;
 }
 
 .tool-btn {
   border: 1px solid transparent;
   background: transparent;
   color: var(--muted);
-  padding: 3px 6px;
-  font-size: 11.5px;
+  padding: 3px 5px;
+  font-size: 11px;
   border-radius: var(--radius-sm);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .tool-btn:hover:not(:disabled) {
@@ -1856,11 +1870,13 @@ h3 {
 
 .capture-preview {
   margin: 6px 0;
-  border: 1px solid var(--border);
+  border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   padding: 4px 8px;
-  background: var(--surface-2);
+  background: var(--surface);
   font-size: 11.5px;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .capture-preview summary {
@@ -1874,7 +1890,7 @@ h3 {
   height: auto;
   margin-top: 6px;
   border-radius: 4px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--line);
 }
 
     </style>
@@ -8074,19 +8090,32 @@ function clip(text, max = 140) {
 
 const TRAILING_STOP = new Set([
   "a", "about", "additional", "all", "an", "and", "another", "any", "as", "at",
-  "between", "both", "by", "comparing", "containing", "current", "each", "every",
-  "existing", "for", "from", "further", "highlighting", "in", "including", "into",
-  "its", "matching", "more", "multiple", "my", "new", "of", "on", "or", "other",
-  "our", "pending", "remaining", "selected", "several", "showing", "some", "specific",
-  "that", "the", "their", "these", "this", "those", "to", "updated", "using", "via",
+  "better", "between", "both", "by", "cleaner", "clearer", "current", "each",
+  "easier", "entire", "every", "existing", "faster", "for", "from", "further",
+  "in", "into", "its", "more", "multiple", "my", "new", "of", "on", "or", "other",
+  "our", "pending", "remaining", "selected", "several", "some", "specific",
+  "that", "the", "their", "these", "this", "those", "to", "updated", "via",
   "when", "where", "which", "with", "without", "your",
 ]);
 
-const TRAILING_INFINITIVE = new Set([
-  "add", "apply", "be", "build", "check", "compare", "confirm", "create",
-  "do", "edit", "find", "format", "get", "have", "keep", "make", "review",
-  "run", "see", "set", "show", "update", "use", "verify", "view",
+const ING_NOUNS = new Set([
+  "banding", "charting", "formatting", "heading", "mapping", "meeting",
+  "padding", "pricing", "ranking", "shading", "spacing", "styling", "tracking",
 ]);
+
+const TRAILING_INFINITIVE = new Set([
+  "add", "apply", "avoid", "be", "build", "check", "compare", "confirm", "create",
+  "do", "edit", "ensure", "find", "format", "get", "have", "highlight", "improve",
+  "keep", "make", "match", "optimize", "prevent", "review", "run", "see", "set",
+  "show", "summarize", "update", "use", "verify", "view",
+]);
+
+function isDanglingTail(picked) {
+  const last = picked[picked.length - 1].toLowerCase();
+  if (TRAILING_STOP.has(last)) return true;
+  if (/^[a-z]{4,}ing$/.test(last) && !ING_NOUNS.has(last)) return true;
+  return picked[picked.length - 2].toLowerCase() === "to" && TRAILING_INFINITIVE.has(last);
+}
 
 function shortLabel(prompt) {
   const clean = String(prompt).replace(/^[/•\-*\d.)\s]+/, "").trim();
@@ -8101,12 +8130,7 @@ function shortLabel(prompt) {
     picked.push(word);
     len = nextLen;
   }
-  while (
-    picked.length > 2 &&
-    (TRAILING_STOP.has(picked[picked.length - 1].toLowerCase()) ||
-      (picked[picked.length - 2].toLowerCase() === "to" &&
-        TRAILING_INFINITIVE.has(picked[picked.length - 1].toLowerCase())))
-  ) {
+  while (picked.length > 2 && isDanglingTail(picked)) {
     picked.pop();
   }
   return picked.join(" ").replace(/\s*\([^)]*$/, "").replace(/[,:;]+$/, "");
@@ -8354,7 +8378,11 @@ function suggestNextQueries({
     });
   };
 
-  for (const s of modelSuggestions ?? []) push({ ...s, source: "model" });
+  const hideNotes = host === "powerpoint" && Array.isArray(supportedVerbs) && supportedVerbs.length > 0 && !supportedVerbs.includes("ppt.set_notes");
+  for (const s of modelSuggestions ?? []) {
+    if (hideNotes && /\bspeaker\s+notes\b/i.test(`${s?.label ?? ""} ${s?.prompt ?? ""}`)) continue;
+    push({ ...s, source: "model" });
+  }
   if (pendingCount > 0 && merged.length < limit) {
     push({
       label: "Explain queued diff",
@@ -15471,7 +15499,7 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
 
   const run = async (fn) => {
     try {
-      return await Word.run(fn);
+      return await Word.run(async (ctx) => fn(ctx));
     } catch (err) {
       throw asHostError(err);
     }
@@ -16762,7 +16790,7 @@ function createWordAdapter({ Word = globalThis.Word, documentUrl = null } = {}) 
             anchor: wordAnchor(args.index, nextText),
           };
         });
-      const canTrack = args.track !== false && (await run((ctx) => typeof ctx.document?.load === "function"));
+      const canTrack = args.track !== false && (await run(async (ctx) => typeof ctx.document?.load === "function"));
       const out = canTrack ? await withTracking(doEdit) : await doEdit();
       return { ...out, tracked: canTrack };
     },
@@ -18855,7 +18883,7 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
 
   const run = async (fn) => {
     try {
-      return await PowerPoint.run(fn);
+      return await PowerPoint.run(async (ctx) => fn(ctx));
     } catch (err) {
       throw asHostError(err);
     }
@@ -19958,7 +19986,7 @@ function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = nu
         throw new HostError(CODES.INVALID, "callout card needs finite left/top >= 0, width >= 80, height >= 88");
       }
       const fill = normaliseColour(args.fill, "fill") ?? "#F8FAFC";
-      const accent = normaliseColour(args.accent, "accent") ?? "#2563EB";
+      const accent = normaliseColour(args.accent, "accent") ?? (contrastRatio("#2563EB", fill) >= 3 ? "#2563EB" : readableOn(fill));
       const textColor = normaliseColour(args.text_color, "text_color") ?? readableOn(fill);
       const slideIdx = targetIndex(args);
 

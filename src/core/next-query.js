@@ -17,19 +17,32 @@ function clip(text, max = 140) {
 
 const TRAILING_STOP = new Set([
   "a", "about", "additional", "all", "an", "and", "another", "any", "as", "at",
-  "between", "both", "by", "comparing", "containing", "current", "each", "every",
-  "existing", "for", "from", "further", "highlighting", "in", "including", "into",
-  "its", "matching", "more", "multiple", "my", "new", "of", "on", "or", "other",
-  "our", "pending", "remaining", "selected", "several", "showing", "some", "specific",
-  "that", "the", "their", "these", "this", "those", "to", "updated", "using", "via",
+  "better", "between", "both", "by", "cleaner", "clearer", "current", "each",
+  "easier", "entire", "every", "existing", "faster", "for", "from", "further",
+  "in", "into", "its", "more", "multiple", "my", "new", "of", "on", "or", "other",
+  "our", "pending", "remaining", "selected", "several", "some", "specific",
+  "that", "the", "their", "these", "this", "those", "to", "updated", "via",
   "when", "where", "which", "with", "without", "your",
 ]);
 
-const TRAILING_INFINITIVE = new Set([
-  "add", "apply", "be", "build", "check", "compare", "confirm", "create",
-  "do", "edit", "find", "format", "get", "have", "keep", "make", "review",
-  "run", "see", "set", "show", "update", "use", "verify", "view",
+const ING_NOUNS = new Set([
+  "banding", "charting", "formatting", "heading", "mapping", "meeting",
+  "padding", "pricing", "ranking", "shading", "spacing", "styling", "tracking",
 ]);
+
+const TRAILING_INFINITIVE = new Set([
+  "add", "apply", "avoid", "be", "build", "check", "compare", "confirm", "create",
+  "do", "edit", "ensure", "find", "format", "get", "have", "highlight", "improve",
+  "keep", "make", "match", "optimize", "prevent", "review", "run", "see", "set",
+  "show", "summarize", "update", "use", "verify", "view",
+]);
+
+function isDanglingTail(picked) {
+  const last = picked[picked.length - 1].toLowerCase();
+  if (TRAILING_STOP.has(last)) return true;
+  if (/^[a-z]{4,}ing$/.test(last) && !ING_NOUNS.has(last)) return true;
+  return picked[picked.length - 2].toLowerCase() === "to" && TRAILING_INFINITIVE.has(last);
+}
 
 function shortLabel(prompt) {
   const clean = String(prompt).replace(/^[/•\-*\d.)\s]+/, "").trim();
@@ -44,12 +57,7 @@ function shortLabel(prompt) {
     picked.push(word);
     len = nextLen;
   }
-  while (
-    picked.length > 2 &&
-    (TRAILING_STOP.has(picked[picked.length - 1].toLowerCase()) ||
-      (picked[picked.length - 2].toLowerCase() === "to" &&
-        TRAILING_INFINITIVE.has(picked[picked.length - 1].toLowerCase())))
-  ) {
+  while (picked.length > 2 && isDanglingTail(picked)) {
     picked.pop();
   }
   return picked.join(" ").replace(/\s*\([^)]*$/, "").replace(/[,:;]+$/, "");
@@ -297,7 +305,11 @@ export function suggestNextQueries({
     });
   };
 
-  for (const s of modelSuggestions ?? []) push({ ...s, source: "model" });
+  const hideNotes = host === "powerpoint" && Array.isArray(supportedVerbs) && supportedVerbs.length > 0 && !supportedVerbs.includes("ppt.set_notes");
+  for (const s of modelSuggestions ?? []) {
+    if (hideNotes && /\bspeaker\s+notes\b/i.test(`${s?.label ?? ""} ${s?.prompt ?? ""}`)) continue;
+    push({ ...s, source: "model" });
+  }
   if (pendingCount > 0 && merged.length < limit) {
     push({
       label: "Explain queued diff",

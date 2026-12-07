@@ -225,7 +225,7 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
 
   const run = async (fn) => {
     try {
-      return await Word.run(fn);
+      return await Word.run(async (ctx) => fn(ctx));
     } catch (err) {
       throw asHostError(err);
     }
@@ -1516,7 +1516,7 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
             anchor: wordAnchor(args.index, nextText),
           };
         });
-      const canTrack = args.track !== false && (await run((ctx) => typeof ctx.document?.load === "function"));
+      const canTrack = args.track !== false && (await run(async (ctx) => typeof ctx.document?.load === "function"));
       const out = canTrack ? await withTracking(doEdit) : await doEdit();
       return { ...out, tracked: canTrack };
     },

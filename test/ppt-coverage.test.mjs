@@ -1306,6 +1306,14 @@ test("add_callout_card covers missing label, covers warning, and stat/cap contra
     args: { slide: 0, metric: "99%", label: "Uptime", left: 500, top: 350, fill: "#FFFFFF", accent: "#000000", text_color: "#FFFFEE" },
   });
   assert.ok(wCap.contrast);
+
+  // Dark card fill with omitted accent auto-picks high-contrast light ink instead of low-contrast #2563EB
+  const darkCard = await pt.execute({
+    verb: "ppt.add_callout_card",
+    args: { slide: 0, metric: "+42%", label: "ARR Growth", left: 60, top: 260, width: 220, height: 120, fill: "#1B5E20" },
+  });
+  assert.equal(darkCard.ok, true);
+  assert.equal(darkCard.contrast, undefined);
 });
 
 // ────────────────────────────────────────── align_shapes, deck_audit, read_slide_geometry

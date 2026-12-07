@@ -78,6 +78,13 @@ test("long labels never end on a dangling preposition or article", () => {
   assert.equal(more[1].label, "Unprotect Q1_Archive");
   assert.equal(more[2].label, "Review and apply");
 
+  const participles = parseNextSteps(
+    'x <next_steps>["Show all categories by clearing the filter on PivotView", "Add conditional formatting for the entire data range", "Auto-fit columns to optimize readability across all sheets"]</next_steps>',
+  ).suggestions;
+  assert.equal(participles[0].label, "Show all categories");
+  assert.equal(participles[1].label, "Add conditional formatting");
+  assert.equal(participles[2].label, "Auto-fit columns");
+
   const brokenJsonQuoted = parseNextSteps('x <next_steps>["Apply the pending overwrite", "Audit formulas"</next_steps>').suggestions;
   assert.deepEqual(brokenJsonQuoted.map((s) => s.prompt), ["Apply the pending overwrite", "Audit formulas"]);
   const brokenJsonUnclosed = parseNextSteps('x <next_steps>["Apply the pending overwrite</next_steps>').suggestions;
@@ -297,6 +304,20 @@ test("PowerPoint suggestions omit speaker notes when ppt.set_notes is unavailabl
 
   const postAudit = suggestNextQueries({ host: "powerpoint", actions: [{ name: "ppt.deck_audit" }], turnCount: 1, supportedVerbs: noNotes });
   assert.ok(!postAudit.some((s) => /speaker notes/i.test(s.label + s.prompt)), JSON.stringify(postAudit));
+
+  // Model-emitted speaker notes suggestions are filtered too when ppt.set_notes is unavailable.
+  const modelFiltered = suggestNextQueries({
+    host: "powerpoint",
+    supportedVerbs: noNotes,
+    modelSuggestions: [
+      { label: "Add speaker notes", prompt: "Add speaker notes with Q4 talking points" },
+      { prompt: "Write speaker notes for slide 1" },
+      { label: "Add speaker notes" },
+      { label: "Brighten chart", prompt: "Brighten the chart column colors" },
+    ],
+  });
+  assert.ok(!modelFiltered.some((s) => /speaker notes/i.test(s.label + s.prompt)), JSON.stringify(modelFiltered));
+  assert.ok(modelFiltered.some((s) => s.label === "Brighten chart"));
 
   // When ppt.set_notes IS supported, speaker notes remain offered.
   const withNotes = suggestNextQueries({ host: "powerpoint", supportedVerbs: [...noNotes, "ppt.set_notes"] });

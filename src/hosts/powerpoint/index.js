@@ -245,7 +245,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
 
   const run = async (fn) => {
     try {
-      return await PowerPoint.run(fn);
+      return await PowerPoint.run(async (ctx) => fn(ctx));
     } catch (err) {
       throw asHostError(err);
     }
@@ -1348,7 +1348,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         throw new HostError(CODES.INVALID, "callout card needs finite left/top >= 0, width >= 80, height >= 88");
       }
       const fill = normaliseColour(args.fill, "fill") ?? "#F8FAFC";
-      const accent = normaliseColour(args.accent, "accent") ?? "#2563EB";
+      const accent = normaliseColour(args.accent, "accent") ?? (contrastRatio("#2563EB", fill) >= 3 ? "#2563EB" : readableOn(fill));
       const textColor = normaliseColour(args.text_color, "text_color") ?? readableOn(fill);
       const slideIdx = targetIndex(args);
 

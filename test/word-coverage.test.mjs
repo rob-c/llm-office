@@ -1518,4 +1518,23 @@ test("Word paragraph-anchored insert_text/insert_table/insert_comment, literal n
     },
   });
   assert.equal(await badWord.captureInverse({ verb: "word.search_replace", args: { query: "Top", replace: "X" } }), null);
+
+  // apply_redline_diff must pass a Promise-returning batch callback to Word.run (Office.js rejects non-Promise callbacks)
+  const strictWord = makeWord({ paragraphs: [{ text: "Encrypt data at rest." }] });
+  const rawRun = strictWord.Word.run;
+  strictWord.Word.run = (fn) => {
+    let ret;
+    const p = rawRun((ctx) => {
+      ret = fn(ctx);
+      assert.equal(typeof ret?.then, "function", "Word.run batch callback must return a Promise");
+      return ret;
+    });
+    return p;
+  };
+  const strictRed = await strictWord.word.execute({
+    verb: "word.apply_redline_diff",
+    args: { index: 0, new_text: "Encrypt all data at rest." },
+  });
+  assert.equal(strictRed.changed, true);
+  assert.equal(strictRed.tracked, true);
 });
