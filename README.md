@@ -1,697 +1,249 @@
-# llm-office
-
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/logo-lockup-dark.svg">
   <img src="assets/logo-lockup.svg" alt="llm-office" width="244" height="80">
 </picture>
 
-A Microsoft Office task pane for **Excel, Word and PowerPoint** packaged as one static
-HTML file that talks to **any OpenAI-compatible API**: list models with `GET /models`,
-stream turns with `POST /chat/completions`, and edit workbooks, documents and decks using
-**173 native Office.js verbs** (88 Excel · 50 Word · 35 PowerPoint) + **7 meta-tools**
-(**180 tools total**), **14 built-in Office skills**, visual-diff review cards, preflight
-staleness checks, timed auto-apply, restore points, and reversible undo/redo. Serve it from
-GitHub Pages (or any static HTTPS host) and it connects straight from the user's laptop to
-whichever model server they configure — with no server of ours, no proxy, no helper program
-and no build step at run time.
+### An Office assistant that brings its own model.
+
+A task pane for **Excel, Word, PowerPoint and Outlook** that turns plain English into real Office
+edits — **223 native verbs** — using **any OpenAI-compatible server you name**, with no account, no
+proxy, no telemetry, and no server of ours anywhere in the path.
 
 ```text
-  ┌────────────────────────────────────────────────────────────────────────────┐
-  │                 USER'S LAPTOP  (Excel · Word · PowerPoint)                 │
-  │                                                                            │
-  │   ┌────────────────────────────────────────────────────────────────────┐   │
-  │   │  llm-office Task Pane  (single-file index.html, sha256-pinned)     │   │
-  │   │                                                                    │   │
-  │   │  • Settings (localStorage)   • 173 Excel / Word / PowerPoint verbs │   │
-  │   │  • Chat + @mentions + Files  • Visual-Diff Review + Typed DELETE   │   │
-  │   │  • 14 Built-in Skills        • Undo/Redo + Restore Points + Guard  │   │
-  │   └───────────────┬──────────────────────┬─────────────────────┬───────┘   │
-  └───────────────────┼──────────────────────┼─────────────────────┼───────────┘
-                      │                      │                     │
-      1. Static load  │  (GET only;          │ 2. Host runtime     │ 3. Direct API calls
-         once on open │   nothing sent back) │    (Office.js)      │    GET /models
-                      ▼                      ▼                     │    POST /chat/completions
-  ┌──────────────────────────────┐  ┌──────────────────────────┐   │    (your URL, your key,
-  │  Static Host (GitHub Pages   │  │  Microsoft Office CDN    │   │     CORS / LAN / local)
-  │  or `npm run serve`)         │  │  appsforoffice.          │   ▼
-  │                              │  │  microsoft.com           │  ┌───────────────────────────┐
-  │  • index.html  (one bundle)  │  └──────────────────────────┘  │  Your Model Server        │
-  │  • manifest.xml (3 hosts)    │                                │                           │
-  │  • icon-{16..128}.png        │                                │  • Ollama / LM Studio     │
-  │  • network-contract.txt      │                                │  • llama.cpp / vLLM       │
-  └──────────────────────────────┘                                │  • OpenAI / OpenRouter /  │
-                                                                  │    corporate API gateway  │
-                                                                  └───────────────────────────┘
+223 verbs · 4 hosts · 32 skills · 0 dependencies · 0 services of ours · 1 destination after load
 ```
 
-The key, the username and the password live in that browser's local storage on that
-machine. They are never in the repository, never in a URL, never in a log, and never sent
-anywhere except the base URL typed into the pane.
+It is one static HTML file. Office downloads it; from then on it talks to your model server and
+nothing else — a claim the shipped page enforces in code, and that three separate checks let you
+verify yourself.
+
+```text
+  ┌──────────────────────────────────────────────────────────────────────────────┐
+  │                    YOUR LAPTOP   Excel · Word · PPT · Outlook                │
+  │                                                                              │
+  │   llm-office task pane — one static page, one hash-pinned script             │
+  │     223 verbs · review cards · undo journal · skills · citations · guard     │
+  └───────────────┬──────────────────────┬──────────────────────┬────────────────┘
+                  │ 1. download once     │ 2. Office.js         │ 3. your model server
+                  ▼     (nothing back)    ▼    (host runtime)    ▼    GET /models
+  ┌───────────────────────────┐  ┌──────────────────────┐  ┌──────────────────────────┐
+  │ static host               │  │ Microsoft's CDN      │  │ Ollama · LM Studio       │
+  │ GitHub Pages or localhost │  │ appsforoffice.       │  │ llama.cpp · vLLM         │
+  │ page · manifest · icons   │  │ microsoft.com        │  │ OpenAI · OpenRouter ·    │
+  │ network-contract.txt      │  │                      │  │ your corporate gateway   │
+  └───────────────────────────┘  └──────────────────────┘  └──────────────────────────┘
+```
+
+---
+
+## Why this exists
+
+Every other way of getting a model into a spreadsheet asks you to give something up. This one is
+built around not doing that.
+
+| | |
+| --- | --- |
+| **Your model, not ours** | Any OpenAI-compatible endpoint: llama.cpp on the laptop, LM Studio, Ollama, vLLM, a hosted API, or the gateway your employer already runs. Bearer, basic or custom-header auth. No vendor account, no key of ours, no model we chose. |
+| **Real edits, not pasted text** | 223 verbs over the native Office object model — formulas, formats, pivots, slicers, tracked changes, comments, content controls, layouts, speaker notes, mail drafts. The model calls tools; it does not dictate paragraphs for you to paste. |
+| **Nothing leaves without you seeing it** | Four modes (Read · Review · Append · Auto), per-change risk classes, a typed-DELETE gate on the 19 destructive verbs, preflight re-validation, stale detection, and an undo journal with recorded inverses. |
+| **One destination after load** | After the page downloads, the only origin it can reach is the model server in your settings. Enforced by a runtime guard *and* a policy that allow-lists one script by hash. The pane's Network panel counts every refusal. |
+| **Verifiable, not asserted** | `npm test` loads the real bundle in headless Chrome, plants a canary key and prompt, attacks the page's own origin thirteen ways, and fails if a single byte reaches it. `npm run audit -- --url …` proves Pages serves the bytes you audited. |
+| **Runs where you already work** | Excel, Word, PowerPoint and Outlook, desktop and web, from one manifest pair. Self-host it, or publish it to Pages with one push. |
+
+---
 
 ## Quick start
 
 ```bash
-npm test                       # builds the bundle in a temp dir and runs every check
-npm run build                  # writes dist/: index.html, manifest.xml, icons, the contract
+npm test                       # builds the bundle in a temp dir and runs every check (5,650 tests)
+npm run build                  # writes dist/: one page, the manifests, the icons, the contract
 npm run build -- --pages https://you.github.io/llm-office/
 npm run build -- --check       # dist/ must equal what this tree builds
-npm run sideload -- install --url https://you.github.io/llm-office/   # put it in Excel, Word, PowerPoint
+npm run sideload -- install --url https://you.github.io/llm-office/   # into Excel, Word, PowerPoint, Outlook
 ```
 
-Nothing is installed: no dependencies, no bundler, Node 20 or newer for the build and the
-tests only. **The add-in itself needs no Node at run time.**
+No dependencies, no bundler, no compile step. Node 20+ is needed for the build and the tests only —
+**the add-in itself needs no Node at run time**.
 
-To publish: push to `main`. `.github/workflows/pages.yml` tests, checks `dist/`, rebuilds
-it for your Pages URL and uploads it with `actions/deploy-pages`. In the repository's
-Settings → Pages, set the source to "GitHub Actions". The page is then at
-`https://<user>.github.io/<repo>/`.
+Then open the pane and type your server's base URL in Settings: `http://127.0.0.1:11434/v1` for
+Ollama, `http://127.0.0.1:1234/v1` for LM Studio, or `https://…/v1` for a hosted API. **List models**
+to prove the connection before you save.
 
-## Sideloading
+To publish: push to `main`. `.github/workflows/pages.yml` tests, checks `dist/`, rebuilds it for your
+Pages address and deploys it with `actions/deploy-pages`; set Pages → Source to *GitHub Actions*.
+The pane is then at `https://<user>.github.io/<repo>/`.
 
-Office loads a task pane only over **https** from an address it can reach, so publish
-first (or serve `dist/` from any https host) and then sideload the manifest that came out
-of the build with your Pages URL in it.
+---
 
-There is one manifest, `manifests/manifest.xml`. It declares all three hosts — `Workbook`,
-`Document` and `Presentation` — and gives each of them the same ribbon group and button in
-`VersionOverrides`, so all three apps get the add-in from one file with one `Id`. It has one
-parameter, `__PAGES_URL__`: the folder URL ending in `/` where `index.html` and the five
-`icon-*.png` files are served. The build fills it in and writes `dist/manifest.xml`, which is
-the only manifest in `dist/`.
+## What it does
 
-Two ways to get that manifest with **your** Pages URL in it:
+**Excel (95 verbs)** — read ranges, tables, charts, pivots, slicers, conditional formats, filters and
+named ranges; write values and formulas, append rows, fill down, sort, dedupe, merge, group, freeze,
+protect, autofit; create charts, pivots and slicers; audit with `inspect_formulas`, `dependency_map`,
+`compare_ranges`, `clean_range`, `find_errors`, `trace`, `goal_seek`, `summarize_column`.
 
-- download the deployed one — `https://<user>.github.io/<repo>/manifest.xml`, which the
-  workflow already built for the right base URL; or
-- build one: `npm run build -- --pages https://<user>.github.io/<repo>/` and take
-  `dist/manifest.xml`, then `npm run build` again to put `dist/` back to the committed
-  placeholder build that `npm run build -- --check` compares against.
+**Word (61 verbs)** — paragraphs, tables, styles, fields, TOC, bookmarks, footnotes and endnotes,
+headers and footers, content controls, images and hyperlinks; comments written, replied to and
+resolved; tracked changes listed, accepted and rejected; raw OOXML in and out; `apply_redline_diff`,
+`review_matrix`, `document_audit`.
 
-### The sideloader
+**PowerPoint (43 verbs)** — slides, layouts, shapes, tables, notes, theme and geometry; KPI callout
+cards, card grids, process flows and timelines drawn from primitives; alignment, sizing and
+typography normalisation; `deck_audit`, `export_rehearsal_script`.
 
-`scripts/sideload.mjs` puts the manifest where each app looks for a sideloaded add-in, so the
-upload screens are not needed at all. It is a plain Node command with no dependency beyond
-Node: it renders `manifests/manifest.xml` locally, exactly as the build would, so no build has
-to have run, and it makes no network request and reads no settings — it never sees a base URL,
-a key or a password, so it cannot print or store one.
+**Outlook (16 verbs)** — read the open message or appointment, its attachments and categories; write
+subject, body, recipients and meeting details; audit a draft. **Nothing is ever sent:** writes open a
+pre-filled draft and a person presses Send.
 
-```bash
-npm run sideload -- install --url https://<user>.github.io/<repo>/   # all three apps
-npm run sideload -- status                                          # what is installed, and where
-npm run sideload -- uninstall                                       # take it away again
-```
+Plus **8 meta-tools**: skills list/load/suggest, `ask_person`, `lookup_api` (an offline Office.js
+reference), `changeset_preview`, `plan`, and `execute_officejs` — gated off unless both the
+organisation and the person allow it.
 
-It is also exposed as the `llm-office-sideload` bin, so the same three commands work as
-`npx llm-office-sideload install …` from an installed copy.
+---
 
-| Flag | What it does |
-| --- | --- |
-| `--url <url>` | The Pages URL: https, ending in `/`. Remembered in `~/.llm-office/sideload.json` after the first install, so later commands need no flags. |
-| `--hosts excel,word,powerpoint` | One app, or any subset. The default is all three. |
-| `--dry-run` | Prints every directory, file and registry action, and changes nothing. |
-| `--home <dir>` | Use another home directory: the state file and the Office folders are both looked for under it. The tests use this, and never touch the real ones. |
+## The safety stack
 
-What it does on each platform:
-
-- **macOS** — writes the rendered manifest to
-  `~/Library/Containers/com.microsoft.{Excel,Word,Powerpoint}/Data/Documents/wef/llm-office.xml`,
-  creating `wef` when the app's container exists. A container is created the first time an app
-  runs, so an app that is not installed or has never been launched is reported as skipped for
-  that app alone, and the others still install.
-- **Windows** — writes the rendered manifest to `~/.llm-office/manifest.xml` and registers that
-  path under `HKCU\Software\Microsoft\Office\16.0\WEF\Developer`, keyed by the add-in's `Id`,
-  with `reg.exe`. One value covers all three apps: Windows has no per-app sideload folder.
-- **anything else, and Office on the web** — renders the manifest to
-  `~/.llm-office/manifest.xml` and prints the upload steps, because there is no folder or key
-  this tool can write.
-
-Then **restart Excel, Word and PowerPoint.** A running app does not look for a new manifest, and
-the **llm-office** button will not be in the ribbon until you do.
-
-Uploading by hand still works, and is the route for Office on the web: take `manifest.xml`,
-then **Home → Add-ins → More Add-ins → My Add-ins → Upload My Add-in** (on the web it is
-**Automation → Add-ins**), and reload the document.
-
-Install is idempotent — the manifest is written byte for byte, and a file that already holds
-those bytes is left alone — and uninstall removes only what this tool installed. Every file it
-writes is recorded with its sha256, so a manifest whose bytes have changed since, or one
-someone uploaded by hand under another name, is left in place and reported as such.
-
-### Clearing Office's manifest cache
-
-Office keeps its own copy of a sideloaded manifest, and a stale copy keeps pointing the pane at
-an old address. Reinstalling, or uploading a manifest with a new `Version`, replaces the cached
-copy (`Wef/{…}/Manifests/<Id>_<Version>`). If the ribbon still shows the old address or the old
-button, close every Office app and delete the cache:
-
-```bash
-# macOS: the wef folder is the cache. Uninstall first if you want this tool's file gone
-npm run sideload -- uninstall
-rm -rf ~/Library/Containers/com.microsoft.Excel/Data/Documents/wef
-rm -rf ~/Library/Containers/com.microsoft.Word/Data/Documents/wef
-rm -rf ~/Library/Containers/com.microsoft.Powerpoint/Data/Documents/wef
-```
-
-```bat
-rem Windows: close the apps first, then
-npm run sideload -- uninstall
-del /s /q "%LOCALAPPDATA%\Microsoft\Office\16.0\Wef"
-```
-
-## Where the pane comes from: GitHub Pages, or your own machine
-
-By default Office fetches the pane from GitHub Pages. `npm run sideload -- install` with no
-address uses, in order: the address remembered from the last install, the `LLM_OFFICE_PAGES_URL`
-variable, `package.json`'s `homepage`, and the Pages address of this checkout's `origin` remote
-(`git@github.com:you/llm-office.git` → `https://you.github.io/llm-office/`), which is where
-`.github/workflows/pages.yml` publishes it. That is worked out from local files; nothing is
-contacted.
-
-Self-hosting is the option. The same static files, built and served from an address you control:
-
-```bash
-npm run serve                                # https://localhost:8443/ from this laptop
-npm run sideload -- install --self-hosted    # point Excel, Word and PowerPoint at it
-```
-
-- `npm run serve` builds the pane for its own address into `~/.llm-office/site`, makes a
-  self-signed certificate for `localhost` in `~/.llm-office/certs` (once, with `openssl`), and
-  prints the one command that makes this machine trust it. Office will not load a pane from an
-  untrusted certificate, and that command changes your keychain, so it is printed for you to run
-  rather than run for you.
-- It has to be running while Office is open: Office downloads the page again every time the pane
-  opens.
-- For a server of your own instead of this laptop, `npm run build -- --pages
-  https://office.example.internal/llm/` writes `dist/` for any static host, or `npm run serve --
-  --host 0.0.0.0 --public-url https://office.example.internal/llm/ --cert … --key …` serves it
-  here; then `npm run sideload -- install --self-hosted --url https://office.example.internal/llm/`.
-- To go back: `npm run sideload -- install --url https://you.github.io/llm-office/`.
-
-Your settings live in the browser storage of whichever origin served the page, so a pane loaded
-from another origin starts with an empty settings screen.
-
-## Verifying that nothing goes back to where the add-in came from
-
-The claim: once the page has been downloaded, the origin it came from receives nothing from it —
-no key, no prompt, no document text, no request at all until the next download. Three checks,
-from the cheapest to the one that involves the real Office.
-
-**1. A real browser, automatically — `npm run audit -- --browser`** (also part of `npm test`).
-The built pane is loaded in headless Chrome from a local origin that records every request it
-receives. The pane is given a random API key and prompt as canaries and chats with a stub model
-server on a different origin. Then the page is made to attack its own origin with the key in
-hand: `fetch`, a POST, XHR, `sendBeacon`, WebSocket, EventSource, an image, a stylesheet, a
-script, a frame and a form post. It passes only if the model server received the key and the
-prompt (so they were live), the origin received the page download and nothing else, and every
-attack was refused. Every host name except `localhost` is made unresolvable for the run.
-
-**2. The real Office — `npm run serve`.** Self-host the pane and the origin is a process on your
-desk that prints every request Excel, Word or PowerPoint sends it:
-
-```bash
-printf '%s\n' "$YOUR_API_KEY" "a sentence you will type into the chat" > /tmp/canaries.txt
-npm run serve -- --canary-file /tmp/canaries.txt --log origin-requests.jsonl
-# in another terminal: npm run sideload -- install --self-hosted, then use the add-in as usual
-# Ctrl-C prints the verdict and exits 1 on a violation
-```
-
-Each request is `ok` (a GET or HEAD of a served file with no body, cookie or credential),
-`review` (an unknown path or query key, shown in full), or `VIOLATION` (any other method, a body,
-a `Cookie` or `Authorization` header, or a canary anywhere in the URL, a header or the body —
-matched raw, URL-encoded and base64). Canaries are never printed or logged, only numbered. Expect
-to see one thing besides the path: Office appends `?_host_Info=…` to the page's address, naming
-the app, platform, version and locale. That goes with the download itself and is listed in the
-verdict so you can read exactly what it said.
-
-**3. The same bytes on GitHub Pages — `npm run audit -- --url https://you.github.io/llm-office/`.**
-You cannot read GitHub's request log, so this proves the other half: that Pages is serving,
-byte for byte, what this checkout builds — the code checks 1 and 2 were run on. The page's
-policy pins its one script by hash, so no other script can run in it.
-
-What this does and does not establish:
-
-- Inside the page, three things hold the line: the guard refuses every request that is not to
-  your model server and counts the ones aimed at the page's own origin (the Network panel shows
-  both numbers); the policy allows images, fonts, frames, forms, workers and media from nowhere;
-  and only the one hash-pinned script runs.
-- A page can always navigate its own window to another address, and no policy a static page can
-  carry forbids that. The shipped script never does; check 3 is what tells you the shipped
-  script is the one you are being served.
-- GitHub Pages is re-downloaded on every pane open, so the guarantee is about the build you
-  audited. If the repository changes, what Pages serves changes; rerun check 3, or self-host to
-  pin it.
-- Every repository under one account shares the origin `https://<user>.github.io`, and browser
-  storage is per origin, so another Pages site of the same account opened in the same Office
-  webview could read the stored settings. A custom domain for this repository, or self-hosting,
-  gives the pane an origin of its own.
-- Office itself (the application, not this add-in) talks to Microsoft, and it fetches the
-  manifest's icons from the origin. Check 2 shows everything that reaches the origin whoever
-  sent it; nothing here measures what Office sends to Microsoft.
-
-## Office engine, capabilities and editing modes
-
-When opened inside **Excel**, **Word**, or **PowerPoint**, `llm-office` detects the active
-host from `Office.onReady`, loads that host's native adapter (`Excel.run`, `Word.run`, or
-`PowerPoint.run`), and gates every verb against the Office version's supported requirement
-sets so the model is only offered tools this installation can actually run.
+A model editing a real workbook needs more than a good prompt. This is what stands between the two:
 
 ```text
-  ┌───────────────────────┐     ┌─────────────────────────────────────────────┐
-  │  Document Snapshot    │────▶│  Model Turn  (OpenAI-compatible API)        │
-  │  + Drift Fingerprint  │     │  • 173 host-gated verbs + 14 Office skills  │
-  │  + @mentions & Files  │     │  • meta.lookup_api + meta.ask_person        │
-  └───────────────────────┘     └──────────────────────┬──────────────────────┘
-                                                       │ tool_calls
-                                                       ▼
-                                ┌─────────────────────────────────────────────┐
-                                │  Policy Gate  (read-only / review /         │
-                                │                append / timed yolo)         │
-                                │  • reads run immediately + injection scan   │
-                                │    (<document_content> framing)             │
-                                │  • writes check external-write fence        │
-                                └────────────┬────────────────────┬───────────┘
-                                             │                    │
-                               review / ask  │                    │ auto-apply
-                                             ▼                    ▼
-                                ┌──────────────────────┐  ┌─────────────────────────┐
-                                │  Visual-Diff Review  │  │  Preflight + Changeset  │
-                                │  • grid & word diffs │─▶│  • staleness check      │
-                                │  • grouped by target │  │  • writes before charts │
-                                │  • typed DELETE gate │  │  • capture inverse      │
-                                └──────────────────────┘  └────────────┬────────────┘
-                                                                       │
-                                                                       ▼
-                                ┌──────────────────────┐  ┌─────────────────────────┐
-                                │  Undo / Redo &       │◀─│  Native Office Adapter  │
-                                │  Restore Points      │  │  Excel · Word · PPT     │
-                                └──────────────────────┘  └─────────────────────────┘
+   model proposes ──▶ risk class ──▶ policy ──▶ review card ──▶ preflight ──▶ apply ──▶ undo journal
+                     read                read-only   preview +      re-validate      inverse
+                     additive            review      diff + why     staleness        recorded
+                     overwrite           append                                     before the
+                     structural          auto                                        first byte
+                     destructive (19)    └─ typed DELETE to unlock
 ```
 
-| Host | Native verbs | Key capabilities |
-| --- | --- | --- |
-| **Excel** (`Excel.run`) | **88** | Multi-cell range read/write with live formulas (`=AVERAGE(...)`, `=SUM(...)`), formatting, number formats, accounting borders (`grid`/`box`/`total`), print & PDF page setup, find & replace, duplicate removal, tab colour-coding, internal workbook navigation links, row/column outline grouping, structured tables (create, insert calculated columns, total rows, styles), charts, pivot tables, slicers, conditional formatting, data validation, autofilter, sort, fill-down, named ranges, comments, goal seek, formula evaluation, **one-shot `inspect_formulas` model audit**, **one-shot `summarize_column` statistical profiler**, precedent/dependent tracing, sheet management, range image capture |
-| **Word** (`Word.run`) | **50** | Paragraph-window reading & in-place editing preserving styles, direct paragraph/selection formatting, styled headings (`H1`–`H6`), section breaks, search & replace, named style restyling, native footnotes & bookmarks, tables (insert, read, bulk `style_table` zebra banding, cell styling, add/delete rows), bulleted/numbered lists, headers & footers, dynamic fields & TOC, comments & replies, tracked changes (list, accept, reject), flat-OPC OOXML insertion, page setup, images, **one-shot `document_audit`** (heading skips, placeholders, long sentences) |
-| **PowerPoint** (`PowerPoint.run`) | **34 active** | Deck outline snapshots, live slide & shape selection reading, layout & theme reading, add/duplicate/move/delete slides, solid slide backgrounds, apply layouts, text & bullet editing, text boxes, shapes & diagrams, shape fill/outline/transparency styling, **multi-shape `align_shapes` & distribution**, **one-shot KPI `add_callout_card`**, tables (create, read cells, search text, per-cell `format_table_cell`), theme-coloured Canvas 2D PNG charts, speaker notes (when exposed by host), find & replace across slides, slide image capture, **one-shot `deck_audit`** (untitled slides, dense text, overlaps, placeholders) |
-| **Meta-tools & Skills** | **7 + 14 skills** | `meta.skills_list`, `meta.skills_suggest`, `meta.skills_load` (**14 bundled playbooks** covering financial model audits, executive dashboards, data profiling, sensitivity tables, scenarios, data cleanup, formula debugging, Word academic polish / plain-English / redline summaries, PowerPoint outlines / visual polish / speaker notes), `meta.lookup_api` (offline Office.js index), `meta.ask_person`, `meta.changeset_preview` |
+- **Modes** — Read (never writes), Review (every change waits, with a diff), Append (additive
+  changes only), Auto (applies at once, on a visible countdown you can cancel).
+- **Risk classes** on every verb, and the nineteen destructive ones require the word `DELETE` typed
+  into the card before Apply unlocks.
+- **Preflight and staleness** — a queued change is re-validated against the document as it is now;
+  if anything moved underneath it, the cards return to *proposed* instead of writing over a change
+  nobody reviewed.
+- **Undo that is really undo** — every change records its inverse before it runs; single, batch and
+  "everything since a restore point" all replay through the adapter, not through a keyboard macro.
+- **A fence on document text** — read content is wrapped in `<document_content>` and scanned for
+  instruction-shaped payloads before it reaches the model; the model is told it is data, never
+  instructions.
 
-**Editing modes & safety stack** (controlled in the Chat toolbar when editing is enabled in Settings):
+---
 
-- **Read-only** — reads, snapshots, audits, error tracing and clickable citations run; all edits are refused.
-- **Review changes** — every write queues into a **Visual-Diff Review Card** (grid cell diffs, inline word diffs, grouped by target when >5 changes) with a **Preflight staleness check** before applying.
-- **Append** — new additive content applies immediately; overwrites and deletions ask first.
-- **Auto-apply (timed yolo)** — additive, overwrite and structural edits apply immediately with a **30-minute inactivity countdown** (auto-reverts to Review on expiry or external edits in Office); destructive deletions still require typing **`DELETE`** to confirm.
-- **Undo / Redo & Restore Points** — reversible edits are journaled for one-click **Undo**, **Undo all**, **Redo**, and full **Restore turn** checkpoints that rewind both the document and conversation together.
-- **`@mentions`, Insights & Local Attachments** — type `@` to target exact sheets, tables, named ranges, headings, or slides; click proactive error/comment/slide insights on open; attach PNG/JPEG images or CSV/text files locally without any upload server.
+## How it compares
 
-## The settings screen
+Claims here are about shape, not about any named product. If a table says "typical", it means the
+common shape of that kind of tool — check it against whatever you are evaluating.
 
-The pane opens on Settings the first time, and nothing can be sent until it is filled in.
+| | A chat add-in that pastes answers | A vendor copilot | A VBA/Python script | **llm-office** |
+| --- | --- | --- | --- | --- |
+| Where the model runs | vendor cloud | vendor cloud | whatever the script calls | **any server you name, including this laptop** |
+| What it can change | the selection, as text | the vendor's supported objects | whatever the script implements | **223 verbs over the native object model** |
+| Per-change review | no | limited | no | **diff + risk class + typed DELETE** |
+| Undo of the model's edits | editor undo | editor undo | no | **journal with recorded inverses** |
+| Data path after load | vendor's endpoints | vendor's endpoints | varies | **one origin: your model server** |
+| Account required | yes | yes, plus a licence | no | **no account at all** |
+| Verifiable by you | no | no | yes, if you read it | **tests, origin audit, Network panel, `--check`** |
 
-| Field | What it is |
-| --- | --- |
-| Base URL | The full base URL, up to but not including `/chat/completions`: scheme, host, port and path. `/v1` on the end for most OpenAI-compatible servers. A base URL pasted with `/chat/completions` on the end is accepted and trimmed. |
-| Model | Typed, or picked from the server's `GET {base}/models` with **List models**. No model is guessed and none is switched silently. |
-| Authentication | One of: bearer token (`Authorization: Bearer …`), username and password (HTTP basic), a custom header (name and value, e.g. `api-key`), or nothing for a server with auth switched off. |
-| Tools | Whether the model may read the current selection. A second switch allows writing into the document, and is off by default. |
+The honest limitation of that row of asterisks: this tool cannot reason across several documents at
+once, has no cloud history, no web search, no sensitivity-label enforcement from a service, and no
+sentence-aware editor. [PIFEATUREANALYSIS.md](PIFEATUREANALYSIS.md) sets out exactly which of those
+are missing because they would require a second network origin, and what a compliant alternative
+looks like.
 
-Settings — including any optional saved server profiles for 1-click switching from the header — are saved to `localStorage` under one key (`llm-office.settings.v1`) only when you press **Save** or **Save profile** (**List models** queries your draft without saving it). **Clear all** removes that key — active settings, every saved profile, and every credential with it. Local storage is plain text in your browser profile, not a keychain: anybody who can run code in that profile, or read its files, can read it.
+---
 
-The **Network** panel lists the origin the guard allows, every request made this session,
-and every request refused, from the guard's own memory.
+## Proof, instead of a logo wall
 
-## Pointing it at a model server
-
-The pane needs the server to answer two routes: `GET {base}/models` and
-`POST {base}/chat/completions`. Anything that speaks the OpenAI API does.
-
-### On your own machine
-
-| Server | Base URL | Notes |
-| --- | --- | --- |
-| Ollama | `http://localhost:11434/v1` | CORS is closed to other origins by default: start it with `OLLAMA_ORIGINS=https://you.github.io ollama serve` (on macOS, `launchctl setenv OLLAMA_ORIGINS …` before the app starts; on Windows, set the variable in the environment and restart Ollama). No key needed. |
-| LM Studio | `http://localhost:1234/v1` | Turn on **Enable CORS** in the server settings (Developer → Server), or start it with `lms server start --cors`. No key unless you set one. |
-| llama.cpp | `http://localhost:8080/v1` | `llama-server -m model.gguf --port 8080`. It binds to 127.0.0.1, has no API key by default and reflects any `Origin` back, so it works from this page as it stands. Add `--api-key …` and put that in the pane's bearer field before you bind it anywhere else. |
-| vLLM | `http://localhost:8000/v1` | `vllm serve <model> --api-key <token>`. Recent releases close CORS by default, so pass your page's origin too: `--allowed-origins '["https://you.github.io"]'`. |
-
-Whether a given build of a server sends `Access-Control-Allow-Origin` for your page is a
-fact about that build, not about this add-in. Check it in one command before blaming the
-pane:
+There is no social proof in this repository — no user counts, no testimonials — because there is
+nothing to measure yet. What there is instead is work you can run in the next five minutes:
 
 ```bash
-curl -i -H "Origin: https://you.github.io" http://localhost:11434/v1/models
+npm test                                    # 5,650 tests, no dependencies, ~20 s
+npm run coverage                            # gated at 100% lines, branches and functions
+npm run build -- --check                    # dist/ is exactly what this tree builds
+npm run audit -- --browser                  # the real bundle in headless Chrome, attacked
+npm run audit -- --url https://you.github.io/llm-office/   # Pages serves the bytes you audited
 ```
 
-The response must contain `access-control-allow-origin` naming your page (or `*`), and for
-a preflight, `access-control-allow-headers` must cover `authorization` and
-`content-type` — the only two headers the pane sends, plus your custom auth header if you
-chose one.
+- **5,650 tests** built on a real OpenAI-compatible stub server on `127.0.0.1` — no network mocks.
+- **The origin audit** loads the shipped page with a canary key and prompt, lets it chat with a stub
+  model, then makes the page attack its own origin thirteen ways (fetch, POST, XHR, beacon, socket,
+  event stream, image, stylesheet, script, frame, form, data URL, window). It passes only if the
+  model got the canary and the origin got nothing but the page download.
+- **The pane's Network panel** shows the origins contacted this session and every refusal, from the
+  guard's own memory.
+- **`dist/` equality** — the file you serve is byte-for-byte the file this repository builds.
 
-### Hosted
-
-Any of these work as a base URL plus a bearer key in the pane, if the provider allows
-browser requests from your page's origin:
-
-- OpenAI-compatible endpoints: `https://api.openai.com/v1`, `https://api.together.xyz/v1`,
-  `https://api.groq.com/openai/v1`, `https://openrouter.ai/api/v1`, `https://api.mistral.ai/v1`,
-  `https://api.deepseek.com/v1`.
-- A gateway or proxy in front of any of them: point the base URL at the proxy and use the
-  proxy's key. **This is the recommended shape for a team**, because it is the one place
-  where CORS, keys and models can be managed centrally.
-- Azure OpenAI: the base URL includes the deployment, e.g.
-  `https://<resource>.openai.azure.com/openai/deployments/<deployment>` — the pane appends
-  `/chat/completions`, and Azure needs its `api-version` query parameter, which this pane
-  does not add. Put a small proxy in front of Azure, or use its `/v1` compatible route if
-  your resource has one.
-
-## The real-world limits
-
-**CORS is the server's decision, and the browser enforces it.** A page on
-`https://you.github.io` is a different origin from `http://localhost:11434`, so the server
-must name your page in `Access-Control-Allow-Origin` and must answer the preflight for
-`POST` with `authorization` and `content-type`. Nothing an add-in can do gets around that.
-When it is missing, the pane sees a network error and cannot tell it from a refused key or
-a server that is down — so it says all three.
-
-**Mixed content.** Office on the web and Office on Windows render the pane in a Chromium
-webview, which treats `http://localhost` and `http://127.0.0.1` as secure and lets an https
-page reach them. Any other plain-http address — `http://192.168.1.9:8080`, a LAN name, a
-`http://` tunnel — is blocked as mixed content before a request is made, and no CSP entry
-can change that. The rule in practice:
-
-- page over https → `http://localhost` or `http://127.0.0.1`: allowed;
-- page over https → any other `http://`: **blocked**; use https on the server (a
-  self-signed certificate the machine trusts, or a tunnel with TLS), or move the server to
-  the loopback address;
-- page over https → `https://`: fine, subject to CORS and the server's certificate.
-
-The WebKit webview (Office on macOS) blocks plain-http loopback (`http://localhost` and `http://127.0.0.1`) from an `https` pane before any request leaves the app, so the pane shows its general unreachable error. Use `https://localhost` with a certificate trusted by macOS Keychain (or a TLS proxy) when running a local server on a Mac.
-
-**Request payload size with tools enabled.** Offering the full host tool catalogue adds ~100–135 KB of tool schemas to each chat request. Frontier and modern mid-size models handle this cleanly; very small local models with tight context windows (e.g. 4K–8K tokens) will need either a larger context setting or document tools switched off in Settings.
-
-**What GitHub can and cannot see.** GitHub Pages is a static file host: it serves
-`index.html`, the icons and the manifest, and it sees what any web server sees about that
-request — the file asked for, the headers a browser sends, the IP address it came from, and
-when. It cannot see anything after the page has loaded: the base URL, the model, the
-credential, the prompts, the answers, or which document was open. None of that passes
-through GitHub, because the page talks to your model server directly. Two consequences
-worth saying out loud:
-
-- This is not private hosting. The page is public, and anyone can read it or host a copy.
-  Treat the *page* as public and the *conversation* as going to your model server.
-- Whoever can change the deployed file can change what it does and where it sends things.
-  The policy in the file pins the script to a hash, `npm run build -- --check` proves the
-  file is the one this repository builds, and the Network panel shows what it actually
-  contacted this session — but the trust anchor is the repository and the person who can
-  push to it.
-
-Do not use GitHub Pages for anything your organisation would call a regulated or
-confidential service. It is a static host for a public page, and its terms say as much.
+---
 
 ## Network destinations and what is unverified
 
-### Every destination the shipped bundle can contact
+The shipped page can reach exactly three addresses, and the built `network-contract.txt` beside it
+says so in the pane's own words:
 
-Three, and no fourth. This table, `dist/network-contract.txt` and the pane's **Network**
-panel say the same thing, and `npm test` fails if the built page grows an address that this
-section does not name.
+1. **The host it was downloaded from** — GitHub Pages, or `localhost` when you self-host. It receives
+   the page, the icons and the manifest, and nothing afterwards.
+2. **Microsoft's Office.js** — `https://appsforoffice.microsoft.com/lib/1.1/hosted/office.js`, plus the
+   files it fetches from that same origin (`https://appsforoffice.microsoft.com`) as it starts. Office
+   will not run an add-in without its runtime, and it is the only software in the pane not built here.
+3. **The base URL in your settings, and only that** — `GET {base}/models`, `POST {base}/chat/completions`.
 
-| Destination | What it is | When it is contacted |
-| --- | --- | --- |
-| Your own Pages origin — `https://<user>.github.io/<repo>/` | `index.html` (the whole pane), `icon-16.png`, `icon-32.png`, `icon-80.png`, and the manifest beside them | The manifest when Office registers the add-in and when it refreshes its list; the page and its icons every time the pane is opened; the page directly if someone loads the URL in a browser |
-| `https://appsforoffice.microsoft.com` | Microsoft's Office.js — the host runtime, plus the few files it fetches from its own origin while it initialises (`/lib/1.1/hosted/o15apptofilemappingtable.js` was one in a real run) | Every time the pane opens, before any code in this repository runs. Office will not run an add-in without its runtime, so this one cannot be avoided |
-| The base URL from Settings — one origin, exactly as typed | `GET {base}/models`, and `POST {base}/chat/completions` | Only when you press **List models** or send a turn. Nothing is sent while the pane is idle, and nothing at all is sent before **Save** |
+The page also names `https://bundle.invalid`, a placeholder origin the bundled modules are named
+under; it is never fetched. The manifest carries one parameter, the Pages address
+(`https://<user>.github.io/<repo>/` by default, or whatever `--pages` was given).
 
-There is no fourth. No telemetry, no analytics, no error reporting, no update check, no
-fonts or images from a CDN, no GitHub API call, no service worker, no cookie, and no
-address of ours: this project has no server to call. Office's own traffic — activation,
-licences, the document in SharePoint — is Office talking to Microsoft, and it happens
-whether an add-in is installed or not.
+**What is not verified here.** Office itself talks to Microsoft; nothing in this repository measures
+what the Office application sends. The host sees the download request, as any web server does. What
+your model server does with what it receives is its operator's business. And whoever can change the
+deployed file can change what it does — which is why the script is pinned by hash in the page's own
+policy, and why `npm run build -- --check` exists.
 
-### The absolute addresses in the built page
+Full detail, including the CORS and mixed-content rules that decide whether a local server is
+reachable at all: [ARCHITECTURE.md §3](ARCHITECTURE.md#3-the-network-contract).
 
-A destination is reached through one of these. The rest are names and one is inert:
+---
 
-| Address | Why it is in the file |
-| --- | --- |
-| `https://appsforoffice.microsoft.com` | the `script-src` origin Office.js is loaded from |
-| `https://appsforoffice.microsoft.com/lib/1.1/hosted/office.js` | the one external `<script src>` in the page |
-| `https://bundle.invalid` | the placeholder origin the bundled modules are named under. **Inert**: keys in an in-memory registry, and no request is ever made for them |
-| `http://localhost:*`, `http://127.0.0.1:*` | the two plain-http sources in the policy's `connect-src`. Names of permitted sources, not requests |
-| `http://schemas.openxmlformats.org/...`, `http://schemas.microsoft.com/office/2006/xmlPackage` | seven standard ECMA-376 / Microsoft OOXML XML namespace URIs required verbatim by Word's `insertOoxml` flat-OPC wrapper. XML identifiers only — never fetched, and omitted from `network-contract.txt` |
-| your Pages URL | the pane's own origin, written into the page as `__LLM_OFFICE_PAGES__` so the pane can show where it was served from |
-
-The manifest contains one address of its own: `__PAGES_URL__`, which the build replaces. The
-one other address in it is Microsoft's `https://appsforoffice.microsoft.com/lib/1.1/hosted/
-office.js`, named in a comment: Office.js is loaded by the page, not by a manifest.
-
-`dist/network-contract.txt` is build output — `npm run build` regenerates it from
-`src/core/contract.js`, the same text the pane's Network panel shows. It names the three
-destinations above as addresses, and it accounts for the other two strings in words: where the
-page itself was served from, and what the policy's `connect-src` permits. Neither is a place the
-page can send a request, and a contract that printed them as addresses would name destinations
-the bundle has no route to. `test/bundle.test.mjs` fails if that file grows an address the
-bundle cannot contact or drops one it can, and if this section stops naming an address the page
-contains.
-
-### What has been verified, and what has not
-
-**Verified on macOS Desktop Office (Excel, Word, PowerPoint) and headless Chromium:**
-- The unified three-host manifest (`manifest.xml`) is accepted by Excel, Word, and PowerPoint on macOS, the ribbon button opens the pane, and `Office.onReady` settles cleanly.
-- `localStorage` persists settings separately inside each macOS Office app.
-- The runtime Network Guard patches survive WKWebView (macOS) and Chromium with zero unexpected requests back to the Pages origin across live multi-round tool sessions.
-- WKWebView on macOS blocks plain `http://localhost` from an `https` pane, while `https://localhost` with a locally trusted certificate works cleanly.
-- Automated tests (`npm test`) verify the built bundle byte for byte, CSP pinning, settings, client, guard, all 173 verb routes, next-query completion, and a real headless Chromium load.
-
-**Not yet verified in real hosts (do not assume without testing):**
-
-| Not verified | Why it matters |
-| --- | --- |
-| **Windows Desktop (WebView2) and Office on the web** | All real-Office runs so far were on macOS Desktop; WebView2 and browser iframe storage partitioning (`*.officeapps.live.com` / `*.sharepoint.com`) have not been tested end to end |
-| **Mixed content, loopback on Windows** (`https` page → `http://localhost`) | Expected to be allowed in WebView2 (Chromium) and confirmed blocked in WKWebView (macOS) |
-| **Mixed content, LAN** (`http://192.168.x.x` or LAN hostnames) | Expected to be blocked by every webview; Settings warns and the pane reports unreachable |
-| **Windows `reg.exe` sideload registration** | Printed by `--dry-run` and unit-tested, never run against a real Windows registry |
-| **Manifest cache invalidation** on Office updates | Office caches sideloaded manifests under `Wef/…/Manifests/`; clearing that cache may be needed after URL or manifest changes |
-| **Your model server's CORS & TLS setup** | Check with `curl -i -H "Origin: https://<user>.github.io" {base}/models` |
-
-## What enforces it
-
-After it has loaded, the page contacts the base URL in the settings and nothing else. Three
-layers hold that line:
-
-```text
-  ┌─────────────────────────────────────────────────────────────────────────┐
-  │  Layer 1 · Content-Security-Policy  (<meta> first in <head>)            │
-  │    • default-src 'none'  • script-src 'sha256-…' appsforoffice.ms       │
-  │    • img-src data:       • frame-src / worker-src / form-action 'none'  │
-  ├─────────────────────────────────────────────────────────────────────────┤
-  │  Layer 2 · Runtime Network Guard  (src/core/guard.js, installed first)  │
-  │    • fetch (redirect: "error") pinned to the ONE configured origin      │
-  │    • XHR, WebSocket, EventSource, sendBeacon, RTCPeerConnection blocked │
-  ├─────────────────────────────────────────────────────────────────────────┤
-  │  Layer 3 · Document & Audit Defences                                    │
-  │    • External-write fence blocks URL/exfil payloads in formulas & OOXML │
-  │    • <document_content> framing + prompt-injection scanner on reads     │
-  │    • `npm run audit` verifies live Pages bytes & headless browser run   │
-  └─────────────────────────────────────────────────────────────────────────┘
-```
-
-1. **A Content-Security-Policy** in the page's own `<head>`, before anything else that
-   could make a request: `default-src 'none'`, one inline script allowed **by the sha256 of
-   its bytes**, Microsoft's Office.js by origin, `img-src data:`, `font-src data:`, no
-   frames, workers, objects, forms, media or manifests.
-2. **A runtime guard** in `src/core/guard.js`, which patches `fetch`, `XMLHttpRequest`,
-   `WebSocket`, `EventSource`, `navigator.sendBeacon` and `RTCPeerConnection` before any
-   other code runs. Every request is compared against the configured origin, refused with a
-   reason if it does not match, and a redirect from the matching origin is refused too
-   (`redirect: "error"`), so a 302 cannot move the conversation somewhere else.
-3. **The client**, which refuses to build a URL for an origin the guard has not approved.
-
-One limit, stated plainly: **a static page cannot name a runtime-chosen origin in its
-policy.** `connect-src` is fixed when the file is built. So the default build allows
-`https:` origins plus loopback over plain http — `localhost` and `127.0.0.1`, which is also
-the pair the settings screen promises; any other plain http address, an IPv6 literal
-included, is warned about rather than accepted — and the guard is what narrows all of that
-to one origin. If you know the model server in advance — a company proxy, a self-hosted
-vLLM — build the page pinned to it and the policy says so exactly:
-
-```bash
-npm run build -- --pages https://you.github.io/llm-office/ --connect-origin https://llm.corp.example
-```
-
-## The logo
-
-The mark is a document that is also a speech bubble: a white sheet with its top-right corner
-folded over and a tail at the bottom left, on a rounded tile that runs from indigo through violet
-to fuchsia. On the sheet, three dots — a model typing — in emerald, blue and amber: a
-spreadsheet, a document and slides, said by colour alone. No letters, no outlines, flat shapes.
-
-To redraw the logo in another tool, or to put it on a brand sheet, start from
-[`assets/logo-recipe.md`](assets/logo-recipe.md). Using it in anything that is not llm-office
-itself is covered by the [licence](#licence-and-credit).
-
-The geometry lives once, as numbers, in `scripts/icons.mjs`. Everything else is drawn from it:
-
-```bash
-npm run logo       # writes assets/logo*.svg, assets/logo-recipe.md and src/ui/logo.js
-npm run build      # rasterises icon-16/32/64/80/128.png into dist/ (no dependency, same bytes every time)
-npm run preview    # writes docs/logo-preview.png with a Chromium-family browser — look at it
-```
+## Documentation
 
 | File | What it is |
 | --- | --- |
-| `assets/logo.svg` | The mark at 96 units. Used for 64, 80 and 128 px. |
-| `assets/logo-small.svg` | The mark at 16 units, for 16 and 32 px: every edge on a pixel boundary, each dot a two-by-two block at 16 px. |
-| `assets/logo-lockup.svg` | The mark and the wordmark, for light backgrounds. |
-| `assets/logo-lockup-dark.svg` | The same for dark backgrounds, wordmark in near-white. |
-| `assets/logo-recipe.md` | The recipe for brand work: every shape as numbered steps with its coordinates, the palette in hex and RGB, the lockup's measurements, the finished SVG to paste, and the rules for size, clear space and misuse. |
-| `src/ui/logo.js` | The small mark as inline SVG for the pane's header, so the page fetches nothing to draw it. |
-| `docs/logo-preview.png` | The shipped PNG at every size on white and on dark, plus both lockups. |
+| [ARCHITECTURE.md](ARCHITECTURE.md) | How it is built: layers, the contract, the agent loop, the changeset, the adapters, the build, the test harness |
+| [TESTFINDINGS.md](TESTFINDINGS.md) | The work list: defects found, with a reproduction each, and the rules this document follows |
+| [PIFEATUREANALYSIS.md](PIFEATUREANALYSIS.md) | What this has against comparable Office assistants, and which features the one-origin policy forbids |
+| [FEATUREPLAN.md](FEATUREPLAN.md) | The next five features, designed to add no network origin |
+| [LANDINGPAGE.md](LANDINGPAGE.md) | Telling an Office add-in frame from a browser, and what a public landing page should say |
+| [IMAGEPATSING.md](IMAGEPATSING.md) | How captures reach a vision model, and what is wrong with that path today |
+| [`docs/`](docs/) | 65 recorded notes: rules, gotchas, decisions, architecture |
 
-| Role | Colour |
-| --- | --- |
-| Tile, top left | `#4F46E5` indigo |
-| Tile, middle | `#7C3AED` violet |
-| Tile, bottom right | `#C026D3` fuchsia |
-| Sheet | `#FFFFFF` |
-| Fold | `#C4B5FD` pale violet |
-| Dot 1 — the spreadsheet | `#10B981` emerald |
-| Dot 2 — the document | `#3B82F6` blue |
-| Dot 3 — the slides | `#F59E0B` amber |
-| Sheet shadow | `#1E1B4B` at 26% |
-| Wordmark on light / on dark | `#0F172A` / `#F1F5F9` |
+---
 
-Where each copy of the mark comes from, so none of them can drift:
+## The real-world limits
 
-- **the icons** — `npm run build` draws `icon-16/32/64/80/128.png` from the numbers in
-  `scripts/icons.mjs`, supersampled, zlib-deflated, byte for byte the same on every machine.
-  16 and 32 px get the small drawing; 64 and above get the full one. The PNGs in `dist/`
-  are build output and are never edited by hand: `npm run build -- --check` proves it.
-- **the manifest** — `manifests/manifest.xml` names `icon-32.png` as the add-in's icon,
-  `icon-128.png` as the high-resolution icon and 16/32/80 for the ribbon, all through the one
-  `__PAGES_URL__` placeholder, so a sideloaded copy and the Pages copy cannot disagree.
-- **the page** — the favicon is the same 16 and 32 px PNGs inlined as `data:` URLs, and the
-  header mark is the small drawing as inline SVG from `src/ui/logo.js`. Neither adds a network
-  destination: the policy's `img-src data:` already permits the one, and an inline `<svg>` in
-  HTML needs no address at all — which is why `src/ui/logo.js` carries no `xmlns`.
-- **the README** — the lockup at the top, with `<picture>` choosing the dark version under
-  `prefers-color-scheme: dark`.
+- **CORS is the server's decision.** A page on `https://you.github.io` is a different origin from
+  `http://127.0.0.1:11434`, so your server must allow it and answer the preflight. When it is
+  missing, the pane cannot tell that from a refused key or a dead server, and says all three.
+- **Mixed content** blocks plain `http://` from an https page except on loopback; the WebKit webview
+  on macOS blocks even that. Use `https://localhost` with a trusted certificate, or a TLS tunnel.
+- **Tool schemas cost tokens** — roughly 100–135 KB per request with tools on. Small-context local
+  models need a bigger window, or document tools off.
+- **GitHub Pages is a public static host.** Treat the page as public and the conversation as going to
+  your model server. Do not put anything regulated on it; self-host instead.
 
-`npm run preview` re-renders `docs/logo-preview.png`. It needs a Chromium-family browser (Chrome,
-Chromium, Brave or Edge, or `CHROME=/path/to/chrome`); the build and the tests need nothing but
-Node, so the contact sheet is the only thing here that wants a browser.
+The full list, with the browser behaviour behind each: [ARCHITECTURE.md §11](ARCHITECTURE.md#11-limits-that-bite-in-practice).
 
-The mark cannot reach three places, and none of them is ours: the ribbon button's *label* and the
-pane's window chrome are drawn by Office in Office's own type, GitHub's social preview image for
-the repository is uploaded in Settings rather than committed, and an SVG whose wordmark uses the
-system font stack renders in whatever UI font the viewer's machine has — which is the point of the
-stack, but it does mean the lockup's letterforms are not identical everywhere.
-
-## Tests
-
-```bash
-npm test
-```
-
-No dependencies, no mocks of the network layer: the tests run a real OpenAI-compatible stub
-server on `127.0.0.1` and speak to it over HTTP.
-
-| File | What it proves |
-| --- | --- |
-| `test/settings.test.mjs` | Settings survive a reload through storage alone, one key, clear removes everything, auth headers for bearer/basic/custom, validation and warnings, no credential in a base URL, plain http promised only for the two hosts the policy allows, and a browser that refuses storage gets "kept for this session" rather than a failing Save. |
-| `test/client.test.mjs` | `GET {base}/models` and `POST {base}/chat/completions` reach the configured base URL with the configured header, streamed SSE is read, a 401 is an AUTH error, a 5xx is retried, a refused origin receives nothing. |
-| `test/guard.test.mjs` | A request to any origin but the configured one is refused before it exists — fetch, XHR, WebSocket, EventSource, WebRTC, beacon, redirect, relative URL, and after the base URL is edited. One test makes the original fetch throw unless it is called with the window as its receiver, which is what a real browser does and Node does not. |
-| `test/tools.test.mjs` | Tool calls are assembled from deltas, run against a fake document, returned as `role: "tool"` messages, and writes are gated behind settings. |
-| `test/office-engine.test.mjs` | Full multi-host engine: all 75 Excel, 41 Word, 27 PowerPoint and 7 meta verbs registered; requirement-set gating; all four policy modes; changeset write-before-chart ordering; prompt-injection scanning; reversible undo/redo journal; clickable `office:` citations; bundled skills and offline Office.js API index; A1 helpers, Word OOXML packaging, PowerPoint chart specs, and multi-round `runAgent`. |
-| `test/sse.test.mjs` | Frames split across reads, keep-alives, `[DONE]`, a buffered answer, an error frame, malformed JSON. |
-| `test/bundle.test.mjs` | `dist/` equals a fresh build; the repository and `dist/` hold exactly one manifest, `manifest.xml`, which is well-formed XML, declares `Workbook`, `Document` and `Presentation`, gives each of them a ribbon button with ids that do not collide, names no one host's requirement set, and carries one Pages URL plus Microsoft's Office.js; the page is one static file with one external script; the policy is first and is what this tree computes; every address in the page is either inventoried or accounted for, `network-contract.txt` names the destinations and no other address, and the README section above names every one of them; no vendor names, no baked endpoint or key; no server runtime; local storage written in one place; and `LICENSE` carries the thanks and logo conditions, names files that exist, and is linked from this README. |
-| `test/origin-audit.test.mjs` | Nothing goes back to the origin: the ledger judges plain downloads, review cases and every violation (method, body, cookie, credential, a canary raw, URL-encoded or base64) without repeating a secret; the self-hosting server serves the build untouched, sets no cookie and records a planted leak; a served build is compared with a local one (identical, tampered, missing, favicon-only difference); headless Chrome runs the real bundle with canary key and prompt against a recording origin and every attack on its own origin is refused (skipped where no Chromium-family browser exists); the guard counts refusals aimed at the page's origin; and the sideloader's source is `--url`, then `--self-hosted`, then the remembered address, then GitHub Pages. |
-| `test/logo.test.mjs` | The four SVGs are self-contained (well-formed, one namespace, no script, no raster, no font, no address, every internal reference defined); the lockups are semibold-then-regular on a system font stack; `dist/` carries 16/32/64/80/128 px PNGs that are valid and *drawn* (transparent corners, a white sheet, indigo-to-fuchsia across the diagonal, the three dots each in its own colour, more than twenty distinct colours); the manifest names all five through the one placeholder, with the 16/32/80 ribbon images on the group and the button in all three hosts; the page carries the mark as a `data:` favicon and as an inline header SVG, with the same policy hash as ever; `docs/logo-preview.png` exists and has a light and a dark panel; and every generated file (`assets/logo*.svg`, `assets/logo-recipe.md`, `src/ui/logo.js`) is exactly what `scripts/icons.mjs` writes today, so the vector and the pixels stay one drawing. |
-| `test/sideload.test.mjs` | The sideloader, run against throwaway home directories: install writes the rendered manifest into all three `wef` folders and `status` sees all three; the URL is remembered; install twice changes nothing; uninstall removes only what it wrote and leaves another file in the same folder alone, and leaves a manifest whose bytes have changed; `--dry-run` prints every action and creates nothing; a missing app container is reported for that app without failing the others; the Windows path is printed as the `reg.exe` command a dry run would run; a platform with no folder prints the upload steps; the sources import nothing that can open a socket; the state file holds a URL and paths and no credential. |
-
-## Layout
-
-```
-src/core/settings.js       settings, validation, auth headers — the only file that touches local storage
-src/core/guard.js          the runtime network guard (fetch/XHR/WebSocket/beacon/redirect)
-src/core/client.js         GET /models, POST /chat/completions, retries, error codes
-src/core/sse.js            SSE frames → events
-src/core/agent.js          streaming multi-round agent loop (retries, continuations, vision, context trimming)
-src/core/verbs.js          action catalogue registry and meta-tools
-src/core/catalogue.js      combined Excel + Word + PowerPoint verb catalogue
-src/core/policy.js         four editing modes (read-only / review / append / yolo) and risk decisions
-src/core/changeset.js      ordered changeset queue, approval, execution, and injection scanning
-src/core/undo.js           reversible per-change undo and redo journal
-src/core/prompt.js         host-aware system prompt builder with <document_content> framing
-src/core/citations.js      Markdown renderer and clickable [Sheet1!B12] / [¶14] / [slide 3] citations
-src/core/a1.js             A1 cell/range notation, formula detection, and reference helpers
-src/core/external.js       external-write fence (blocks URLs/exfil in formulas and OOXML)
-src/core/injection.js      prompt-injection scanner for untrusted document reads
-src/core/snapshot.js       token-budgeted workbook, document and slide deck snapshots
-src/core/skillTools.js     meta.skills_list, meta.skills_suggest, meta.skills_load
-src/core/apiIndex.js       offline Office.js API search (meta.lookup_api)
-src/core/diff.js           cell-level grid diffs and word-level text diffs for Review Cards
-src/core/present.js        individual / grouped / bulk Review Card batch presentation
-src/core/preflight.js      live staleness check before applying queued Review Cards
-src/core/restore.js        conversation + document restore-point planning
-src/core/restore-flow.js   restore-point execution against the host adapter
-src/core/yolo.js           30-minute timed auto-apply countdown and expiry rules
-src/core/document-state.js external-edit drift fingerprinting and interruption notes
-src/core/context-hints.js  @mention target resolution and proactive document insights
-src/core/csp.js            the Content-Security-Policy and the Office.js address
-src/core/contract.js       the network contract: the panel's text, the page's comment, the inventory
-src/hosts/registry.js      host detection (Excel / Word / PowerPoint) and requirement-set verb gating
-src/hosts/excel/           88 Excel.run verbs, adapter, charts/pivots/rules/audits, and reversible inverses
-src/hosts/word/            50 Word.run verbs, adapter, tracked changes, styles, footnotes, tables, and OOXML wrapper
-src/hosts/powerpoint/      35 PowerPoint.run verbs, adapter, KPI cards, alignment, audit, and Canvas 2D PNG charts
-src/ui/app.js              the pane: chat, mode selector, visual-diff review cards, undo/redo/restore, @mentions, attachments
-src/ui/taskpane.html       the page template the build fills in
-src/ui/app.css             the stylesheet, inlined into the build
-src/ui/logo.js             the mark in the pane's header, as inline SVG (written by npm run logo)
-skills/                    14 bundled SKILL.md Office playbooks (inlined at build time)
-references/officejs.json   curated offline Office.js API reference index (inlined at build time)
-assets/logo*.svg           the mark and light/dark lockups
-assets/logo-recipe.md      the logo as a recipe for brand work (written by npm run logo)
-manifests/manifest.xml     the one manifest: three hosts, one ribbon button each, __PAGES_URL__ as its one parameter
-scripts/build.mjs          the bundle: one HTML file, the manifest, the icons, the contract
-scripts/manifest.mjs       the manifest renderer, shared by the build and the sideloader
-scripts/serve.mjs          self-hosting: the pane over https from this machine, and the origin audit ledger
-scripts/audit.mjs          the browser audit and the served-build comparison
-scripts/logo.mjs           writes the logo's vector files from scripts/icons.mjs
-scripts/sideload.mjs       install, status and uninstall the manifest for Excel, Word and PowerPoint
-scripts/icons.mjs          the mark as pixels: the numbers the SVG is drawn from, and the PNG encoder
-scripts/preview.mjs        docs/logo-preview.png: the contact sheet, rendered by a browser
-support/stub-server.mjs    the OpenAI-compatible stub the tests talk to
-docs/logo-preview.png      every icon size on white and dark, plus both lockups
-dist/                      the built bundle — what GitHub Pages serves
-LICENSE                    the licence: permissive, with thanks to the author and the logo kept in derived works
-```
-
-## Where the code came from
-
-This is a vendor-neutral, zero-server Office task-pane add-in built around a single-file
-static bundle (one inline script pinned by its sha256 CSP hash, one unified manifest for
-Excel, Word and PowerPoint, and icons beside the page). It pairs a runtime-configurable
-OpenAI-compatible client (bearer, basic auth, or custom header, with the runtime network
-guard pinning traffic to your one configured origin) with the full multi-host Office engine
-— all 143 native Excel, Word and PowerPoint verbs, risk-tiered changeset review, reversible
-undo, token-budgeted snapshots, clickable citations, prompt-injection scanning, external-write
-fencing, offline Office.js API lookup, and 10 bundled Office skills — with no organisation
-branding, no hard-coded gateway, no backend server, and no external build or runtime
-dependencies.
+---
 
 ## Licence and credit
 
-llm-office is by Robert Currie <rob.currie@ed.ac.uk>. You may use, change and redistribute it
-under the terms in [`LICENSE`](LICENSE): a permissive grant in the style of the MIT licence,
-with two conditions added. They apply to every fork, re-make, re-hash, port and directly
-inspired work, and to anything derived from one of those:
+llm-office is by Robert Currie <rob.currie@ed.ac.uk>. You may use, change and redistribute it under
+the terms in [`LICENSE`](LICENSE): a permissive grant in the style of the MIT licence, with two
+conditions added, which apply to every fork, re-make, re-hash, port and directly inspired work.
 
-- **Thank the author.** The work's README, and anywhere it lists authors or credits, must
-  thank `Robert Currie <rob.currie@ed.ac.uk>` by that name and address.
-- **Keep the logo.** The llm-office logo must stay, unaltered in shape and colour, in the
-  work's README and somewhere in its user interface. The work may add its own name and logo
-  beside it, but not replace it. [`assets/logo-recipe.md`](assets/logo-recipe.md) has the
-  logo's exact construction and the files to use.
+- **Thank the author** — the work's README, and anywhere it lists credits, must thank
+  `Robert Currie <rob.currie@ed.ac.uk>` by that name and address.
+- **Keep the logo** — the llm-office logo stays, unaltered in shape and colour, in the README and
+  somewhere in the user interface. [`assets/logo-recipe.md`](assets/logo-recipe.md) has its exact
+  construction.
 
-Neither condition lets a derived work suggest that the author endorses or maintains it.
-`LICENSE` is the text that counts; this section is a summary.
+Neither condition lets a derived work suggest that the author endorses or maintains it. `LICENSE`
+is the text that counts; this section is a summary.
