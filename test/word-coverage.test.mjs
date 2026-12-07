@@ -660,7 +660,8 @@ test("read_selection handles missing getFirstOrNullObject, undefined text/style,
   });
   const r2 = await exec(w2, "word.read_selection");
   assert.equal(r2.truncated, true);
-  assert.equal(r2.paragraph, 0);
+  assert.equal(r2.paragraph, null);
+  assert.equal(r2.anchor, null);
 });
 
 test("list_comments handles document.getComments fallback, missing comments API, getFirst fallback, sync error, and text getter error", async () => {
@@ -872,9 +873,11 @@ test("insert_list covers null items, rollback on error (with failing cleanup syn
   const r1 = await exec(word, "word.insert_list", { items: [null, "Item 1"], location: "after_selection" });
   assert.equal(r1.items, 1);
 
-  // Non-standard location hits at?.index ?? 0 fallback
+  // Non-standard location hits at?.index ?? 0 fallback; default end location hits resolved === -1 fallback
   const r2 = await exec(word, "word.insert_list", { items: ["Item 2"], location: "custom" });
   assert.equal(r2.paragraph, 1);
+  const rEnd = await exec(word, "word.insert_list", { items: ["Item 3"] });
+  assert.equal(typeof rEnd.paragraph, "number");
 
   // Rollback when startNewList throws and cleanup sync also rejects
   const { word: wFail } = makeWord({
@@ -975,8 +978,11 @@ test("list_tracked_changes and set_track_changes handle undefined items/fields a
   const rSparse = await exec(wSparse, "word.list_tracked_changes");
   assert.deepEqual(rSparse.changes[0], { index: 0, type: "", text: "", author: null, date: null });
 
-  const rMode = await exec(wSparse, "word.set_track_changes", { mode: "weird" });
-  assert.equal(rMode.mode, "Off");
+  await assert.rejects(() => exec(wSparse, "word.set_track_changes", { mode: "weird" }), (e) => e.code === CODES.INVALID);
+  const rMode = await exec(wSparse, "word.set_track_changes", { mode: "TrackAll" });
+  assert.equal(rMode.mode, "TrackAll");
+  const rDefaultMode = await exec(wSparse, "word.set_track_changes", {});
+  assert.equal(rDefaultMode.mode, "Off");
 });
 
 test("format_paragraph covers invalid align, highlight none, underline false, and undefined selection paragraphs", async () => {
@@ -1258,7 +1264,7 @@ test("captureInverse covers all verbs and edge cases", async () => {
     }],
   });
   const invCell3 = await wNoFontCell.captureInverse({ verb: "word.set_table_cell", args: { table: 0, row: 0, col: 0, text_color: "#111111", bold: true } });
-  assert.equal(invCell3.args.bold, false);
+  assert.equal("bold" in invCell3.args, false);
   assert.equal("text_color" in invCell3.args, false);
 
   const { word: wUndefCell } = makeWord({
@@ -1276,14 +1282,15 @@ test("captureInverse covers all verbs and edge cases", async () => {
   assert.deepEqual(invDel, { verb: "word.add_table_row", args: { table: 0, index: 0, values: ["H1", "H2"] } });
   assert.equal(await word.captureInverse({ verb: "word.delete_table_row", args: { table: 0, index: 99 } }), null);
 
-  // apply_redline_diff: valid, undefined text, oob & run throws
-  const invRedline = await word.captureInverse({ verb: "word.apply_redline_diff", args: { index: 0, new_text: "x" } });
+  // apply_redline_diff: tracked (default) -> null; track: false -> valid, undefined text, oob & run throws
+  assert.equal(await word.captureInverse({ verb: "word.apply_redline_diff", args: { index: 0, new_text: "x" } }), null);
+  const invRedline = await word.captureInverse({ verb: "word.apply_redline_diff", args: { index: 0, new_text: "x", track: false } });
   assert.deepEqual(invRedline, { verb: "word.replace_paragraph", args: { index: 0, text: "Heading One" } });
   const { word: wUndefPara } = makeWord({ paragraphs: [{ text: undefined, style: "Normal" }] });
-  assert.equal(await wUndefPara.captureInverse({ verb: "word.apply_redline_diff", args: { index: 0, new_text: "x" } }), null);
-  assert.equal(await word.captureInverse({ verb: "word.apply_redline_diff", args: { index: 99, new_text: "x" } }), null);
+  assert.equal(await wUndefPara.captureInverse({ verb: "word.apply_redline_diff", args: { index: 0, new_text: "x", track: false } }), null);
+  assert.equal(await word.captureInverse({ verb: "word.apply_redline_diff", args: { index: 99, new_text: "x", track: false } }), null);
   const { word: wThrow } = makeWord({ onRun() { throw new Error("boom"); } });
-  assert.equal(await wThrow.captureInverse({ verb: "word.apply_redline_diff", args: { index: 0, new_text: "x" } }), null);
+  assert.equal(await wThrow.captureInverse({ verb: "word.apply_redline_diff", args: { index: 0, new_text: "x", track: false } }), null);
 
   // fill_content_controls: empty, title match with undefined text, no match, run throws
   assert.equal(await word.captureInverse({ verb: "word.fill_content_controls", args: {} }), null);
@@ -1479,8 +1486,8 @@ test("Word paragraph-anchored insert_text/insert_table/insert_comment, literal n
   const cSel = await word.execute({ verb: "word.insert_comment", args: { text: "Selection note" } });
   assert.equal(typeof cSel.on_text, "string");
 
-  // insert_table resets cell paragraph style to Normal (never inherits Heading 1)
-  assert.equal(state.tables.at(-1).range.style, "Normal");
+  // insert_table resets cell paragraph style to Normal (via styleBuiltIn, never inherits Heading 1)
+  assert.equal(state.tables.at(-1).range.styleBuiltIn, "Normal");
 
   // insert_content_control with location start/end/before_paragraph/after_paragraph (+ bounds error)
   const ccStart = await word.execute({ verb: "word.insert_content_control", args: { tag: "t_start", location: "start", text: "Top" } });
@@ -1537,4 +1544,842 @@ test("Word paragraph-anchored insert_text/insert_table/insert_comment, literal n
   });
   assert.equal(strictRed.changed, true);
   assert.equal(strictRed.tracked, true);
+
+  // Adjacent edits separated by <= 24 chars merge cleanly without duplicating shared context,
+  // and widely separated edits (> 24 chars apart) stay disjoint and apply cleanly too.
+  const closeRed = makeWord({ paragraphs: [{ text: "All cloud workloads must encrypt data at rest." }] });
+  const rClose = await closeRed.word.execute({
+    verb: "word.apply_redline_diff",
+    args: { index: 0, new_text: "All cloud workloads must encrypt all data at rest and in transit." },
+  });
+  assert.equal(rClose.surgical, true);
+  assert.equal(rClose.edits, 1);
+  assert.equal(closeRed.state.paragraphs[0].text, "All cloud workloads must encrypt all data at rest and in transit.");
+
+  const farRed = makeWord({
+    paragraphs: [{ text: "First clause covers every internal server and database cluster across all regional offices today." }],
+  });
+  const rFar = await farRed.word.execute({
+    verb: "word.apply_redline_diff",
+    args: { index: 0, new_text: "Primary clause covers every internal server and database cluster across all global offices today." },
+  });
+  assert.equal(rFar.surgical, true);
+  assert.equal(rFar.edits, 2);
+  assert.equal(
+    farRed.state.paragraphs[0].text,
+    "Primary clause covers every internal server and database cluster across all global offices today.",
+  );
+});
+
+// ─────────────────────────────────────────────────────── 10 complex-workflow regression tests
+
+test("Fix 1: end-insertions resolve true index before trailing empty paragraph, plus multiline Undo and completeInverse", async () => {
+  // Simulate Mac Word's trailing empty paragraph mark (indices 0, 1, 2 where ¶2 is "")
+  // and WordApi 1.1 body.getRange("Start").expandTo(para.getRange("Start")).paragraphs
+  const paragraphs = [{ text: "Title" }, { text: "Body" }, { text: "" }];
+  let syncCalls = 0;
+  const wrapP = (p) => ({
+    get text() { return p.text; },
+    set text(v) { p.text = v; },
+    style: p.style ?? "Normal",
+    isListItem: false,
+    load() {},
+    delete() {
+      const i = paragraphs.indexOf(p);
+      if (i >= 0) paragraphs.splice(i, 1);
+    },
+    insertParagraph(t, loc) {
+      const idx = paragraphs.indexOf(p);
+      const np = { text: t, style: "Normal" };
+      paragraphs.splice(loc === "Before" ? idx : idx + 1, 0, np);
+      return wrapP(np);
+    },
+    startNewList() {
+      return { id: "L1", load() {}, setLevelBullet() {}, setLevelNumbering() {} };
+    },
+    attachToList() {},
+    insertOoxml() {},
+    getRange() {
+      return {
+        _para: p,
+        load() {},
+        insertContentControl() {
+          return { id: 7, tag: "", title: "", load() {}, insertText() {} };
+        },
+      };
+    },
+  });
+  const Word = {
+    async run(fn) {
+      const body = {
+        paragraphs: { get items() { return paragraphs.map(wrapP); }, load() {} },
+        tables: { items: [], load() {} },
+        insertParagraph(t, loc) {
+          const np = { text: t, style: "Normal" };
+          if (loc === "Start") paragraphs.unshift(np);
+          else if (paragraphs.length > 0 && paragraphs.at(-1).text === "") paragraphs.splice(paragraphs.length - 1, 0, np);
+          else paragraphs.push(np);
+          return wrapP(np);
+        },
+        insertOoxml() {},
+        getRange() {
+          return {
+            expandTo(other) {
+              const idx = paragraphs.indexOf(other._para);
+              return { paragraphs: { items: idx >= 0 ? paragraphs.slice(0, idx + 1) : undefined, load() {} } };
+            },
+          };
+        },
+      };
+      return fn({ document: { body, changeTrackingMode: "Off", load() {} }, async sync() { syncCalls += 1; } });
+    },
+  };
+  const word = createWordAdapter({ Word });
+
+  // append_paragraphs lands at index 2 (not 3!) and trailing "" stays at the end
+  const app = await exec(word, "word.append_paragraphs", { paragraphs: ["P1", "P2"] });
+  assert.equal(app.paragraph, 2);
+  assert.equal(paragraphs[2].text, "P1");
+  assert.equal(paragraphs[3].text, "P2");
+  assert.equal(paragraphs[4].text, "");
+
+  // insert_text, insert_list, insert_content_control, insert_ooxml all report exact index
+  const tRes = await exec(word, "word.insert_text", { text: "Single", location: "end" });
+  assert.equal(tRes.paragraph, 4);
+  const lRes = await exec(word, "word.insert_list", { items: ["B1", "B2"], location: "end" });
+  assert.equal(lRes.paragraph, 5);
+  const ccRes = await exec(word, "word.insert_content_control", { tag: "k", location: "end", text: "V" });
+  assert.equal(ccRes.paragraph, 7);
+  const xmlRes = await exec(word, "word.insert_ooxml", { ooxml: "<w:p><w:r><w:t>X</w:t></w:r></w:p>", location: "end" });
+  assert.equal(xmlRes.paragraph, 8);
+
+  // Multiline Undo counts actual paragraphs created, and completeInverse refines index & comment_id
+  const invMultiText = await word.captureInverse({ verb: "word.insert_text", args: { text: "L1\\nL2\\nL3", location: "end" } });
+  assert.deepEqual(invMultiText, { verb: "word.delete_range", args: { target: "paragraph", index: 9, count: 3 } });
+  const invMultiAppend = await word.captureInverse({ verb: "word.append_paragraphs", args: { paragraphs: ["A\nB", "C"] } });
+  assert.deepEqual(invMultiAppend, { verb: "word.delete_range", args: { target: "paragraph", index: 9, count: 3 } });
+
+  assert.deepEqual(
+    word.completeInverse({ verb: "word.insert_comment", result: { comment_id: "c42" } }),
+    { verb: "word.delete_comment", args: { comment_id: "c42" } },
+  );
+  assert.deepEqual(
+    word.completeInverse({
+      verb: "word.append_paragraphs",
+      inverse: { verb: "word.delete_range", args: { target: "paragraph", index: 99, count: 2 } },
+      result: { paragraph: 23 },
+    }),
+    { verb: "word.delete_range", args: { target: "paragraph", index: 23, count: 2 } },
+  );
+  assert.equal(word.completeInverse({ verb: "word.replace_paragraph", result: {} }), undefined);
+  assert.ok(syncCalls > 0);
+});
+
+test("Fix 2: apply_redline_diff preserves footnotes/endnotes (\\u0002), narrows surgical sub-ranges, restores fallback style, and honours track: false", async () => {
+  const ops = [];
+  const makeNarrowableWord = (initialText, initialStyle = "Heading 2") => {
+    const p = { text: initialText, style: initialStyle, alignment: "Centered" };
+    const Word = {
+      async run(fn) {
+        const makeSubRange = (spanText, isAmbiguous = false) => ({
+          search(subNeedle) {
+            const matches = [];
+            let pos = 0;
+            while (subNeedle && (pos = spanText.indexOf(subNeedle, pos)) !== -1) {
+              matches.push({
+                insertText(rep, mode) {
+                  ops.push({ subNeedle, rep, mode });
+                  if (mode === "Replace") p.text = p.text.replace(subNeedle, rep);
+                  else if (mode === "After") p.text = p.text.replace(subNeedle, subNeedle + rep);
+                  else if (mode === "Before") p.text = p.text.replace(subNeedle, rep + subNeedle);
+                },
+              });
+              pos += subNeedle.length;
+            }
+            if (isAmbiguous) matches.push(matches[0]);
+            return { items: matches, load() {} };
+          },
+          insertText(rep, mode) {
+            ops.push({ fullSpan: spanText, rep, mode });
+            p.text = p.text.replace(spanText, rep);
+          },
+        });
+        const paraProxy = {
+          get text() { return p.text; },
+          get style() { return p.style; },
+          set style(v) { p.style = v; },
+          get alignment() { return p.alignment; },
+          set alignment(v) { p.alignment = v; },
+          listItemOrNullObject: { isNullObject: true, load() {} },
+          listOrNullObject: { isNullObject: true, load() {} },
+          load() {},
+          search(needle) {
+            const hit = needle && p.text.includes(needle);
+            return { items: hit ? [makeSubRange(needle, needle.includes("dup dup"))] : [], load() {} };
+          },
+          insertText(rep) {
+            p.text = rep;
+            p.style = "Normal"; // simulate Word resetting style on full replace
+            p.alignment = "Left";
+            return { set style(v) { p.style = v; } };
+          },
+        };
+        return fn({
+          document: {
+            body: { paragraphs: { items: [paraProxy], load() {} } },
+            changeTrackingMode: "Off",
+            load() {},
+          },
+          async sync() {},
+        });
+      },
+    };
+    return { word: createWordAdapter({ Word }), p };
+  };
+
+  // 1. Footnote/endnote anchors (\u0002\u0002) preserved on no-op and on surgical word edit (only "readiness" replaced!)
+  const { word: wFn, p: pFn } = makeNarrowableWord("This report covers cloud security and audit readiness.\u0002\u0002");
+  const noop = await exec(wFn, "word.apply_redline_diff", {
+    index: 0,
+    new_text: "This report covers cloud security and audit readiness.",
+  });
+  assert.equal(noop.changed, false);
+  assert.ok(pFn.text.endsWith("\u0002\u0002"));
+
+  const edited = await exec(wFn, "word.apply_redline_diff", {
+    index: 0,
+    new_text: "This report covers cloud security and audit compliance.",
+  });
+  assert.equal(edited.surgical, true);
+  assert.equal(pFn.text, "This report covers cloud security and audit compliance.\u0002\u0002");
+  assert.equal(ops.at(-1).subNeedle, "readiness.");
+  assert.equal(ops.at(-1).rep, "compliance.");
+  assert.equal(ops.at(-1).mode, "Replace");
+
+  // 2. Pure insertion after leftCtx (mode: "After") and at very start before rightCtx (mode: "Before")
+  const { word: wInsAfter, p: pInsAfter } = makeNarrowableWord("Encrypt data at rest.");
+  await exec(wInsAfter, "word.apply_redline_diff", { index: 0, new_text: "Encrypt all data at rest." });
+  assert.equal(pInsAfter.text, "Encrypt all data at rest.");
+  assert.equal(ops.at(-1).mode, "After");
+
+  const { word: wInsBefore, p: pInsBefore } = makeNarrowableWord("Quarterly results improved.");
+  await exec(wInsBefore, "word.apply_redline_diff", { index: 0, new_text: "Final Quarterly results improved." });
+  assert.equal(pInsBefore.text, "Final Quarterly results improved.");
+  assert.equal(ops.at(-1).mode, "Before");
+
+  // 3. Ambiguous narrowed sub-search falls back cleanly to replacing the context span
+  const { word: wAmb, p: pAmb } = makeNarrowableWord("prefix dup dup suffix");
+  await exec(wAmb, "word.apply_redline_diff", { index: 0, new_text: "prefix dup ok suffix" });
+  assert.equal(pAmb.text, "prefix dup ok suffix");
+
+  // 4. Whole-paragraph fallback restores heading style & alignment; track: false honoured even with setTrackEdits(true)
+  const { word: wFb, p: pFb } = makeNarrowableWord("", "Heading 2");
+  wFb.setTrackEdits(true);
+  const fbRes = await exec(wFb, "word.apply_redline_diff", { index: 0, new_text: "Restored heading", track: false });
+  assert.equal(fbRes.surgical, false);
+  assert.equal(fbRes.tracked, false);
+  assert.equal(pFb.style, "Heading 2");
+  assert.equal(pFb.alignment, "Centered");
+  // captureInverse returns an inverse when track: false even with UI Track toggle ON
+  const invUntracked = await wFb.captureInverse({ verb: "word.apply_redline_diff", args: { index: 0, new_text: "Other", track: false } });
+  assert.deepEqual(invUntracked, { verb: "word.replace_paragraph", args: { index: 0, text: "Restored heading" } });
+});
+
+test("Fix 3: review_matrix never loads nonexistent TrackedChange.id and supports document.getComments fallback", async () => {
+  const loadedTracked = [];
+  const Word = {
+    async run(fn) {
+      return fn({
+        document: {
+          getComments: () => ({
+            items: [{ id: "c1", authorName: "Alice", content: "Check", resolved: false, creationDate: "2026-12-01" }],
+            load() {},
+          }),
+          body: {
+            getTrackedChanges: () => ({
+              load(props) {
+                loadedTracked.push(props);
+                if (/\bid\b/.test(props)) throw new Error("PropertyNotLoaded: id");
+              },
+              items: [{ author: "Bob", type: "Added", text: "revised clause", date: "2026-12-02" }],
+            }),
+          },
+        },
+        async sync() {},
+      });
+    },
+  };
+  const word = createWordAdapter({ Word });
+  const res = await exec(word, "word.review_matrix");
+  assert.equal(res.open_comments, 1);
+  assert.equal(res.tracked_changes, 1);
+  assert.equal(res.revisions[0].index, 0);
+  assert.equal(res.revisions[0].text, "revised clause");
+  assert.ok(!/\bid\b/.test(loadedTracked[0]));
+
+  // When neither body.getComments nor document.getComments exists
+  const WordNoComments = {
+    async run(fn) {
+      return fn({ document: { body: {} }, async sync() {} });
+    },
+  };
+  const wEmpty = createWordAdapter({ Word: WordNoComments });
+  const rEmpty = await exec(wEmpty, "word.review_matrix");
+  assert.equal(rEmpty.open_comments, 0);
+  assert.equal(rEmpty.tracked_changes, 0);
+});
+
+test("Fix 4: non-uniform (merged) tables work across read_tables, set_table_cell, style_table, merge_table_cells and normalise \\r", async () => {
+  const cells = [
+    [{ value: "Merged Header", shadingColor: "#112233", body: { font: { color: "#FFFFFF", bold: true, load() {} } } }],
+    [
+      { value: "DR Drill", shadingColor: "auto", body: { font: { color: "#000000", bold: false, load() {} } } },
+      { value: "Pending\rPass", shadingColor: "auto", body: { font: { color: "#000000", bold: false, load() {} } } },
+      { value: "SRE", shadingColor: "auto", body: { font: { color: "#000000", bold: false, load() {} } } },
+    ],
+  ];
+  const makeMergedTable = (mode) => ({
+    rowCount: 2,
+    isUniform: mode === "flag" ? false : undefined,
+    get values() {
+      if (mode === "throw") throw new Error("GeneralException: non-uniform table");
+      if (mode === "jagged-values") return [["H"], ["A", "B"], null];
+      return undefined;
+    },
+    load(props) {
+      if (mode === "throw" && props.includes("values")) throw new Error("GeneralException: non-uniform table");
+    },
+    getCell(r, c) {
+      const cell = cells[r][c];
+      return {
+        get value() { return cell.value; },
+        set value(v) { cell.value = v; },
+        get shadingColor() { return cell.shadingColor; },
+        set shadingColor(v) { cell.shadingColor = v; },
+        body: cell.body,
+        load() {},
+      };
+    },
+    rows: mode === "no-rows"
+      ? undefined
+      : {
+          items: mode === "empty-items"
+            ? undefined
+            : cells.map((row) => ({
+                cells: {
+                  items: mode === "undef-cells" ? undefined : row.map((c) => ({ ...c, load() {} })),
+                  load() {},
+                },
+              })),
+          load() {},
+        },
+    mergeCells() {},
+  });
+
+  const makeNonUniformAdapter = (mode) =>
+    createWordAdapter({
+      Word: {
+        async run(fn) {
+          return fn({
+            document: { body: { tables: { items: [makeMergedTable(mode)], load() {} } } },
+            async sync() {},
+          });
+        },
+      },
+    });
+
+  // 1. table.values throws -> falls back to table.rows -> row.cells -> cell.value and normalises \r -> \n
+  const wThrow = makeNonUniformAdapter("throw");
+  const read1 = await exec(wThrow, "word.read_tables");
+  assert.equal(read1.tables[0].is_uniform, false);
+  assert.equal(read1.tables[0].cols, 3);
+  assert.deepEqual(read1.tables[0].values, [["Merged Header"], ["DR Drill", "Pending\nPass", "SRE"]]);
+
+  // 2. set_table_cell allows row 1 col 2 even though row 0 only has 1 cell, and rejects row 0 col 1
+  const setOk = await exec(wThrow, "word.set_table_cell", { table: 0, row: 1, col: 2, text: "SecOps" });
+  assert.equal(setOk.text, "SecOps");
+  await assert.rejects(() => exec(wThrow, "word.set_table_cell", { table: 0, row: 0, col: 1, text: "X" }), (e) => e.code === CODES.BOUNDS);
+  assert.equal(await wThrow.captureInverse({ verb: "word.set_table_cell", args: { table: 0, row: 0, col: 1, text: "X" } }), null);
+
+  // 3. merge_table_cells rejects 1x1 self-merge and checks per-row bounds
+  await assert.rejects(
+    () => exec(wThrow, "word.merge_table_cells", { table: 0, top_row: 0, left_col: 0, bottom_row: 0, right_col: 0 }),
+    (e) => e.code === CODES.INVALID,
+  );
+  await assert.rejects(
+    () => exec(wThrow, "word.merge_table_cells", { table: 0, top_row: 0, left_col: 1, bottom_row: 1, right_col: 2 }),
+    (e) => e.code === CODES.BOUNDS,
+  );
+  const mergedOk = await exec(wThrow, "word.merge_table_cells", { table: 0, top_row: 1, left_col: 0, bottom_row: 1, right_col: 2 });
+  assert.equal(mergedOk.ok, true);
+
+  // 4. isUniform === false flag, jagged table.values, missing table.rows, undefined items/cells branches
+  const wFlag = makeNonUniformAdapter("flag");
+  assert.equal((await exec(wFlag, "word.read_tables")).tables[0].is_uniform, false);
+  const wJag = makeNonUniformAdapter("jagged-values");
+  assert.equal((await exec(wJag, "word.read_tables")).tables[0].is_uniform, false);
+  const wNoRows = makeNonUniformAdapter("no-rows");
+  assert.deepEqual((await exec(wNoRows, "word.read_tables")).tables[0].values, []);
+  await assert.rejects(
+    () => exec(wNoRows, "word.merge_table_cells", { table: 0, top_row: 0, left_col: 0, bottom_row: 1, right_col: 0 }),
+    (e) => e.code === CODES.BOUNDS,
+  );
+  const wEmptyItems = makeNonUniformAdapter("empty-items");
+  assert.deepEqual((await exec(wEmptyItems, "word.read_tables")).tables[0].values, []);
+  const wUndefCells = makeNonUniformAdapter("undef-cells");
+  assert.deepEqual((await exec(wUndefCells, "word.read_tables")).tables[0].values, [[], []]);
+});
+
+test("Fix 5: delete_range rejects string, negative, and non-integer index/count before slicing", async () => {
+  const { word, state } = makeWord({
+    paragraphs: Array.from({ length: 10 }, (_, i) => ({ text: `P${i}`, style: "Normal" })),
+  });
+  await assert.rejects(() => exec(word, "word.delete_range", { target: "paragraph", index: "2", count: 1 }), (e) => e.code === CODES.INVALID);
+  await assert.rejects(() => exec(word, "word.delete_range", { target: "paragraph", index: -2, count: 1 }), (e) => e.code === CODES.INVALID);
+  await assert.rejects(() => exec(word, "word.delete_range", { target: "paragraph", index: 0, count: 0 }), (e) => e.code === CODES.INVALID);
+  await assert.rejects(() => exec(word, "word.delete_range", { target: "paragraph", index: 0, count: 1.5 }), (e) => e.code === CODES.INVALID);
+  assert.equal(state.paragraphs.length, 10, "no paragraphs were silently deleted");
+});
+
+test("Fix 6: search_replace handles >255-char, multiline, Word-error queries, all='false', reverse order, and safe Undo", async () => {
+  const longNeedle = "clause ".repeat(45).trim(); // > 255 chars
+  assert.ok(longNeedle.length > 255);
+  const { word, state } = makeWord({
+    paragraphs: [
+      { text: "Alpha Target Beta Target", style: "Normal" },
+      { text: `Intro ${longNeedle} outro`, style: "Heading 2" },
+      { text: "Line1\nLine2 stays", style: undefined },
+      { text: undefined, style: "Normal" },
+    ],
+  });
+
+  // Rejects empty query
+  await assert.rejects(() => exec(word, "word.search_replace", { query: "", replace: "X" }), (e) => e.code === CODES.INVALID);
+
+  // all: "false" replaces only once (does not coerce "false" to true)
+  const rOnce = await exec(word, "word.search_replace", { query: "Target", replace: "Hit", all: "false" });
+  assert.equal(rOnce.replaced, 1);
+
+  // >255-char query falls back to paragraph-level literal case-insensitive replacement and preserves style
+  const invLong = await word.captureInverse({ verb: "word.search_replace", args: { query: longNeedle, replace: "SHORT" } });
+  assert.equal(invLong.verb, "word.replace_paragraph");
+  assert.equal(invLong.args.index, 1);
+  const rLong = await exec(word, "word.search_replace", { query: longNeedle.toUpperCase(), replace: "SHORT", all: true });
+  assert.equal(rLong.replaced, 1);
+  assert.equal(state.paragraphs[1].text, "Intro SHORT outro");
+  assert.equal(state.paragraphs[1].style, "Heading 2");
+
+  // Multiline query & no-match paragraph fallback
+  const rMulti = await exec(word, "word.search_replace", { query: "Line1\nLine2", replace: "Merged\\nLine" });
+  assert.equal(rMulti.replaced, 1);
+  assert.equal(state.paragraphs[2].text, "Merged\nLine stays");
+  const rMiss = await exec(word, "word.search_replace", { query: "x".repeat(260), replace: "y" });
+  assert.equal(rMiss.replaced, 0);
+
+  // Native search throwing SearchStringInvalidOrTooLong falls back; other errors rethrow
+  let errToThrow = { code: "SearchStringInvalidOrTooLong" };
+  const pCaret = [{ text: "x^2 + y^2", style: "Normal", load() {}, insertText(t) { this.text = t; return {}; } }];
+  const wSearchErr = createWordAdapter({
+    Word: {
+      async run(fn) {
+        return fn({
+          document: {
+            body: {
+              paragraphs: { items: pCaret, load() {} },
+              search() { throw errToThrow; },
+            },
+          },
+          async sync() {},
+        });
+      },
+    },
+  });
+  const rCaret = await exec(wSearchErr, "word.search_replace", { query: "x^2", replace: "x²" });
+  assert.equal(rCaret.replaced, 1);
+  assert.equal(pCaret[0].text, "x² + y^2");
+  errToThrow = new Error("DiskFull");
+  await assert.rejects(() => exec(wSearchErr, "word.search_replace", { query: "x", replace: "y" }), /DiskFull/);
+
+  // Safe Undo: when args.replace ALREADY exists earlier in document, captureInverse snapshots the matched paragraph instead of corrupting reverse search_replace
+  const { word: wPre } = makeWord({
+    paragraphs: [
+      { text: "2026 forecast already here", style: "Normal" },
+      { text: "2025 legacy figure", style: "Normal" },
+    ],
+  });
+  const invSafe = await wPre.captureInverse({ verb: "word.search_replace", args: { query: "2025", replace: "2026" } });
+  assert.deepEqual(invSafe, {
+    verb: "word.replace_paragraph",
+    args: { index: 1, text: "2025 legacy figure", keep_style: true },
+  });
+  // Long replacement (>255) also snapshots the paragraph; empty query, undefined paragraph text, throwing run, or no paragraphs returns null
+  const invLongRep = await wPre.captureInverse({ verb: "word.search_replace", args: { query: "2025", replace: "R".repeat(260) } });
+  assert.equal(invLongRep.verb, "word.replace_paragraph");
+  assert.equal(await wPre.captureInverse({ verb: "word.search_replace", args: { query: "", replace: "X" } }), null);
+  assert.equal(await wPre.captureInverse({ verb: "word.search_replace", args: { query: "NOPE".repeat(70), replace: "X" } }), null);
+  const { word: wUndefText } = makeWord({ paragraphs: [{ text: undefined }] });
+  assert.equal(await wUndefText.captureInverse({ verb: "word.search_replace", args: { query: "X".repeat(260), replace: "Y" } }), null);
+  const { word: wRunThrow } = makeWord({ onRun() { throw new Error("boom"); } });
+  assert.equal(await wRunThrow.captureInverse({ verb: "word.search_replace", args: { query: "X".repeat(260), replace: "Y" } }), null);
+  const wNoParas = createWordAdapter({
+    Word: {
+      async run(fn) {
+        return fn({
+          document: { body: { search: () => ({ items: [{ text: "a" }], load() {} }) } },
+          async sync() {},
+        });
+      },
+    },
+  });
+  assert.equal(await wNoParas.captureInverse({ verb: "word.search_replace", args: { query: "a", replace: "a" } }), null);
+});
+
+test("Fix 7: range-based index avoids duplicate-paragraph collisions, returns null out-of-body, loads comment replies, and strips control chars", async () => {
+  const paras = [
+    { text: "Notes" },
+    { text: "Section A" },
+    { text: "Notes" }, // duplicate text at index 2!
+  ];
+  let selInHeader = false;
+  const Word = {
+    async run(fn) {
+      const makeRangeObj = (p) => ({
+        getRange: () => ({ _p: p }),
+        text: p?.text,
+        isNullObject: false,
+        load() {},
+      });
+      return fn({
+        document: {
+          body: {
+            paragraphs: { items: paras.map((p) => ({ text: p.text, load() {} })), load() {} },
+            footnotes: { items: [{ body: { text: "\u0002 Footnote 1: Verified" } }], load() {} },
+            fields: { items: [{ code: 'HYPERLINK "https://example.com"\u0001', result: { text: "Link\u0002" } }], load() {} },
+            getRange() {
+              return {
+                expandTo(other) {
+                  if (other._p === "header") throw new Error("InvalidArgument: different stories");
+                  const idx = paras.indexOf(other._p);
+                  return { paragraphs: { items: idx >= 0 ? paras.slice(0, idx + 1) : [], load() {} } };
+                },
+              };
+            },
+            getComments: () => ({
+              load() {},
+              items: [
+                {
+                  id: "c1",
+                  content: "Check duplicate",
+                  authorName: "Alice",
+                  resolved: false,
+                  replies: {
+                    load() {},
+                    items: [{ id: "r1", authorName: "Bob", content: "Fixed" }, { id: undefined, authorName: undefined, content: undefined }],
+                  },
+                  getRange: () => ({ paragraphs: { getFirstOrNullObject: () => makeRangeObj(paras[2]) } }),
+                },
+                {
+                  id: "c2",
+                  content: "Comment on footnote text",
+                  authorName: "Carol",
+                  resolved: false,
+                  get replies() { throw new Error("replies unavailable"); },
+                  getRange: () => ({
+                    paragraphs: {
+                      getFirstOrNullObject: () => ({ isNullObject: false, text: "Audit.\u0002\u0002", getRange: () => ({ _p: "header" }), load() {} }),
+                    },
+                  }),
+                },
+              ],
+            }),
+          },
+          getSelection() {
+            return {
+              text: "Selected\u0002",
+              style: "Normal",
+              load() {},
+              paragraphs: {
+                getFirstOrNullObject: () => (selInHeader ? makeRangeObj("header") : makeRangeObj(paras[2])),
+              },
+              insertComment: () => ({ id: "c3", load() {} }),
+            };
+          },
+        },
+        async sync() {},
+      });
+    },
+  };
+  const word = createWordAdapter({ Word });
+
+  // Selection on duplicate "Notes" at index 2 resolves to 2 (not 0!); undefined first.text falls back to sel.text
+  const selBody = await exec(word, "word.read_selection");
+  assert.equal(selBody.paragraph, 2);
+  assert.match(selBody.anchor, /^word:¶2#/);
+  assert.equal((await word.selection()).label, "¶2");
+  paras[2].text = undefined;
+  const selUndefParaText = await exec(word, "word.read_selection");
+  assert.equal(selUndefParaText.paragraph, 2);
+  assert.match(selUndefParaText.anchor, /^word:¶2#/);
+  paras[2].text = "Notes";
+
+  // Selection in header/footer returns paragraph: null, anchor: null, label: "selection"
+  selInHeader = true;
+  const selHdr = await exec(word, "word.read_selection");
+  assert.equal(selHdr.paragraph, null);
+  assert.equal(selHdr.anchor, null);
+  assert.equal((await word.selection()).label, "selection");
+
+  // Selection whose expandTo returns undefined items also returns paragraph: null (never 0)
+  const wUndefSpan = createWordAdapter({
+    Word: {
+      async run(fn) {
+        return fn({
+          document: {
+            body: {
+              paragraphs: { items: [{ text: "A", load() {} }], load() {} },
+              getRange: () => ({ expandTo: () => ({ paragraphs: { items: undefined, load() {} } }) }),
+            },
+            getSelection: () => ({
+              text: "A",
+              style: "Normal",
+              load() {},
+              paragraphs: { getFirstOrNullObject: () => ({ isNullObject: false, text: "A", getRange: () => ({}), load() {} }) },
+            }),
+          },
+          async sync() {},
+        });
+      },
+    },
+  });
+  assert.equal((await exec(wUndefSpan, "word.read_selection")).paragraph, null);
+
+  // list_comments resolves duplicate paragraph index 2, includes replies, and strips \u0002 from on
+  const comments = await exec(word, "word.list_comments");
+  assert.match(comments.comments[0].anchor, /^word:¶2#/);
+  assert.deepEqual(comments.comments[0].replies, [
+    { id: "r1", author: "Bob", text: "Fixed" },
+    { id: null, author: "", text: "" },
+  ]);
+  assert.equal(comments.comments[1].on, "Audit.");
+  assert.equal(comments.comments[1].anchor, null);
+  assert.deepEqual(comments.comments[1].replies, []);
+
+  // Control characters stripped from list_footnotes, read_fields, and insert_comment
+  assert.equal((await exec(word, "word.list_footnotes")).footnotes[0].text, "Footnote 1: Verified");
+  const fields = await exec(word, "word.read_fields");
+  assert.equal(fields.fields[0].code, 'HYPERLINK "https://example.com"');
+  assert.equal(fields.fields[0].result, "Link");
+  assert.equal((await exec(word, "word.insert_comment", { text: "Note" })).on_text, "Selected");
+});
+
+test("Fix 8: insert_table normalises jagged/non-string cells, resets styleBuiltIn before table style, and returns table index", async () => {
+  const inserted = [];
+  const makeTableWord = (throwBuiltIn = false, withExpandTo = true) =>
+    createWordAdapter({
+      Word: {
+        async run(fn) {
+          const p0 = {
+            text: "Intro",
+            load() {},
+            getRange: () => ({ _p: 0 }),
+            insertTable(r, c, loc, vals) {
+              const range = throwBuiltIn
+                ? { set styleBuiltIn(_) { throw new Error("no styleBuiltIn"); }, style: null }
+                : { styleBuiltIn: null, style: null };
+              const t = { r, c, loc, vals, style: null, range, getRange: () => range };
+              inserted.push(t);
+              return t;
+            },
+          };
+          return fn({
+            document: {
+              body: {
+                paragraphs: { items: [p0], load() {} },
+                tables: { items: [{}, {}], load() {} },
+                getRange: () =>
+                  withExpandTo
+                    ? { expandTo: () => ({ tables: { items: [{}], load() {} } }) }
+                    : {},
+                insertTable(r, c, loc, vals) {
+                  const t = { r, c, loc, vals, style: null };
+                  inserted.push(t);
+                  return t;
+                },
+              },
+            },
+            async sync() {},
+          });
+        },
+      },
+    });
+
+  const word = makeTableWord(false, true);
+  // Validation errors for malformed cells
+  await assert.rejects(() => exec(word, "word.insert_table", { rows: 2, cols: 2, cells: "nope" }), (e) => e.code === CODES.INVALID);
+  await assert.rejects(() => exec(word, "word.insert_table", { rows: 1, cols: 2, cells: [["a"], ["b"]] }), (e) => e.code === CODES.INVALID);
+  await assert.rejects(() => exec(word, "word.insert_table", { rows: 2, cols: 2, cells: ["bad-row"] }), (e) => e.code === CODES.INVALID);
+  await assert.rejects(() => exec(word, "word.insert_table", { rows: 2, cols: 2, cells: [["a", "b", "c"]] }), (e) => e.code === CODES.INVALID);
+
+  // Jagged rows + numbers/booleans/null normalised to strings; cols inferred from widest row
+  const r1 = await exec(word, "word.insert_table", { cells: [["Name"], ["Alice", 42, null, true]], location: "end" });
+  assert.equal(r1.index, 2);
+  assert.equal(r1.rows, 2);
+  assert.equal(r1.cols, 4);
+  assert.deepEqual(inserted.at(-1).vals, [["Name", "", "", ""], ["Alice", "42", "", "true"]]);
+
+  // Missing rows padded; before_paragraph returns tablesBeforeParagraph index; styleBuiltIn fallback works
+  const wFb = makeTableWord(true, true);
+  const r2 = await exec(wFb, "word.insert_table", { rows: 3, cols: 2, cells: [["H1"]], location: "before_paragraph", index: 0, style: "Grid Table 4" });
+  assert.equal(r2.index, 1);
+  assert.equal(inserted.at(-1).range.style, "Normal");
+  assert.equal(inserted.at(-1).style, "Grid Table 4");
+  assert.deepEqual(inserted.at(-1).vals, [["H1", ""], ["", ""], ["", ""]]);
+
+  // tablesBeforeParagraph and resolveParagraphIndex fallback when body/anchor lack getRange
+  const wNoRange = createWordAdapter({
+    Word: {
+      async run(fn) {
+        const p0 = { text: "P", load() {}, insertTable: () => ({}) };
+        return fn({
+          document: {
+            body: {
+              paragraphs: { items: [p0], load() {} },
+              tables: { items: [{}], load() {} },
+            },
+            getSelection: () => ({
+              text: "P",
+              style: "Normal",
+              load() {},
+              paragraphs: { getFirstOrNullObject: () => ({ isNullObject: false, text: "P", load() {} }) },
+            }),
+          },
+          async sync() {},
+        });
+      },
+    },
+  });
+  assert.equal((await exec(wNoRange, "word.insert_table", { rows: 1, cols: 1, location: "after_paragraph", index: 0 })).index, 1);
+  assert.equal((await exec(wNoRange, "word.read_selection")).paragraph, 0);
+  const wNoItems = createWordAdapter({
+    Word: {
+      async run(fn) {
+        const p0 = { text: "P", load() {}, getRange: () => ({}), insertTable: () => ({}) };
+        return fn({
+          document: {
+            body: {
+              paragraphs: { items: [p0], load() {} },
+              tables: { items: [{}, {}, {}], load() {} },
+              getRange: () => ({ expandTo: () => ({ tables: { items: undefined, load() {} } }) }),
+            },
+          },
+          async sync() {},
+        });
+      },
+    },
+  });
+  assert.equal((await exec(wNoItems, "word.insert_table", { rows: 1, cols: 1, location: "after_paragraph", index: 0 })).index, 3);
+});
+
+test("Fix 9: set_table_cell clearFill falls back to #FFFFFF on InvalidArgument and Undo preserves mixed-bold (null)", async () => {
+  const cellState = { value: "Old", shadingColor: "#112233", body: { font: { color: "#000000", bold: null, load() {} } } };
+  let rejectEmptyShading = true;
+  const Word = {
+    async run(fn) {
+      let pendingEmpty = false;
+      const tbl = {
+        rowCount: 1,
+        values: [["Old"]],
+        load() {},
+        getCell: () => ({
+          get value() { return cellState.value; },
+          set value(v) { cellState.value = v; },
+          get shadingColor() { return cellState.shadingColor; },
+          set shadingColor(v) {
+            if (rejectEmptyShading && v === "") pendingEmpty = true;
+            else cellState.shadingColor = v;
+          },
+          body: cellState.body,
+          load() {},
+        }),
+      };
+      return fn({
+        document: { body: { tables: { items: [tbl], load() {} } } },
+        async sync() {
+          if (pendingEmpty) {
+            pendingEmpty = false;
+            throw new Error("InvalidArgument: shadingColor cannot be empty");
+          }
+        },
+      });
+    },
+  };
+  const word = createWordAdapter({ Word });
+
+  // Mixed-bold (null) is omitted from Undo instead of coerced to false
+  const inv = await word.captureInverse({ verb: "word.set_table_cell", args: { table: 0, row: 0, col: 0, text: "New", bold: true } });
+  assert.equal("bold" in inv.args, false);
+
+  // Clearing shading ("") falls back cleanly to #FFFFFF when Mac Word rejects ""
+  const res = await exec(word, "word.set_table_cell", { table: 0, row: 0, col: 0, text: "New", fill: "" });
+  assert.equal(res.fill, "");
+  assert.equal(cellState.shadingColor, "#FFFFFF");
+});
+
+test("Fix 10: insert_ooxml handles <?xml?>/<?mso-application?> packages, bare <w:r>, XML comments, orphan cleanup, plus arg/image/section fixes", async () => {
+  // 1. Round-tripping Word's own get_ooxml() with <?xml?> + <?mso-application?> succeeds
+  const wordPkg = '<?xml version="1.0" standalone="yes"?><?mso-application progid="Word.Document"?><pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage"/>';
+  const parsedPkg = asOoxmlPackage(wordPkg);
+  assert.equal(parsedPkg.wrapped, false);
+
+  // 2. <?xml ...?><w:document> is not double-wrapped and has no inner <?xml?>
+  const docWithPi = '<?xml version="1.0" encoding="UTF-8"?><w:document><w:body><w:p><w:r><w:t>Hi</w:t></w:r></w:p></w:body></w:document>';
+  const wrappedDoc = asOoxmlPackage(docWithPi);
+  assert.equal(wrappedDoc.wrapped, true);
+  assert.equal(wrappedDoc.xml.includes("<?xml"), false);
+  assert.equal((wrappedDoc.xml.match(/<w:document/g) ?? []).length, 1);
+
+  // 3. Bare <w:r> and <w:hyperlink> are wrapped in <w:p> with Normal style (both asOoxmlPackage & ooxmlPackage)
+  const bareRun = asOoxmlPackage("<w:r><w:t>Inline</w:t></w:r>");
+  assert.match(bareRun.xml, /<w:body><w:p><w:pPr><w:pStyle w:val="Normal"\/><\/w:pPr><w:r><w:t>Inline<\/w:t><\/w:r><\/w:p><\/w:body>/);
+  assert.match(ooxmlPackage("<w:r><w:t>Direct</w:t></w:r>"), /<w:body><w:p><w:r><w:t>Direct<\/w:t><\/w:r><\/w:p><\/w:body>/);
+  assert.match(ooxmlPackage("<w:hyperlink><w:r><w:t>Link</w:t></w:r></w:hyperlink>"), /<w:body><w:p><w:hyperlink>/);
+  assert.match(ooxmlPackage(null), /<w:body><\/w:body>/);
+
+  // 4. explicitParagraphStyles ignores XML comments and CDATA
+  const withComment = explicitParagraphStyles("<!-- <w:p>ignored</w:p> --><![CDATA[<w:p/>]]><w:p><w:r><w:t>Real</w:t></w:r></w:p>");
+  assert.equal(withComment.paragraphs, 1);
+  assert.ok(withComment.xml.startsWith("<!-- <w:p>ignored</w:p> --><![CDATA[<w:p/>]]>"));
+
+  // 5. insert_ooxml deletes orphan blank anchor paragraph when insertOoxml fails at location: "end" (even if cleanup sync also rejects)
+  const { word: wFailXml, state: sFailXml } = makeWord({
+    onInsertOoxml() { throw new Error("corrupt OOXML"); },
+    onSync(n) { if (n >= 3) throw new Error("cleanup sync failed"); },
+  });
+  const countBefore = sFailXml.paragraphs.length;
+  await assert.rejects(() => exec(wFailXml, "word.insert_ooxml", { ooxml: "<w:p><w:r><w:t>Bad</w:t></w:r></w:p>" }), /corrupt OOXML/);
+  assert.equal(sFailXml.paragraphs.length, countBefore, "orphan anchor paragraph cleaned up");
+
+  // 6. add_table_column accepts lowercase "start", rejects bad position, omits 3rd arg when values undefined
+  const { word: wCol, state: sCol } = makeWord();
+  const rStart = await exec(wCol, "word.add_table_column", { table: 0, position: "start" });
+  assert.equal(rStart.position, "Start");
+  assert.equal(sCol.log.at(-1).vals, undefined);
+  await assert.rejects(() => exec(wCol, "word.add_table_column", { table: 0, position: "middle" }), (e) => e.code === CODES.INVALID);
+
+  // 7. insert_image unlocks lockAspectRatio when BOTH width and height are provided
+  const { word: wImg, state: sImg } = makeWord();
+  await exec(wImg, "word.insert_image", { base64: "AA==", width: 200, height: 100 });
+  assert.equal(sImg.log.at(-1).pic.lockAspectRatio, false);
+
+  // 8. read_section reports truncated: true when stopped at LIMITS.chars and false otherwise
+  const { word: wSec } = makeWord({
+    paragraphs: [
+      { text: "Overview", style: "Heading 1" },
+      { text: "a".repeat(7000), style: "Normal" },
+      { text: "b".repeat(7000), style: "Normal" },
+    ],
+  });
+  assert.equal((await exec(wSec, "word.read_section", { heading: "Overview" })).truncated, true);
+  const { word: wSecSmall } = makeWord();
+  assert.equal((await exec(wSecSmall, "word.read_section", { heading: "Heading One" })).truncated, false);
 });

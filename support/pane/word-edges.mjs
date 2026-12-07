@@ -50,10 +50,13 @@ const stub = await startStub({
         toolChunk(1, { id: "w1b", name: "word.replace_selection", args: JSON.stringify({ text: "Selected replacement" }) }),
         toolChunk(2, { id: "w1d", name: "word.replace_selection", args: "{}" }),
         toolChunk(3, { id: "w1c", name: "word.apply_redline_diff", args: JSON.stringify({ index: 0, revised: "Revised text" }) }),
+        toolChunk(4, { id: "w1e", name: "word.apply_redline_diff", args: JSON.stringify({ index: 0, new_text: "Surgical redline text" }) }),
+        // non-paragraph-indexed Word verb (must NOT emit ¶ anchor/label)
+        toolChunk(5, { id: "w1f", name: "word.accept_tracked_changes", args: JSON.stringify({ index: 0 }) }),
         // word.* calls without `index` to exercise targetLabelOfCall: args.target, args.style, and ""
-        toolChunk(4, { id: "w2", name: "word.insert_text", args: JSON.stringify({ target: "end", text: "Hello" }) }),
-        toolChunk(5, { id: "w3", name: "word.set_paragraph_style", args: JSON.stringify({ style: "Heading 1" }) }),
-        toolChunk(6, { id: "w4", name: "word.snapshot", args: "{}" }),
+        toolChunk(6, { id: "w2", name: "word.insert_text", args: JSON.stringify({ target: "end", text: "Hello" }) }),
+        toolChunk(7, { id: "w3", name: "word.set_paragraph_style", args: JSON.stringify({ style: "Heading 1" }) }),
+        toolChunk(8, { id: "w4", name: "word.snapshot", args: "{}" }),
         textChunk("", { finish_reason: "tool_calls" }),
         DONE,
       ],
@@ -114,5 +117,13 @@ typeInto(input, "update empty paragraph");
 input.dispatchEvent({ type: "keydown", key: "Enter", shiftKey: false, isComposing: false, preventDefault() {} });
 await settled(document);
 await waitFor(() => document.getElementById("review-card"), "Word review card appears");
+assert.match(textOf(document.getElementById("review-card")), /Surgical redline text/, "apply_redline_diff reads args.new_text for review diff");
+// Verify non-paragraph verbs emit no ¶ jump chip while paragraph verbs do
+const items = [...document.getElementById("review-card").querySelectorAll(".review-item")];
+const trackedItem = items.find((el) => /Accept tracked change/.test(textOf(el)));
+assert.ok(trackedItem, "tracked change item rendered");
+assert.equal(trackedItem.querySelector(".cite"), null, "non-paragraph Word verb must not emit a ¶ jump chip");
+const redlineItem = items.find((el) => /Surgical redline text/.test(textOf(el)));
+assert.equal(textOf(redlineItem.querySelector(".cite")), "¶0", "paragraph Word verb emits ¶0 jump chip");
 
 process.exit(0);

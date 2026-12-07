@@ -1569,12 +1569,16 @@ test("completeInverse and captureInverse cover every verb and error/null fallbac
   assert.equal(await pt.captureInverse({ verb: "ppt.move_shape", args: { slide: 0, shape: "NoBox", left: 100 } }), null);
   assert.equal(await pt.captureInverse({ verb: "ppt.move_shape", args: { slide: 99, shape: "Title 1", left: 100 } }), null);
 
-  // captureInverse: replace_text_everywhere
-  assert.equal(await pt.captureInverse({ verb: "ppt.replace_text_everywhere", args: { query: "a", replace: "" } }), null);
-  const ciRepAll = await pt.captureInverse({ verb: "ppt.replace_text_everywhere", args: { query: "a", replace: "b" } });
-  assert.deepEqual(ciRepAll.args, { query: "b", replace: "a" });
-  const ciRep = await pt.captureInverse({ verb: "ppt.replace_text_everywhere", args: { query: "a", replace: "b", from: 0, to: 1 } });
-  assert.deepEqual(ciRep.args, { query: "b", replace: "a", from: 0, to: 1 });
+  // captureInverse + completeInverse: replace_text_everywhere (lossless snapshot restore)
+  assert.deepEqual(await pt.captureInverse({ verb: "ppt.replace_text_everywhere", args: { query: "a", replace: "" } }), {
+    verb: "ppt.replace_text_everywhere",
+    args: { _restore: null },
+  });
+  assert.deepEqual(
+    pt.completeInverse({ verb: "ppt.replace_text_everywhere", result: { before: [{ slide: 0, shape: "Title 1", text: "old" }] } }),
+    { verb: "ppt.replace_text_everywhere", args: { _restore: [{ slide: 0, shape: "Title 1", text: "old" }] } },
+  );
+  assert.equal(pt.completeInverse({ verb: "ppt.replace_text_everywhere", result: { before: [] } }), null);
 
   // captureInverse: format_shape (all fields present + falsy size/color/align + catch)
   const ciFmt = await pt.captureInverse({

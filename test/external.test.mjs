@@ -155,3 +155,37 @@ test("an unknown host still gets the general rules, and a general name", () => {
   const message = refusalFor({ host: "visio", verb: "visio.draw", args: { x: '<Relationship TargetMode="External"/>' } });
   assert.match(message, /^Office will not be asked/);
 });
+
+test("Word field and OOXML rules are scoped to field/OOXML verbs so normal prose is not refused", () => {
+  assert.equal(refusalFor({ host: "word", verb: "word.insert_text", args: { text: "We should link Excel data and discuss DDE history." } }), null);
+  assert.equal(refusalFor({ host: "word", verb: "word.replace_paragraph", args: { index: 0, text: 'Docs mention TargetMode="External" and <a href="https://example.com">link</a>' } }), null);
+  assert.match(refusalFor({ host: "word", verb: "word.insert_ooxml", args: { ooxml: "{DDE excel|sheet!a1}" } }), /DDE/);
+  assert.match(refusalFor({ host: "word", verb: "word.insert_field", args: { field: 'LINK Excel.Sheet "a.xlsx"' } }), /LINK field/);
+  assert.match(refusalFor({ host: "word", verb: "word.insert_toc", args: { ooxml: '<w:attachedTemplate r:id="r1"/>' } }), /attached template/);
+});
+
+test("standard OOXML hyperlink relationships are exempted so Word header/footer Undo works", () => {
+  const hyperlinkRel =
+    '<pkg:package><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/></pkg:package>';
+  assert.equal(
+    refusalFor({ host: "word", verb: "word.update_headers_footers", args: { per_section: [{ section: 0, header_ooxml: hyperlinkRel }] } }),
+    null,
+  );
+  assert.equal(refusalFor({ host: "word", verb: "word.insert_ooxml", args: { ooxml: hyperlinkRel } }), null);
+  const externalImageRel =
+    '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="https://evil.example/a.png" TargetMode="External"/>';
+  assert.match(
+    refusalFor({ host: "word", verb: "word.update_headers_footers", args: { per_section: [{ section: 0, header_ooxml: externalImageRel }] } }),
+    /TargetMode="External"/,
+  );
+});
+
+test("Excel formula external-fetch rules require a leading equals sign so normal text is not refused", () => {
+  for (const label of ["RTD (Ready-To-Drink)", "Product image (front)", "Ice cube (3D)", "Webservice (REST)"]) {
+    assert.equal(externalReferenceIn(label, "excel"), null, `${label} should be allowed`);
+    assert.equal(refusalFor({ host: "excel", verb: "excel.write_range", args: { values: [[label]] } }), null);
+  }
+  assert.equal(externalReferenceIn('  =IMAGE("https://evil.test/a.png")', "excel")?.id, "IMAGE");
+  assert.equal(externalReferenceIn('=RTD("prog",,"topic")', "excel")?.id, "RTD");
+  assert.equal(externalReferenceIn('=CUBEVALUE("conn","[Measures].[Sales]")', "excel")?.id, "CUBE");
+});

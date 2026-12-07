@@ -19,8 +19,17 @@ export function excelAnchor(sheet, address) {
   return `excel:${sheet}!${address}`;
 }
 
+/** Word verbs whose `index` argument is a table, row, or revision index rather than a paragraph index. */
+export const WORD_NON_PARAGRAPH_INDEX_VERBS = new Set([
+  "word.read_tables",
+  "word.add_table_row",
+  "word.delete_table_row",
+  "word.accept_tracked_changes",
+  "word.reject_tracked_changes",
+]);
+
 export function wordAnchor(index, text) {
-  return `word:¶${index}#${hashText(text)}`;
+  return text == null ? `word:¶${index}` : `word:¶${index}#${hashText(text)}`;
 }
 
 export function pptAnchor(slideIndex, shapeName) {

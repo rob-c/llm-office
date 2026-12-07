@@ -1657,7 +1657,12 @@ h3 {
 }
 
 .composer-actions .spacer {
-  flex: 1 0 4px;
+  display: none;
+}
+
+.composer-actions #stop:not([hidden]),
+.composer-actions #stop[hidden] + #send {
+  margin-left: auto;
 }
 
 .tool-btn {

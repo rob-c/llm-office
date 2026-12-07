@@ -18,7 +18,7 @@ import { formatCell, formatRange, parseRange } from "../core/a1.js";
 import { runAgent, sealToolCalls } from "../core/agent.js";
 import { fetchApiIndex, formatMatches, searchApi } from "../core/apiIndex.js";
 import { Changeset, applyChangeset, createActionRunner, previewForModel } from "../core/changeset.js";
-import { excelAnchor, linkifyCitations, pptAnchor, renderMarkdown, wordAnchor } from "../core/citations.js";
+import { excelAnchor, linkifyCitations, pptAnchor, renderMarkdown, wordAnchor, WORD_NON_PARAGRAPH_INDEX_VERBS } from "../core/citations.js";
 import { createLlmClient, UNREACHABLE } from "../core/client.js";
 import { filterTargets, findMentions, insightsFor, mentionAtCaret, mentionContext, mentionTargets } from "../core/context-hints.js";
 import { contractParagraphs } from "../core/contract.js";
@@ -150,6 +150,7 @@ const state = {
   ghost: null, // { full, suffix, source, command? }
   ghostDismissed: false,
   attachments: [], // { name, kind: "image"|"text", mime?, base64?, text? }
+  attachedImages: [], // data URLs kept locally for resolveAttachment when visionMode === "off"
   pendingAsk: null,
   pendingPlan: null,
   styleProfile: null,
@@ -298,9 +299,10 @@ function anchorOfCall(verb, args = {}) {
     if (addr) return excelAnchor(args.sheet ?? "", addr);
     if (args.sheet) return excelAnchor(args.sheet, "A1");
   } else if (verb.startsWith("word.")) {
-    if (Number.isInteger(args.index)) return wordAnchor(args.index);
+    if (Number.isInteger(args.index) && !WORD_NON_PARAGRAPH_INDEX_VERBS.has(verb)) return wordAnchor(args.index);
   } else if (verb.startsWith("ppt.")) {
-    if (Number.isInteger(args.slide)) return pptAnchor(args.slide, args.shape);
+    const slide = Number.isInteger(args.slide) ? args.slide : Number.isInteger(args.index) ? args.index : null;
+    if (slide !== null) return pptAnchor(slide, args.shape);
   }
   return null;
 }
@@ -312,11 +314,12 @@ function targetLabelOfCall(verb, args = {}) {
     return addr || args.table || args.sheet || "";
   }
   if (verb.startsWith("word.")) {
-    if (Number.isInteger(args.index)) return `¶${args.index}`;
+    if (Number.isInteger(args.index) && !WORD_NON_PARAGRAPH_INDEX_VERBS.has(verb)) return `¶${args.index}`;
     return args.target || args.style || "";
   }
   if (verb.startsWith("ppt.")) {
-    const slide = Number.isInteger(args.slide) ? `Slide ${args.slide + 1}` : "";
+    const slideIdx = Number.isInteger(args.slide) ? args.slide : Number.isInteger(args.index) ? args.index : null;
+    const slide = slideIdx !== null ? `Slide ${slideIdx + 1}` : "";
     return args.shape ? `${slide} · ${args.shape}`.trim() : slide;
   }
   return args.name || args.query || "";
@@ -693,7 +696,7 @@ async function prefetchDiffsForPending() {
       } else if ((change.verb === "word.replace_paragraph" || change.verb === "word.apply_redline_diff") && Number.isInteger(change.args?.index)) {
         const read = await state.adapter.execute({ verb: "word.read_paragraphs", args: { start: change.args.index, count: 1 } });
         const beforeText = read?.paragraphs?.[0]?.text ?? "";
-        const afterText = String(change.args.text ?? change.args.revised ?? "");
+        const afterText = String(change.args.new_text ?? change.args.text ?? change.args.revised ?? "");
         state.beforeCache.set(change.id, { kind: "word", before: beforeText, after: afterText });
       } else if (change.verb === "word.replace_selection") {
         const read = await state.adapter.execute({ verb: "word.read_selection", args: {} });
@@ -3238,6 +3241,7 @@ function loadConversationIntoState(record, { fromFile = false } = {}) {
   state.pendingAsk = null;
   state.pendingPlan = null;
   state.attachments = [];
+  state.attachedImages = [];
   state.lastModelSuggestions = [];
   state.lastTurnActions = [];
   state.timelineOpen = false;
@@ -3262,6 +3266,7 @@ function newChat() {
   state.pendingAsk = null;
   state.pendingPlan = null;
   state.attachments = [];
+  state.attachedImages = [];
   state.lastModelSuggestions = [];
   state.lastTurnActions = [];
   state.lastUserPrompt = "";
@@ -3643,16 +3648,13 @@ async function send() {
       const blocks = textAttachments.map((a) => attachedText(a.name, a.text)).join("\n\n");
       textBody = `${text}\n\n${blocks}`;
     }
-    const sendImages = imageAttachments.length && state.settings.visionMode !== "off";
-    if (imageAttachments.length && !sendImages) {
+    const imageUrls = imageAttachments.map((img) => `data:${img.mime};base64,${img.base64}`);
+    const sendImages = imageUrls.length && state.settings.visionMode !== "off";
+    if (imageUrls.length && !sendImages) {
+      state.attachedImages.push(...imageUrls);
       state.transcript.push({ kind: "warning", text: "Vision is disabled in Settings — attached images were not sent to the model." });
     }
-    const userMsg = sendImages
-      ? attachmentMessage(
-          textBody,
-          imageAttachments.map((img) => `data:${img.mime};base64,${img.base64}`),
-        )
-      : { role: "user", content: textBody };
+    const userMsg = sendImages ? attachmentMessage(textBody, imageUrls) : { role: "user", content: textBody };
 
     const baseMessages = [...prevMessages, ...driftMessages, userMsg];
     working = systemPrompt ? [{ role: "system", content: systemPrompt }, ...baseMessages] : baseMessages.map((m) => ({ ...m }));
@@ -3702,7 +3704,8 @@ async function send() {
         state.transcript.push({ kind: "warning", text: turnLabelPolicy.note });
       }
       if (nextArgs.attachment !== undefined && nextArgs.attachment !== null && !nextArgs.base64) {
-        nextArgs = resolveAttachment(nextArgs, working);
+        const attachmentMessages = state.attachedImages.length ? [...working, attachmentMessage("", state.attachedImages)] : working;
+        nextArgs = resolveAttachment(nextArgs, attachmentMessages);
       }
       return runner.run(name, nextArgs);
     }

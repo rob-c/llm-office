@@ -359,6 +359,19 @@ function buildFrames(payload) {
     return { frames: [textChunk("Handled attachment.", { finish_reason: "stop" }), DONE] };
   }
 
+  if (scenarioStep === 10) {
+    if (last?.role === "user") {
+      return {
+        frames: [
+          toolChunk(0, { id: "att2", name: "excel.write_range", args: JSON.stringify({ sheet: "Sheet1", address: "A1", values: [["img2"]], attachment: 2 }) }),
+          textChunk("", { finish_reason: "tool_calls" }),
+          DONE,
+        ],
+      };
+    }
+    return { frames: [textChunk("Handled vision-off attachment.", { finish_reason: "stop" }), DONE] };
+  }
+
   return { frames: [textChunk("OK.", { finish_reason: "stop" }), DONE] };
 }
 
@@ -788,10 +801,11 @@ composer().dispatchEvent({
   preventDefault() {},
 });
 await waitFor(() => document.querySelectorAll(".attachment-pill").length === 1, "attachment queued before vision-off send");
-scenarioStep = 0;
+scenarioStep = 10;
 sendPrompt("check blocked image");
 await settled(document);
 await waitFor(() => /Vision is disabled in Settings/i.test(textOf(app())), "vision-off warning rendered");
+await waitFor(() => /Handled vision-off attachment/.test(textOf(app())), "resolveAttachment succeeded while visionMode === off");
 
 // 13. Prompt history > 40 & restorePoints > 20 caps (hits BR0 2890 & BR0 2702)
 document.querySelectorAll("button").find((b) => b.textContent === "Auto").click();

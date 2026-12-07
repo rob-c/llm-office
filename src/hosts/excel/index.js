@@ -107,13 +107,35 @@ function toMatrix(values, rows, cols) {
 }
 
 /** A value that must not be read as a formula: text starting with "=" gets Excel's text marker. */
-function asLiteral(value) {
+function asLiteral(value, { forceText = false } = {}) {
   if (typeof value !== "string" || !value) return value;
+  if (forceText) return `'${value}`;
   if (value.startsWith("=")) return `'${value}`;
   // "+44 131 650 1000", "- not applicable", "@handle": Excel tries these as formulas
-  // too. A number with a sign in front is still a number.
-  if (/^[+\-@]/.test(value) && !/^[+-]?[\d.,\s]*\d[\d.,\s]*%?$/.test(value)) return `'${value}`;
+  // too. A signed number or signed currency value ("-$450.00") is still a number.
+  if (/^[+\-@]/.test(value) && !/^[+-]?(?:[£$€¥]\s*)?[\d.,\s]*\d[\d.,\s]*%?$/.test(value)) return `'${value}`;
   return value;
+}
+
+/** Write formulas via ExcelApi 1.9 `formulas2` when available so dynamic arrays (FILTER/UNIQUE/SORT) do not get `@` implicit intersection. */
+function setFormulas(range, matrix) {
+  if ("formulas2" in range) range.formulas2 = matrix;
+  else range.formulas = matrix;
+}
+
+/** Validate a number format string or 2D string[][] matrix (from read_format / Undo). */
+function validateNumberFormat(value, label = "number_format") {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && value.length > 0 && value.every((r) => Array.isArray(r) && r.length > 0 && r.every((c) => typeof c === "string"))) {
+    return value;
+  }
+  throw new HostError(CODES.INVALID, `${label} must be a format string like "#,##0.00" or "0.0%", not ${typeof value}`);
+}
+
+/** Expand a scalar number format string to a 2D rowCount×columnCount matrix for Office.js Range.numberFormat. */
+function toNumberFormatMatrix(fmt, rows, cols) {
+  if (Array.isArray(fmt)) return fmt;
+  return Array.from({ length: Math.max(1, rows) }, () => Array(Math.max(1, cols)).fill(fmt));
 }
 
 /**
@@ -466,13 +488,14 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
 
   /** Resolve "put this block at B2" into a concrete address. */
   async function describeTarget(sheet, address, matrix, { resize = true } = {}) {
+    const ref = resolveRef(sheet, address);
     return run(async (ctx) => {
-      const ws = sheetOf(ctx, sheet);
+      const ws = sheetOf(ctx, ref.sheet);
       ws.load("name");
       await ctx.sync();
       let anchor;
-      if (address) {
-        const parsed = parseRange(address);
+      if (ref.address) {
+        const parsed = parseRange(ref.address);
         anchor = parsed.start;
       } else {
         const used = ws.getUsedRangeOrNullObject();
@@ -481,7 +504,7 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
         anchor = used.isNullObject ? { row: 1, col: 1 } : parseRange(used.address).start;
       }
       if (!resize) {
-        const target = address ? parseRange(address) : { start: anchor, end: anchor };
+        const target = ref.address ? parseRange(ref.address) : { start: anchor, end: anchor };
         return { sheet: ws.name, address: formatRange(target), rows: 1, cols: 1 };
       }
       const rows = Math.max(matrix.length, 1);
@@ -500,11 +523,55 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     return { range: ws.getRangeByIndexes(0, at.columnIndex, 1, n).getEntireColumn(), count: n };
   }
 
-  /** "'Q1 Sales'!B2:B9" → { sheet: "Q1 Sales", address: "B2:B9" } */
+  /** "'Q1 Sales'!B2:B9" → { sheet: "Q1 Sales", address: "B2:B9" }; "B2:B9" → { sheet: "", address: "B2:B9" } */
   function splitAddress(text) {
-    const at = String(text).lastIndexOf("!");
-    const sheet = String(text).slice(0, at).replace(/^'|'$/g, "").replace(/''/g, "'");
-    return { sheet, address: String(text).slice(at + 1).replace(/\$/g, "") };
+    const raw = String(text).trim();
+    const at = raw.lastIndexOf("!");
+    if (at === -1) return { sheet: "", address: raw.replace(/\$/g, "") };
+    const sheet = raw.slice(0, at).trim().replace(/^'|'$/g, "").replace(/''/g, "'");
+    return { sheet, address: raw.slice(at + 1).trim().replace(/\$/g, "") };
+  }
+
+  /** Split an optional sheet-qualified address into { sheet, address } with a local range address. */
+  function resolveRef(sheet, address) {
+    if (!address) return { sheet: sheet ?? null, address };
+    const raw = String(address).trim();
+    if (!raw.includes("!")) return { sheet: sheet ?? null, address: raw };
+    const parsed = splitAddress(raw);
+    return { sheet: parsed.sheet || sheet || null, address: parsed.address };
+  }
+
+  /**
+   * Split Office.js RangeAreas.addresses entries (e.g. ["'Sales, Q1'!A1:B5, C1:C5"]) into
+   * { sheet, address } pairs without splitting inside single-quoted sheet names, carrying
+   * the preceding area's sheet name forward to subsequent bare areas.
+   */
+  function parseAreaAddresses(addresses, defaultSheet) {
+    const refs = [];
+    for (const entry of addresses ?? []) {
+      const text = String(entry);
+      const parts = [];
+      let start = 0;
+      let inQuote = false;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (ch === "'") inQuote = !inQuote;
+        else if (ch === "," && !inQuote) {
+          parts.push(text.slice(start, i));
+          start = i + 1;
+        }
+      }
+      parts.push(text.slice(start));
+      let currentSheet = defaultSheet;
+      for (const raw of parts) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        const parsed = splitAddress(trimmed);
+        if (parsed.sheet) currentSheet = parsed.sheet;
+        refs.push({ sheet: parsed.sheet || currentSheet, address: parsed.address });
+      }
+    }
+    return refs;
   }
 
   /** The comment on a cell, or a message the model can act on when there is none. */
@@ -619,10 +686,11 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     async "excel.read_range"(args = {}) {
       const { sheet, address, include_formulas = true } = args;
       guardAddress(address);
+      const ref = resolveRef(sheet, address);
       return run(async (ctx) => {
-        const ws = sheetOf(ctx, sheet);
+        const ws = sheetOf(ctx, ref.sheet);
         ws.load("name");
-        const range = address ? ws.getRange(address) : ws.getUsedRangeOrNullObject();
+        const range = ref.address ? ws.getRange(ref.address) : ws.getUsedRangeOrNullObject();
         range.load(["address", "rowCount", "columnCount", "rowIndex", "columnIndex", "isNullObject"]);
         await ctx.sync();
         if (range.isNullObject) return { sheet: ws.name, address: null, empty: true, values: [] };
@@ -841,18 +909,15 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
         const ws = ctx.workbook.worksheets.getItem(where.sheet);
         const range = ws.getRange(where.address);
         if (asFormulas) {
-          range.formulas = matrix;
+          setFormulas(range, matrix);
         } else {
           // Excel reads any string that starts with "=" as a formula, whichever property it
           // is assigned to, so text — copied from a document, a name, a note — is marked
-          // with the apostrophe, Excel's own way of saying "this is text". The formulas go
-          // in through `formulas` in a second batch, because one cell cannot be both.
+          // with the apostrophe, Excel's own way of saying "this is text". Mixed formula
+          // cells are queued in the same ctx.sync() batch so the write is atomic.
           const over = new Set(formulas.map((f) => `${f.r},${f.c}`));
-          range.values = matrix.map((row, r) => row.map((value, c) => (over.has(`${r},${c}`) ? null : asLiteral(value))));
-          if (formulas.length) {
-            await ctx.sync();
-            for (const f of formulas) range.getCell(f.r, f.c).formulas = [[f.formula]];
-          }
+          range.values = matrix.map((row, r) => row.map((value, c) => (over.has(`${r},${c}`) ? null : asLiteral(value, { forceText: asText }))));
+          for (const f of formulas) setFormulas(range.getCell(f.r, f.c), [[f.formula]]);
         }
         await ctx.sync();
         const tooNarrow = await narrowColumns(where.sheet, where.address);
@@ -900,9 +965,10 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
 
     async "excel.clear_range"(args = {}) {
       guardAddress(args.address);
+      const ref = resolveRef(args.sheet, args.address);
       return run(async (ctx) => {
-        const ws = sheetOf(ctx, args.sheet);
-        const range = ws.getRange(args.address);
+        const ws = sheetOf(ctx, ref.sheet);
+        const range = ws.getRange(ref.address);
         const type = args.clear_type ?? "contents";
         if (type === "contents" || type === "all") range.clear("Contents");
         if (type === "formats" || type === "all") range.clear("Formats");
@@ -914,6 +980,7 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
 
     async "excel.format_range"(args = {}) {
       guardAddress(args.address);
+      const ref = resolveRef(args.sheet, args.address);
       // Every formatting argument is validated before anything is written so a refusal
       // never leaves the range half-formatted and mis-typed arguments are never silently dropped.
       const bold = asBoolean(args.bold, "bold");
@@ -930,28 +997,42 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
       }
       let numberFormat;
       if (args.number_format !== undefined && args.number_format !== null && args.number_format !== "") {
-        if (typeof args.number_format !== "string") {
-          throw new HostError(CODES.INVALID, `number_format must be a format string like "#,##0.00" or "0.0%", not ${typeof args.number_format}`);
-        }
-        numberFormat = args.number_format;
+        numberFormat = validateNumberFormat(args.number_format, "number_format");
       }
       let alignment;
       if (args.horizontal_alignment !== undefined && args.horizontal_alignment !== null && args.horizontal_alignment !== "") {
-        const ALIGN = { left: "Left", center: "Center", centre: "Center", right: "Right" };
+        const ALIGN = {
+          general: "General",
+          left: "Left",
+          center: "Center",
+          centre: "Center",
+          right: "Right",
+          fill: "Fill",
+          justify: "Justify",
+          centeracrossselection: "CenterAcrossSelection",
+          distributed: "Distributed",
+        };
         alignment = typeof args.horizontal_alignment === "string" ? ALIGN[args.horizontal_alignment.trim().toLowerCase()] : null;
         if (!alignment) {
           throw new HostError(CODES.INVALID, `horizontal_alignment must be Left, Center, or Right, and “${clip(args.horizontal_alignment, 20)}” is not`);
         }
       }
       const changed = [];
-      let resolvedSheet = args.sheet;
+      let resolvedSheet = ref.sheet;
       await run(async (ctx) => {
-        const ws = sheetOf(ctx, args.sheet);
-        const range = ws.getRange(args.address);
+        const ws = sheetOf(ctx, ref.sheet);
+        const range = ws.getRange(ref.address);
+        if (numberFormat !== undefined && !Array.isArray(numberFormat)) {
+          range.load(["rowCount", "columnCount"]);
+          await ctx.sync();
+        }
         if (bold !== undefined) { range.format.font.bold = bold; changed.push("bold"); }
         if (italic !== undefined) { range.format.font.italic = italic; changed.push("italic"); }
         if (fontSize !== undefined) { range.format.font.size = fontSize; changed.push("font size"); }
-        if (numberFormat !== undefined) { range.numberFormat = numberFormat; changed.push("number format"); }
+        if (numberFormat !== undefined) {
+          range.numberFormat = toNumberFormatMatrix(numberFormat, range.rowCount, range.columnCount);
+          changed.push("number format");
+        }
         if (fill) { range.format.fill.color = fill; changed.push("fill"); }
         if (fontColour) { range.format.font.color = fontColour; changed.push("font colour"); }
         if (wrapText !== undefined) { range.format.wrapText = wrapText; changed.push("wrap"); }
@@ -959,15 +1040,19 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
         await ctx.sync();
         resolvedSheet = ws.name;
       });
-      return { sheet: resolvedSheet, address: bareAddress(args.address), changed };
+      return { sheet: resolvedSheet, address: bareAddress(ref.address), changed };
     },
 
     async "excel.set_number_format"(args = {}) {
+      guardAddress(args.address);
+      const fmt = validateNumberFormat(args.format, "format");
+      const ref = resolveRef(args.sheet, args.address);
       return run(async (ctx) => {
-        const ws = sheetOf(ctx, args.sheet);
-        const range = ws.getRange(args.address);
-        range.numberFormat = args.format;
-        range.load("address");
+        const ws = sheetOf(ctx, ref.sheet);
+        const range = ws.getRange(ref.address);
+        range.load(["address", "rowCount", "columnCount"]);
+        await ctx.sync();
+        range.numberFormat = toNumberFormatMatrix(fmt, range.rowCount, range.columnCount);
         await ctx.sync();
         // A format that needs more room than the column has shows ####, not a number.
         const tooNarrow = await narrowColumns(ws.name, bareAddress(range.address));
@@ -989,9 +1074,10 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     },
 
     async "excel.read_cell"(args = {}) {
+      const ref = resolveRef(args.sheet, args.cell);
       return run(async (ctx) => {
-        const ws = sheetOf(ctx, args.sheet);
-        const range = ws.getRange(args.cell);
+        const ws = sheetOf(ctx, ref.sheet);
+        const range = ws.getRange(ref.address);
         range.load(["address", "values", "formulas", "text", "numberFormat"]);
         await ctx.sync();
         const formula = range.formulas?.[0]?.[0];
@@ -1020,7 +1106,7 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
   // One verb calling another does not care which file it is in.
   const every = new Proxy(impl, { get: (base, name) => base[name] ?? extra?.[name] });
   const loadExtra = async () => (extra ??= (await import("./extra.js")).extraVerbs(helpers()));
-  const helpers = () => ({ Excel, run, sheetOf, tableOf, pivotOf, describePivot, fieldNamer, bareAddress, usedRangeOf, describeTarget, wholeColumns, splitAddress, commentOn, wholeRows, guardAddress, guardSheetName, guardDefinedName, impl: every, aggregation, summaryName, ERROR_VALUE, CHART_TYPES, chartType, LIMITS, toMatrix, widthOf });
+  const helpers = () => ({ Excel, run, sheetOf, tableOf, pivotOf, describePivot, fieldNamer, bareAddress, usedRangeOf, describeTarget, wholeColumns, splitAddress, resolveRef, parseAreaAddresses, commentOn, wholeRows, guardAddress, guardSheetName, guardDefinedName, impl: every, aggregation, summaryName, ERROR_VALUE, CHART_TYPES, chartType, LIMITS, toMatrix, widthOf, asLiteral, setFormulas });
 
   async function execute({ verb, args = {} }) {
     let fn = impl[verb];

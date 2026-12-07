@@ -8,6 +8,8 @@ import { HostError, CODES, asHostError } from "./errors.js";
 import { VERBS, RISK, hostKind } from "./verbs.js";
 import { decide, classify, refusalMessage } from "./policy.js";
 import { scanPayload, injectionNote, describeInjection } from "./injection.js";
+import { parseRange, bounds } from "./a1.js";
+import { WORD_NON_PARAGRAPH_INDEX_VERBS } from "./citations.js";
 
 let seq = 0;
 const nextId = (prefix) => `${prefix}_${Date.now().toString(36)}_${(seq++).toString(36)}`;
@@ -33,6 +35,89 @@ const AFTER_WRITES = new Set([
   "excel.add_table_row", "excel.delete_table_row",
   "word.insert_toc", "word.style_table", "ppt.align_shapes",
 ]);
+
+// Changes that refine objects or freeze formulas produced by earlier writes/fills/charts.
+const AFTER_OBJECTS = new Set([
+  "excel.configure_chart", "excel.configure_chart_series", "excel.convert_to_values",
+]);
+
+// Word verbs that insert/delete paragraphs or resolve revisions shift subsequent indices,
+// so they act as document-wide ordering barriers.
+const WORD_BARRIER_VERBS = new Set([
+  "word.insert_heading", "word.insert_text", "word.insert_paragraph", "word.append_paragraphs",
+  "word.insert_list", "word.insert_table", "word.insert_ooxml", "word.insert_page_break",
+  "word.insert_section_break", "word.insert_toc", "word.insert_hyperlink", "word.insert_image",
+  "word.insert_field", "word.insert_content_control", "word.delete_range",
+  "word.accept_tracked_changes", "word.reject_tracked_changes",
+]);
+
+// PowerPoint verbs that add, remove, reorder, or globally rewrite slides act as deck-wide barriers.
+const PPT_BARRIER_VERBS = new Set([
+  "ppt.add_slide", "ppt.duplicate_slide", "ppt.delete_slide", "ppt.move_slide",
+  "ppt.replace_text_everywhere", "ppt.normalize_typography",
+]);
+
+const EXCEL_OBJECT_VERBS = new Set([
+  "excel.protect_sheet", "excel.configure_chart", "excel.configure_chart_series", "excel.delete_chart",
+]);
+
+const WHOLE_SHEET = { r1: 0, c1: 0, r2: Infinity, c2: Infinity };
+const sheetKey = (name) => String(name ?? "").toLowerCase();
+
+function rangeBox(address, matrix) {
+  if (!address) return WHOLE_SHEET;
+  try {
+    const parsed = parseRange(address);
+    if (parsed.entireColumn) return { r1: 0, c1: parsed.start.col - 1, r2: Infinity, c2: parsed.end.col - 1 };
+    if (parsed.entireRow) return { r1: parsed.start.row - 1, c1: 0, r2: parsed.end.row - 1, c2: Infinity };
+    const b = bounds(parsed);
+    if (b.rows === 1 && b.cols === 1 && Array.isArray(matrix) && matrix.length) {
+      const cols = Math.max(1, ...matrix.map((r) => (Array.isArray(r) ? r.length : 1)));
+      return { r1: b.r1, c1: b.c1, r2: b.r1 + matrix.length - 1, c2: b.c1 + cols - 1 };
+    }
+    return { r1: b.r1, c1: b.c1, r2: b.r2, c2: b.c2 };
+  } catch {
+    return WHOLE_SHEET;
+  }
+}
+
+const boxesOverlap = (a, b) => a.r1 <= b.r2 && b.r1 <= a.r2 && a.c1 <= b.c2 && b.c1 <= a.c2;
+
+function excelFootprints(c) {
+  if (EXCEL_OBJECT_VERBS.has(c.verb)) return null;
+  const args = c.args ?? {};
+  if (c.verb === "excel.add_sheet") return [{ sheet: sheetKey(args.name), box: WHOLE_SHEET }];
+  if (c.verb === "excel.duplicate_sheet" || c.verb === "excel.rename_sheet") {
+    return [{ sheet: sheetKey(args.sheet), box: WHOLE_SHEET }, { sheet: sheetKey(args.new_name), box: WHOLE_SHEET }];
+  }
+  if (c.verb === "excel.delete_sheet") return [{ sheet: sheetKey(args.sheet), box: WHOLE_SHEET }];
+  if (c.verb === "excel.copy_range" || c.verb === "excel.move_range") {
+    return [
+      { sheet: sheetKey(args.sheet), box: rangeBox(args.source) },
+      { sheet: sheetKey(args.dest_sheet ?? args.sheet), box: rangeBox(args.dest) },
+    ];
+  }
+  const addr = args.address ?? args.cell ?? args.dest ?? args.source;
+  return [{ sheet: sheetKey(args.sheet ?? args.dest_sheet), box: rangeBox(addr, args.values ?? args.formulas) }];
+}
+
+function shrinkGroup(c) {
+  const args = c.args ?? {};
+  if ((c.verb === "word.accept_tracked_changes" || c.verb === "word.reject_tracked_changes") && Number.isInteger(args.index)) {
+    return { key: "word:revision", index: args.index };
+  }
+  if (c.verb === "word.delete_range" && args.target === "paragraph" && Number.isInteger(args.index)) {
+    return { key: "word:paragraph", index: args.index };
+  }
+  if (c.verb === "word.delete_table_row" && Number.isInteger(args.index)) {
+    return { key: `word:table:${args.table ?? 0}`, index: args.index };
+  }
+  const slideIdx = Number.isInteger(args.index) ? args.index : Number.isInteger(args.slide) ? args.slide : null;
+  if (c.verb === "ppt.delete_slide" && slideIdx !== null) {
+    return { key: "ppt:slide", index: slideIdx };
+  }
+  return null;
+}
 
 export class Changeset {
   constructor({ sessionId = null, turnIndex = 0, documentVersion = 0 } = {}) {
@@ -146,28 +231,118 @@ export class Changeset {
   ordered() {
     const list = this.changes.filter((c) => c.state === "approved");
     const byId = new Map(list.map((c) => [c.id, c]));
-    // Destructive stays last; what is built from written cells goes just before it.
-    const phaseOf = (c) => (AFTER_WRITES.has(c.verb) && c.risk !== RISK.DESTRUCTIVE ? 3.5 : PHASE[c.risk] ?? 3);
+    // Destructive stays last; objects built from written cells go at 3.5, refinements/freezes at 3.75,
+    // unprotect runs first (0.5) and protect runs last (4.5).
+    const phaseOf = (c) => {
+      if (c.verb === "excel.protect_sheet") return c.args?.protect === false ? 0.5 : 4.5;
+      if (c.verb === "word.accept_tracked_changes" || c.verb === "word.reject_tracked_changes") return 4;
+      if (AFTER_OBJECTS.has(c.verb)) return 3.75;
+      if (AFTER_WRITES.has(c.verb) && c.risk !== RISK.DESTRUCTIVE) return 3.5;
+      return PHASE[c.risk] ?? 3;
+    };
 
     const anchorOf = (c) => {
-      const args = c.args ?? {};
+      const args = c.args;
       const host = String(c.verb ?? "").split(".")[0];
-      if (host === "excel") return `excel:${args.sheet ?? args.dest_sheet ?? ""}!${args.address ?? args.cell ?? args.dest ?? args.source ?? ""}`;
+      if (c.verb === "excel.protect_sheet") return `excel-protect:${sheetKey(args.sheet)}`;
+      if (host === "excel") return `excel-chart:${sheetKey(args.sheet)}:${args.chart ?? ""}`;
       if (host === "word") return `word:${args.index ?? args.target ?? "doc"}`;
-      if (host === "ppt") return `ppt:${args.slide ?? args.index ?? ""}/${args.shape ?? ""}`;
+      if (host === "ppt") return `ppt:${args.slide ?? args.index ?? ""}`;
       return c.id;
     };
 
     const effective = new Map(); // anchor -> phase floor
+    const sheetHistory = new Map(); // lower(sheet) -> Array<{ box, phase }>
+    const chartFloor = new Map(); // lower(sheet) -> phase floor from create_chart
+    let wordMax = 0;
+    let wordBarrier = 0;
+    let pptMax = 0;
+    let pptBarrier = 0;
+
     const scored = list.map((change, index) => {
-      const anchor = anchorOf(change);
-      const floor = effective.get(anchor);
-      const phase = floor === undefined ? phaseOf(change) : Math.max(phaseOf(change), floor);
-      effective.set(anchor, phase);
+      const host = String(change.verb ?? "").split(".")[0];
+      let phase = phaseOf(change);
+
+      if (host === "excel") {
+        const footprints = excelFootprints(change);
+        if (footprints) {
+          for (const fp of footprints) {
+            for (const prior of sheetHistory.get(fp.sheet) ?? []) {
+              if (boxesOverlap(prior.box, fp.box)) phase = Math.max(phase, prior.phase);
+            }
+          }
+          for (const fp of footprints) {
+            if (change.verb === "excel.create_chart") {
+              chartFloor.set(fp.sheet, Math.max(chartFloor.get(fp.sheet) ?? 0, phase));
+            } else {
+              const entries = sheetHistory.get(fp.sheet) ?? [];
+              entries.push({ box: fp.box, phase });
+              sheetHistory.set(fp.sheet, entries);
+            }
+          }
+        } else {
+          const anchor = anchorOf(change);
+          const floor = effective.get(anchor);
+          if (floor !== undefined) phase = Math.max(phase, floor);
+          if (change.verb !== "excel.protect_sheet") {
+            const cFloor = chartFloor.get(sheetKey(change.args?.sheet));
+            if (cFloor !== undefined) phase = Math.max(phase, cFloor);
+          }
+          effective.set(anchor, phase);
+        }
+      } else if (host === "word") {
+        const anchor = anchorOf(change);
+        const floor = effective.get(anchor);
+        if (floor !== undefined) phase = Math.max(phase, floor);
+        if (WORD_BARRIER_VERBS.has(change.verb)) {
+          phase = Math.max(phase, wordMax);
+          wordBarrier = Math.max(wordBarrier, phase);
+        } else {
+          phase = Math.max(phase, wordBarrier);
+        }
+        wordMax = Math.max(wordMax, phase);
+        effective.set(anchor, phase);
+      } else if (host === "ppt") {
+        const anchor = anchorOf(change);
+        const floor = effective.get(anchor);
+        if (floor !== undefined) phase = Math.max(phase, floor);
+        if (PPT_BARRIER_VERBS.has(change.verb)) {
+          phase = Math.max(phase, pptMax);
+          pptBarrier = Math.max(pptBarrier, phase);
+        } else {
+          phase = Math.max(phase, pptBarrier);
+        }
+        pptMax = Math.max(pptMax, phase);
+        effective.set(anchor, phase);
+      } else {
+        const anchor = anchorOf(change);
+        const floor = effective.get(anchor);
+        if (floor !== undefined) phase = Math.max(phase, floor);
+        effective.set(anchor, phase);
+      }
+
       return { change, phase, index };
     });
 
     const sorted = scored.sort((a, b) => a.phase - b.phase || a.index - b.index).map((s) => s.change);
+
+    // Consecutive index-shrinking deletions/revisions run highest index first so earlier ops
+    // do not shift the indices of later ones in the same batch.
+    for (let i = 0; i < sorted.length; ) {
+      const g = shrinkGroup(sorted[i]);
+      if (!g) {
+        i += 1;
+        continue;
+      }
+      let j = i + 1;
+      while (j < sorted.length && shrinkGroup(sorted[j])?.key === g.key) j += 1;
+      if (j - i > 1) {
+        const run = sorted.slice(i, j).sort((a, b) => shrinkGroup(b).index - shrinkGroup(a).index);
+        sorted.splice(i, j - i, ...run);
+      }
+      i = j;
+    }
+
     // Stable-topological-ish pass: pull dependencies ahead of their dependants.
     const out = [];
     const seen = new Set();
@@ -381,7 +556,7 @@ export function createActionRunner({
       requires: def.requires ?? null,
       reversible: Boolean(def.reversible),
       preview,
-      anchor: previewAnchor(args),
+      anchor: previewAnchor(verb, args),
     });
 
     if (decision === "ask") {
@@ -407,11 +582,21 @@ export function createActionRunner({
   return { run, changeset };
 }
 
-function previewAnchor(args) {
-  if (args?.sheet && (args.address || args.cell)) return `excel:${args.sheet}!${args.address ?? args.cell}`;
-  if (args?.sheet) return `excel:${args.sheet}`;
-  if (typeof args?.index === "number") return `word:¶${args.index}`;
-  if (typeof args?.slide === "number") return `ppt:${args.slide}/${args.shape ?? ""}`;
+function previewAnchor(verb, args) {
+  const host = verb.split(".")[0];
+  if (host === "excel") {
+    if (args?.sheet && (args.address || args.cell)) return `excel:${args.sheet}!${args.address ?? args.cell}`;
+    if (args?.sheet) return `excel:${args.sheet}`;
+    return null;
+  }
+  if (host === "word") {
+    return typeof args?.index === "number" && !WORD_NON_PARAGRAPH_INDEX_VERBS.has(verb) ? `word:¶${args.index}` : null;
+  }
+  if (host === "ppt") {
+    const slide = typeof args?.slide === "number" ? args.slide : typeof args?.index === "number" ? args.index : null;
+    if (slide === null) return null;
+    return args?.shape ? `ppt:${slide}/${args.shape}` : `ppt:${slide}`;
+  }
   return null;
 }
 

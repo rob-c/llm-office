@@ -79,16 +79,64 @@ test("long labels never end on a dangling preposition or article", () => {
   assert.equal(more[2].label, "Review and apply");
 
   const participles = parseNextSteps(
-    'x <next_steps>["Show all categories by clearing the filter on PivotView", "Add conditional formatting for the entire data range", "Auto-fit columns to optimize readability across all sheets"]</next_steps>',
+    'x <next_steps>["Show all categories by clearing the filter on PivotView", "Add conditional formatting for the entire data range", "Auto-fit columns to optimize readability across all sheets", "Add more policy paragraphs under the compliance section"]</next_steps>',
   ).suggestions;
   assert.equal(participles[0].label, "Show all categories");
   assert.equal(participles[1].label, "Add conditional formatting");
   assert.equal(participles[2].label, "Auto-fit columns");
 
+  const underOnly = parseNextSteps('x <next_steps>["Add more policy paragraphs under the compliance section"]</next_steps>').suggestions;
+  assert.equal(underOnly[0].label, "Add more policy paragraphs");
+
+  // Stale "review/apply pending" model chips are dropped once pendingCount === 0.
+  const noPending = suggestNextQueries({
+    host: "excel",
+    pendingCount: 0,
+    modelSuggestions: [
+      { label: "Review and apply the pending row", prompt: "Review and apply the pending row deletion" },
+      { label: "Check layout", prompt: "Check the updated Sheet1 layout" },
+    ],
+  });
+  assert.ok(!noPending.some((s) => /pending/i.test(s.label + s.prompt)), JSON.stringify(noPending));
+  assert.ok(noPending.some((s) => s.label === "Check layout"));
+
+  // When pendingCount > 0, model pending-review suggestions remain allowed.
+  const hasPending = suggestNextQueries({
+    host: "excel",
+    pendingCount: 1,
+    modelSuggestions: [{ label: "Apply pending edit", prompt: "Apply pending row deletion" }],
+  });
+  assert.ok(hasPending.some((s) => s.label === "Apply pending edit"));
+
   const brokenJsonQuoted = parseNextSteps('x <next_steps>["Apply the pending overwrite", "Audit formulas"</next_steps>').suggestions;
   assert.deepEqual(brokenJsonQuoted.map((s) => s.prompt), ["Apply the pending overwrite", "Audit formulas"]);
   const brokenJsonUnclosed = parseNextSteps('x <next_steps>["Apply the pending overwrite</next_steps>').suggestions;
   assert.deepEqual(brokenJsonUnclosed.map((s) => s.prompt), ["Apply the pending overwrite"]);
+
+  // Malformed/fenced/bulleted/double-encoded JSON array fragments never leak raw `["`
+  // prefixes into chip labels, and 2-word labels still trim a dangling preposition ("to").
+  const bulletedJson = parseNextSteps(
+    'x <next_steps>\n- ["Run word.document_audit to check structure"]\n- ["word.list_comments to verify all open comments"]\n</next_steps>',
+  ).suggestions;
+  assert.deepEqual(
+    bulletedJson.map((s) => s.label),
+    ["Run word.document_audit", "word.list_comments"],
+  );
+  assert.ok(bulletedJson.every((s) => !s.label.includes('["') && !s.prompt.includes('["')));
+
+  const fencedJson = parseNextSteps(
+    'x <next_steps>\n```json\n["Run word.document_audit to check structure", "word.list_comments to consolidate unresolved threads"]\n```\n</next_steps>',
+  ).suggestions;
+  assert.deepEqual(
+    fencedJson.map((s) => s.label),
+    ["Run word.document_audit", "word.list_comments"],
+  );
+
+  const doubleEncoded = parseNextSteps(
+    'x <next_steps>["[\\"Run word.document_audit to check structure\\"]"]</next_steps>',
+  ).suggestions;
+  assert.equal(doubleEncoded[0].prompt, "Run word.document_audit to check structure");
+  assert.equal(doubleEncoded[0].label, "Run word.document_audit");
 });
 
 test("a short label is kept whole when it fits", () => {

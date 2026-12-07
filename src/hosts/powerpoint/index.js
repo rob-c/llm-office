@@ -117,9 +117,10 @@ const COVERED = 0.25;
 
 // A bullet glyph typed into the text itself, which the placeholder then draws again:
 // "• Uses labeled data" came out as "• • Uses labeled data" (seen live, 2026-12-01).
-const TYPED_BULLET = /^[\s\u00a0]*[•·▪–][\s\u00a0]*/;
-// "-" and "*" are only bullets when a space follows: "-5% growth" keeps its minus sign.
-const TYPED_DASH = /^[\s\u00a0]*[-*][\s\u00a0]+/;
+const TYPED_BULLET = /^[\s\u00a0]*[•·▪◦●▸‣■][\s\u00a0]*/;
+// "-", "*", "–", and "—" are only bullets when whitespace follows, so "-5% growth" and
+// "–12% YoY" keep their negative signs.
+const TYPED_DASH = /^[\s\u00a0]*[-*–—][\s\u00a0]+/;
 
 /**
  * One paragraph of bullet text without the glyph the model typed in front of it.
@@ -137,30 +138,43 @@ function withoutTypedBullet(line) {
   return text.trim();
 }
 
+const ALIGN_MAP = { left: "Left", center: "Center", centre: "Center", right: "Right", justify: "Justify" };
+
+/** Normalise horizontal text alignment to a valid Office.js ParagraphHorizontalAlignment. */
+function normaliseAlign(value) {
+  if (value === undefined || value === null) return undefined;
+  const mapped = ALIGN_MAP[String(value).trim().toLowerCase()];
+  if (!mapped) throw new HostError(CODES.INVALID, `align must be Left, Center, Right, or Justify; got ${JSON.stringify(value)}`);
+  return mapped;
+}
+
 /** Text colour, size and weight, and the border, as add_shape and add_text_box take them. */
 function styleText(shape, { text_color, font_size, bold, fill }) {
   const font = shape.textFrame.textRange.font;
   const color = text_color ?? (fill ? readableOn(fill) : null);
   if (color) font.color = color;
   if (font_size !== undefined) font.size = Number(font_size);
-  if (bold !== undefined) font.bold = Boolean(bold);
+  const isBold = asBoolean(bold, "bold");
+  if (isBold !== undefined) font.bold = isBold;
 }
 
 /**
  * Keep a shape's text inside the shape, shrinking it rather than breaking a word in half.
  *
  * Live, 2026-12-01: "Measure / Reduce" in chevrons came out as "Measu/re" and "Reduc/e" —
- * the text did not fit and PowerPoint broke the words wherever the box ended. Word wrap
- * plus PowerPoint.ShapeAutoSize "AutoSizeTextToFitShape" says "keep the words whole and
- * make the text smaller"; where the build has no ShapeAutoSize the wrap alone still stops
- * the mid-word break, so each is set on its own and a refusal costs only that one.
+ * the text did not fit and PowerPoint broke the words wherever the box ended. Because
+ * Office.js defers property validation until `ctx.sync()`, each property is synced in its
+ * own isolated try/catch *after* the shape itself has been committed so an unsupported
+ * ShapeAutoSize on older builds never rolls back shape creation.
  */
-function fitTextInside(shape) {
+async function fitTextInside(ctx, shape) {
   try {
     shape.textFrame.wordWrap = true;
+    await ctx.sync();
   } catch { /* an older build: nothing to wrap with */ }
   try {
     shape.textFrame.autoSizeSetting = "AutoSizeTextToFitShape";
+    await ctx.sync();
   } catch { /* no ShapeAutoSize here: the words can still wrap */ }
 }
 /** One TableCellProperties per cell: a header row, banded body rows, readable text on both. */
@@ -209,18 +223,22 @@ const SHAPE_TEXT_MIN = 9;
  * shape is being edited, so the labels broke on the slide. The longest word decides the
  * size: a 160-point box holds an 18 pt "Measure" and nothing wider.
  */
-function fitFontSize(text, width) {
+const SHAPE_INSET = { chevron: 18, pentagon_arrow: 16, diamond: 20, triangle: 18 };
+const CHROME_OR_MEDIA = /^(date|footer|slide\s*number|picture|image|chart|table|media)/i;
+
+function fitFontSize(text, width, kind = null) {
   const longest = String(text)
     .split(/\s+/)
     .reduce((n, word) => Math.max(n, word.length), 0);
-  const inner = Number(width) - 2 * SHAPE_TEXT_INSET;
+  const inset = SHAPE_INSET[kind] ?? SHAPE_TEXT_INSET;
+  const inner = Number(width) - 2 * inset;
   // Nothing to fit (an empty label) or a box with no room inside it: the size it would have
   // had without this, so the result does not claim a shrink it did not make.
   if (!longest || !(inner > 0)) return null;
   return Math.max(SHAPE_TEXT_MIN, Math.min(SHAPE_TEXT_MAX, Math.floor(inner / (GLYPH_EM * longest))));
 }
 
-export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = null, office = globalThis.Office, rasterize = null } = {}) {
+export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentUrl = null, office = globalThis.Office, rasterize = null, imageTimeoutMs = 15000 } = {}) {
   const proto = PowerPoint?.Slide?.prototype;
   const notesMissing = Boolean(proto) && !("notesSlide" in proto);
   if (!PowerPoint) throw new Error("Office.js is not loaded (PowerPoint global is missing)");
@@ -235,11 +253,12 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
    * take `index`, and `set_notes`/`apply_layout`/`add_*` take `slide`. Both are zero-based
    * (`S.index` says so), so neither is wrong — but a model that sends the other name should
    * not be met with "there is no slide 2". Either name is accepted, same base, and `null`
-   * means "nothing was named".
+   * means "nothing valid was named".
    */
   const targetIndex = (args = {}) => {
-    if (typeof args.index === "number") return args.index;
-    if (typeof args.slide === "number") return args.slide;
+    const raw = args.index !== undefined && args.index !== null ? args.index : args.slide;
+    if (typeof raw === "number") return Number.isInteger(raw) ? raw : null;
+    if (typeof raw === "string" && /^-?\d+$/.test(raw.trim())) return Number(raw.trim());
     return null;
   };
 
@@ -424,6 +443,13 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
               continue;
             }
           }
+          if (kind === "group") {
+            const children = await groupTextsOf(ctx, s);
+            if (children?.length) {
+              shapes.push({ name: s.name, kind, children, text: clip(children.map((c) => c.text).join("\n"), LIMITS.chars) });
+              continue;
+            }
+          }
           shapes.push({ name: s.name, kind, text: "" });
         }
         let notes = null;
@@ -550,9 +576,17 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       } catch (err) {
         throw new HostError(CODES.INVALID, err.message);
       }
-      const width = Math.round(args.width ?? 640);
-      const height = Math.round(args.height ?? 360);
-      if (!(width >= 160 && width <= 960) || !(height >= 120 && height <= 540)) throw new HostError(CODES.INVALID, "a chart is 160–960 points wide and 120–540 high: a slide is 960 by 540");
+      const size = await getSlideSize();
+      const width = Math.round(args.width ?? Math.min(640, size.width - 80));
+      const height = Math.round(args.height ?? Math.min(360, size.height - 160));
+      if (!(width >= 160 && width <= size.width) || !(height >= 120 && height <= size.height)) {
+        throw new HostError(CODES.INVALID, `a chart is 160–${size.width} points wide and 120–${size.height} high: a slide is ${size.width} by ${size.height}`);
+      }
+      const left = args.left !== undefined ? Number(args.left) : Math.max(0, Math.min(160, size.width - width));
+      const top = args.top !== undefined ? Number(args.top) : Math.max(0, Math.min(120, size.height - height));
+      if (!Number.isFinite(left) || !Number.isFinite(top) || left < 0 || top < 0 || left + width > size.width || top + height > size.height) {
+        throw new HostError(CODES.INVALID, `chart placement (${left}, ${top}, ${width}×${height}) must fit inside the ${size.width}×${size.height} slide`);
+      }
       // Colours as the model wrote them ("1B5E20", "#1b5e20", "#7B4") — refused, with the
       // shape to use, only when they are not a colour at all.
       const asked = normaliseColours(args.colors, "colors") ?? [];
@@ -575,9 +609,19 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       } catch (err) {
         throw new HostError(CODES.UNSUPPORTED, `the chart could not be drawn here: ${err.message}`);
       }
-      const placed = await impl["ppt.add_image"]({ slide: args.slide, base64, left: args.left ?? 160, top: args.top ?? 120, width, height });
+      const slideIdx = targetIndex(args);
+      const placed = await impl["ppt.add_image"]({ slide: slideIdx, base64, left, top, width, height });
       // A chart is a picture: it covers what a picture covers, and says so the same way.
-      return { slide: placed.slide, chart_type: spec.type, categories: spec.categories.length, series: spec.series.length, as: "picture", colours: asked.length ? "as asked" : palette.length >= 3 ? "the deck's theme" : "default", ...(placed.covers ? { covers: placed.covers, hint: placed.hint } : {}) };
+      return {
+        slide: placed.slide,
+        ...(placed.shape ? { shape: placed.shape } : {}),
+        chart_type: spec.type,
+        categories: spec.categories.length,
+        series: spec.series.length,
+        as: "picture",
+        colours: asked.length ? "as asked" : palette.length >= 3 ? "the deck's theme" : "default",
+        ...(placed.covers ? { covers: placed.covers, hint: placed.hint } : {}),
+      };
     },
 
     async "ppt.find_text"(args = {}) {
@@ -622,6 +666,22 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
                       anchor: pptAnchor(index, shape.name),
                     });
                   }
+                }
+              }
+            } else if (kindOf(shape) === "group") {
+              const children = await groupTextsOf(ctx, shape);
+              if (!children) continue;
+              for (const child of children) {
+                if (hits.length >= max) break;
+                const at = child.text.toLowerCase().indexOf(lowerQuery);
+                if (at !== -1) {
+                  hits.push({
+                    slide: index,
+                    shape: shape.name,
+                    child: child.name,
+                    text: clip(child.text.slice(Math.max(0, at - 40)), 160),
+                    anchor: pptAnchor(index, shape.name),
+                  });
                 }
               }
             }
@@ -685,25 +745,33 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         const slide = slides.items[slides.items.length - 1];
         const placedAs = {};
         if (args.title || args.bullets) {
+          const size = await slideSizeOf(ctx);
           const shapes = await namedShapes(ctx, slide);
-          const titleShape = shapes.find((s) => /^title/i.test(s.name)) ?? shapes[0];
-          const bodyShape = shapes.find((s) => /content|body|subtitle/i.test(s.name)) ?? (shapes[1] !== titleShape ? shapes[1] : undefined);
+          // Skip textless shapes (logos/images/lines) and chrome/media placeholders so titles
+          // and bullets never crash or spill into Date/Footer/Slide Number/Picture boxes.
+          const textShapes = shapes.filter((s) => !textless(s) && !CHROME_OR_MEDIA.test(s.name));
+          const titleShape = textShapes.find((s) => /^title/i.test(s.name)) ?? textShapes[0];
+          const bodyCandidates = textShapes.filter((s) => s !== titleShape);
+          const bodyShape =
+            bodyCandidates.find((s) => /content|body|subtitle|text\s*placeholder/i.test(s.name)) ??
+            (shapes[1] && shapes[1] !== titleShape && !textless(shapes[1]) && !CHROME_OR_MEDIA.test(shapes[1].name) ? shapes[1] : undefined);
           // A layout without the placeholder (Blank, Title Only) used to drop the text without
           // a word, and the model reported a title that was not there (seen live, 2026-12-01).
           if (args.title) {
             if (titleShape) titleShape.textFrame.textRange.text = args.title;
             else {
-              const box = slide.shapes.addTextBox(String(args.title), { left: 48, top: 28, width: 864, height: 64 });
+              const box = slide.shapes.addTextBox(String(args.title), { left: 48, top: 28, width: size.width - 96, height: 64 });
               Object.assign(box.textFrame.textRange.font, { size: 36, bold: true });
               placedAs.title = "a text box (the layout has no title placeholder)";
             }
           }
           if (args.bullets?.length) {
-            // The placeholder draws its own bullet, so a typed one would be doubled.
-            const bullets = args.bullets.map((item) => withoutTypedBullet(item));
-            if (bodyShape) bodyShape.textFrame.textRange.text = bullets.join("\n");
+            // The placeholder draws its own bullet, so a typed one would be doubled; use "\r"
+            // so PowerPoint creates one bulleted paragraph per item instead of soft line breaks.
+            const bullets = args.bullets.map((item) => withoutTypedBullet(item).replace(/\r\n|\r|\n/g, " "));
+            if (bodyShape) bodyShape.textFrame.textRange.text = bullets.join("\r");
             else {
-              const box = slide.shapes.addTextBox(bullets.map((b) => `• ${b}`).join("\n"), { left: 48, top: 110, width: 864, height: 380 });
+              const box = slide.shapes.addTextBox(bullets.map((b) => `• ${b}`).join("\r"), { left: 48, top: 110, width: size.width - 96, height: Math.max(120, size.height - 160) });
               box.textFrame.textRange.font.size = 24;
               placedAs.bullets = "a text box (the layout has no body placeholder)";
             }
@@ -747,29 +815,34 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         const slides = ctx.presentation.slides;
         slides.load("items/id");
         await ctx.sync();
-        const source = slides.items[args.index];
-        if (!source) throw new HostError(CODES.BOUNDS, `there is no slide ${(args.index ?? 0) + 1}`);
+        const from = targetIndex(args);
+        const source = slides.items[from];
+        if (!source) throw new HostError(CODES.BOUNDS, `there is no slide ${(from ?? 0) + 1}`);
         // There is no Slide.duplicate: a slide is copied by exporting it and inserting
         // the export straight after the original.
         if (typeof source.exportAsBase64 !== "function") {
           throw new HostError(CODES.UNSUPPORTED, "duplicating a slide needs PowerPointApi 1.8; add a new slide with the same layout instead");
         }
+        const beforeIds = new Set(slides.items.map((s) => s.id));
         const exported = source.exportAsBase64();
         await ctx.sync();
-        ctx.presentation.insertSlidesFromBase64(exported.value, { formatting: "KeepSourceFormatting", targetSlideId: source.id });
+        const payload = exported?.value ?? exported;
+        ctx.presentation.insertSlidesFromBase64(payload, { formatting: "KeepSourceFormatting", targetSlideId: source.id });
         await ctx.sync();
-        let index = args.index + 1;
+        slides.load("items/id");
+        await ctx.sync();
+        const insertedIdx = slides.items.findIndex((s) => !beforeIds.has(s.id));
+        let index = insertedIdx >= 0 ? insertedIdx : from + 1;
         if (Number.isInteger(args.position) && args.position >= 0 && args.position !== index) {
-          slides.load("items/id");
-          await ctx.sync();
           const copy = slides.items[index];
           if (copy && typeof copy.moveTo === "function") {
-            copy.moveTo(Math.min(args.position, slides.items.length - 1));
+            const target = Math.min(args.position, slides.items.length - 1);
+            copy.moveTo(target);
             await ctx.sync();
-            index = Math.min(args.position, slides.items.length - 1);
+            index = target;
           }
         }
-        return { from: args.index, index };
+        return { from, index };
       });
     },
 
@@ -792,7 +865,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         const slides = ctx.presentation.slides;
         slides.load("items/id");
         await ctx.sync();
-        const from = Number.isInteger(args.from) ? args.from : Math.trunc(Number(args.from));
+        const from = targetIndex({ index: args.from });
         const slide = slides.items[from];
         if (!slide) throw new HostError(CODES.BOUNDS, `there is no slide ${(from ?? 0) + 1}`);
         if (typeof slide.moveTo !== "function") {
@@ -809,36 +882,49 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
 
     async "ppt.set_shape_text"(args = {}) {
       return run(async (ctx) => {
-        const shape = await shapeOn(ctx, args.slide, args.shape);
+        const slideIdx = targetIndex(args);
+        const shape = await shapeOn(ctx, slideIdx, args.shape);
         shape.load("textFrame/textRange/text");
         await ctx.sync();
         const before = shape.textFrame.textRange.text;
         shape.textFrame.textRange.text = args.text ?? "";
         await ctx.sync();
-        return { slide: targetIndex(args), shape: args.shape, before: clip(before, 120), anchor: pptAnchor(args.slide, args.shape) };
+        return { slide: slideIdx, shape: args.shape, before: clip(before, 120), anchor: pptAnchor(slideIdx, args.shape) };
       });
     },
 
     async "ppt.set_shape_bullets"(args = {}) {
+      if (args.items !== undefined && !Array.isArray(args.items)) {
+        throw new HostError(CODES.INVALID, "items must be an array of strings");
+      }
       return run(async (ctx) => {
-        const shape = await shapeOn(ctx, args.slide, args.shape);
+        const slideIdx = targetIndex(args);
+        const shape = await shapeOn(ctx, slideIdx, args.shape);
         // A typed bullet glyph is stripped: the placeholder draws its own, and the model's
-        // text arrived as "• • Uses labeled data" (seen live, 2026-12-01).
-        const items = (args.items ?? []).map((t) => withoutTypedBullet(t));
+        // text arrived as "• • Uses labeled data" (seen live, 2026-12-01). Embedded newlines
+        // are normalised to spaces so PowerPoint's CRLF collapse never shifts paragraph offsets.
+        const items = (args.items ?? []).map((t) => withoutTypedBullet(t).replace(/\r\n|\r|\n/g, " "));
         const range = shape.textFrame.textRange;
         range.text = items.join("\r");
         await ctx.sync();
+        // Ensure native bullet formatting is visible even on plain TextBoxes (PowerPointApi 1.10).
+        if (items.length) {
+          try {
+            range.paragraphFormat.bulletFormat.visible = true;
+            await ctx.sync();
+          } catch { /* older build without bulletFormat */ }
+        }
         // Sub-points: each paragraph's indent level is set on its own stretch of the text
-        // (PowerPointApi 1.10). Where that is not available the bullets stay flat, and the
-        // result says so — a deck that silently lost its structure is worse than one that
-        // was never promised it.
+        // (PowerPointApi 1.10). Explicit levels/level (including 0) are applied so callers
+        // can reset stale indents back to top-level bullets.
+        const hasLevels = args.levels !== undefined || args.level !== undefined;
         const levels = items.map((_, i) => Math.max(0, Math.min(4, Number((Array.isArray(args.levels) ? args.levels[i] : args.level) ?? 0) || 0)));
         let indented = null;
-        if (levels.some((n) => n > 0)) {
+        if (hasLevels && items.length) {
           try {
             let offset = 0;
             items.forEach((text, i) => {
-              if (levels[i] > 0 && text.length) range.getSubstring(offset, text.length).paragraphFormat.indentLevel = levels[i];
+              if (text.length) range.getSubstring(offset, text.length).paragraphFormat.indentLevel = levels[i];
               offset += text.length + 1;
             });
             await ctx.sync();
@@ -847,7 +933,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
             indented = "not applied: indenting bullets needs PowerPointApi 1.10";
           }
         }
-        return { slide: targetIndex(args), shape: args.shape, bullets: items.length, ...(indented !== null ? { indented } : {}) };
+        return { slide: slideIdx, shape: args.shape, bullets: items.length, ...(indented !== null ? { indented } : {}) };
       });
     },
 
@@ -855,8 +941,10 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       const colour = normaliseColour(args.color, "color");
       const bold = asBoolean(args.bold, "bold");
       const italic = asBoolean(args.italic, "italic");
+      const align = normaliseAlign(args.align);
       return run(async (ctx) => {
-        const shape = await shapeOn(ctx, args.slide, args.shape);
+        const slideIdx = targetIndex(args);
+        const shape = await shapeOn(ctx, slideIdx, args.shape);
         shape.load("textFrame/textRange/font/bold,textFrame/textRange/font/italic,textFrame/textRange/font/size,textFrame/textRange/font/color");
         await ctx.sync();
         const font = shape.textFrame.textRange.font;
@@ -866,31 +954,35 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         if (args.size !== undefined) font.size = args.size;
         if (colour !== undefined) font.color = colour;
         // Alignment belongs to the text's paragraphs, not to the frame around them.
-        if (args.align !== undefined) shape.textFrame.textRange.paragraphFormat.horizontalAlignment = args.align;
+        if (align !== undefined) shape.textFrame.textRange.paragraphFormat.horizontalAlignment = align;
         await ctx.sync();
         // A colour can be unreadable on what the shape sits on: the slide's own background
         // is invisible to the model, and so is the banner it put there an hour ago.
         const warning = colour !== undefined
-          ? await lowContrast(ctx, await slideAt(ctx, targetIndex(args)), args.shape, colour)
+          ? await lowContrast(ctx, await slideAt(ctx, slideIdx), args.shape, colour)
           : undefined;
-        return { slide: targetIndex(args), shape: args.shape, before, ...(warning ?? {}) };
+        return { slide: slideIdx, shape: args.shape, before, ...(warning ?? {}) };
       });
     },
 
     async "ppt.delete_shape"(args = {}) {
       return run(async (ctx) => {
-        const shape = await shapeOn(ctx, args.slide, args.shape);
+        const slideIdx = targetIndex(args);
+        const shape = await shapeOn(ctx, slideIdx, args.shape);
         shape.delete();
         await ctx.sync();
-        return { slide: targetIndex(args), deleted: args.shape };
+        return { slide: slideIdx, deleted: args.shape };
       });
     },
 
     async "ppt.add_text_box"(args = {}) {
       const fill = normaliseColour(args.fill, "fill");
       const textColour = normaliseColour(args.color, "color");
+      const align = normaliseAlign(args.align);
+      const bold = asBoolean(args.bold, "bold");
       return run(async (ctx) => {
-        const slide = await shapesOf(ctx, args.slide);
+        const slideIdx = targetIndex(args);
+        const slide = await shapesOf(ctx, slideIdx);
         // Position and size are options of the call, in points.
         const shape = slide.shapes.addTextBox(args.text ?? "", {
           left: args.left ?? 40,
@@ -899,17 +991,17 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           height: args.height ?? 80,
         });
         if (fill) shape.fill.setSolidColor(fill);
-        styleText(shape, { text_color: textColour, font_size: args.font_size, bold: args.bold, fill });
-        if (args.align) shape.textFrame.textRange.paragraphFormat.horizontalAlignment = args.align;
-        // Text that does not fit breaks a word in half ("Measu/re"): wrap it, and shrink
-        // it to the box where this build can.
-        if (args.text) fitTextInside(shape);
+        styleText(shape, { text_color: textColour, font_size: args.font_size, bold, fill });
+        if (align) shape.textFrame.textRange.paragraphFormat.horizontalAlignment = align;
         shape.load("name");
         await ctx.sync();
-        const report = await coverReport(ctx, slide, shape.name, targetIndex(args));
+        // Text that does not fit breaks a word in half ("Measu/re"): wrap and shrink in
+        // isolated post-sync calls so unsupported ShapeAutoSize never aborts shape creation.
+        if (args.text) await fitTextInside(ctx, shape);
+        const report = await coverReport(ctx, slide, shape.name, slideIdx);
         // A text box is a shape with text: its colour is checked against what is beneath it.
         const warning = args.text ? await lowContrast(ctx, slide, shape.name, await textColourOf(ctx, shape)) : undefined;
-        return { slide: targetIndex(args), shape: shape.name, text: clip(args.text, 80), ...(report ?? {}), ...(warning ?? {}) };
+        return { slide: slideIdx, shape: shape.name, text: clip(args.text, 80), ...(report ?? {}), ...(warning ?? {}) };
       });
     },
 
@@ -919,12 +1011,15 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       // "none" switches an outline off; anything else has to be a colour.
       const outline = normaliseColour(args.outline, "outline", { none: true });
       const textColour = normaliseColour(args.text_color, "text_color");
+      const align = normaliseAlign(args.align);
+      const bold = asBoolean(args.bold, "bold");
       const box = { left: args.left ?? 40, top: args.top ?? 120, width: args.width ?? 160, height: args.height ?? (kind === "line" ? 0 : 80) };
       // A size chosen to fit the label, when the caller did not choose one: the shape cannot
       // rely on PowerPoint shrinking the text (docs/09 §4.7), so the longest word decides.
-      const fitting = args.font_size === undefined && args.text ? fitFontSize(args.text, box.width) : null;
+      const fitting = args.font_size === undefined && args.text ? fitFontSize(args.text, box.width, kind) : null;
       return run(async (ctx) => {
-        const slide = await shapesOf(ctx, args.slide);
+        const slideIdx = targetIndex(args);
+        const slide = await shapesOf(ctx, slideIdx);
         const shapes = slide.shapes;
         let shape;
         if (kind === "line") {
@@ -936,32 +1031,32 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           if (!type) throw new HostError(CODES.INVALID, `${kind} is not a shape this add-in can draw; use one of ${Object.keys(GEOMETRY).join(", ")}, line`);
           if (typeof shapes.addGeometricShape !== "function") throw new HostError(CODES.UNSUPPORTED, "drawing shapes needs PowerPointApi 1.4");
           shape = shapes.addGeometricShape(type, box);
-          if (args.send_to_back && typeof shape.setZOrder !== "function") {
-            shape.delete();
-            throw new HostError(CODES.UNSUPPORTED, "this PowerPoint cannot send a shape behind others (Shape.setZOrder); put the text inside the shape instead of behind it");
-          }
           if (fill) shape.fill.setSolidColor(fill);
           if (args.text) {
             shape.textFrame.textRange.text = String(args.text);
-            styleText(shape, { text_color: textColour, font_size: fitting ?? args.font_size, bold: args.bold, fill });
+            styleText(shape, { text_color: textColour, font_size: fitting ?? args.font_size, bold, fill });
             // In the middle, unless told otherwise: some layouts anchor shape text top-left.
             shape.textFrame.verticalAlignment = "Middle";
-            shape.textFrame.textRange.paragraphFormat.horizontalAlignment = args.align ?? "Center";
-            // A word that does not fit in the shape is broken mid-word in real PowerPoint:
-            // "Measure" in a chevron came out as "Measu/re" (live, 2026-12-01).
-            fitTextInside(shape);
+            shape.textFrame.textRange.paragraphFormat.horizontalAlignment = align ?? "Center";
           }
           styleOutline(shape, outline);
+        }
+        if (args.send_to_back && typeof shape.setZOrder !== "function") {
+          shape.delete();
+          throw new HostError(CODES.UNSUPPORTED, "this PowerPoint cannot send a shape behind others (Shape.setZOrder); put the text inside the shape instead of behind it");
         }
         // Behind everything else on the slide: a banner behind a title, a slide-wide background.
         if (args.send_to_back) shape.setZOrder("SendToBack");
         shape.load("name");
         await ctx.sync();
+        // A word that does not fit in the shape is broken mid-word in real PowerPoint:
+        // "Measure" in a chevron came out as "Measu/re" (live, 2026-12-01).
+        if (kind !== "line" && args.text) await fitTextInside(ctx, shape);
         // What it was drawn on top of: a shape sent to the back is on top of nothing.
-        const report = args.send_to_back ? null : await coverReport(ctx, slide, shape.name, targetIndex(args));
+        const report = args.send_to_back ? null : await coverReport(ctx, slide, shape.name, slideIdx);
         // …and whether the text in it can be read against what it sits on.
-        const warning = args.text ? await lowContrast(ctx, slide, shape.name, await textColourOf(ctx, shape)) : undefined;
-        return { slide: targetIndex(args), shape: shape.name, kind, ...box, ...(fitting ? { font_size: fitting } : {}), ...(args.send_to_back ? { order: "behind everything else on the slide" } : {}), ...(report ?? {}), ...(warning ?? {}) };
+        const warning = kind !== "line" && args.text ? await lowContrast(ctx, slide, shape.name, await textColourOf(ctx, shape)) : undefined;
+        return { slide: slideIdx, shape: shape.name, kind, ...box, ...(fitting ? { font_size: fitting } : {}), ...(args.send_to_back ? { order: "behind everything else on the slide" } : {}), ...(report ?? {}), ...(warning ?? {}) };
       });
     },
 
@@ -978,12 +1073,13 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         throw new HostError(CODES.INVALID, `${args.order} is not a stacking order; use one of ${Object.keys(steps).join(", ")}`);
       }
       return run(async (ctx) => {
-        const slide = await shapesOf(ctx, args.slide);
+        const slideIdx = targetIndex(args);
+        const slide = await shapesOf(ctx, slideIdx);
         const items = await shapesOn(ctx, slide);
         const before = items.findIndex((s) => s.name === args.shape);
         if (before < 0) {
           const names = items.map((s) => s.name).join(", ");
-          throw new HostError(CODES.INVALID, `slide ${(targetIndex(args) ?? 0) + 1} has no shape “${args.shape}” (it has: ${names})`);
+          throw new HostError(CODES.INVALID, `slide ${(slideIdx ?? 0) + 1} has no shape “${args.shape}” (it has: ${names})`);
         }
         const shape = items[before];
         if (typeof shape.setZOrder !== "function") {
@@ -1001,7 +1097,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         await ctx.sync();
         // Where it ended up, read back: an index from 0 at the back of the slide.
         const after = (await shapesOn(ctx, slide)).findIndex((s) => s.name === args.shape);
-        return { slide: targetIndex(args), shape: args.shape, order: args.at !== undefined ? "restored" : args.order, before, after };
+        return { slide: slideIdx, shape: args.shape, order: args.at !== undefined ? "restored" : args.order, before, after };
       });
     },
 
@@ -1026,12 +1122,14 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         }
       }
       return run(async (ctx) => {
-        const slide = await shapesOf(ctx, args.slide);
+        const slideIdx = targetIndex(args);
+        const size = await slideSizeOf(ctx);
+        const slide = await shapesOf(ctx, slideIdx);
         const items = await shapesOn(ctx, slide);
         const shape = items.find((s) => s.name === args.shape);
         if (!shape) {
           const names = items.map((s) => s.name).join(", ");
-          throw new HostError(CODES.INVALID, `slide ${(targetIndex(args) ?? 0) + 1} has no shape “${args.shape}” (it has: ${names})`);
+          throw new HostError(CODES.INVALID, `slide ${(slideIdx ?? 0) + 1} has no shape “${args.shape}” (it has: ${names})`);
         }
         const before = rectOf(shape);
         if (!before) {
@@ -1039,14 +1137,14 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         }
         const after = { ...before };
         for (const key of wanted) after[key] = Number(args[key]);
-        if (after.left >= SLIDE.width || after.top >= SLIDE.height) {
-          throw new HostError(CODES.BOUNDS, `that would put “${args.shape}” off the slide: a slide is ${SLIDE.width} by ${SLIDE.height} points, and its top-left corner is left 0, top 0`);
+        if (after.left >= size.width || after.top >= size.height) {
+          throw new HostError(CODES.BOUNDS, `that would put “${args.shape}” off the slide: a slide is ${size.width} by ${size.height} points, and its top-left corner is left 0, top 0`);
         }
         for (const key of wanted) shape[key] = after[key];
         await ctx.sync();
         // Where it is now, read back: the move is reported as it happened, not as asked.
         const now = rectOf((await shapesOn(ctx, slide)).find((s) => s.name === args.shape)) ?? after;
-        return { slide: targetIndex(args), shape: args.shape, before, after: now, anchor: pptAnchor(args.slide, args.shape) };
+        return { slide: slideIdx, shape: args.shape, before, after: now, anchor: pptAnchor(slideIdx, args.shape) };
       });
     },
 
@@ -1059,15 +1157,18 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       const base64 = String(args.base64).replace(/^data:[^;]+;base64,/, "");
       const doc = office?.context?.document;
       return run(async (ctx) => {
+        const slideIdx = targetIndex(args);
         const slides = ctx.presentation.slides;
         slides.load("items/id");
         await ctx.sync();
-        const slide = slides.items[targetIndex(args)];
-        if (!slide) throw new HostError(CODES.BOUNDS, `there is no slide ${(targetIndex(args) ?? 0) + 1}`);
+        const slide = slides.items[slideIdx];
+        if (!slide) throw new HostError(CODES.BOUNDS, `there is no slide ${(slideIdx ?? 0) + 1}`);
         if (typeof doc?.setSelectedDataAsync !== "function" || typeof ctx.presentation.setSelectedSlides !== "function") {
           throw new HostError(CODES.UNSUPPORTED, "this version of PowerPoint cannot insert a picture from an add-in (it needs PowerPointApi 1.5)");
         }
-        const before = (await shapesOn(ctx, slide)).length;
+        const beforeItems = await shapesOn(ctx, slide);
+        const beforeCount = beforeItems.length;
+        const beforeNames = new Set(beforeItems.map((s) => s.name));
         ctx.presentation.setSelectedSlides([slide.id]);
         await ctx.sync();
         const options = { coercionType: "image" };
@@ -1076,16 +1177,28 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         if (args.width !== undefined) options.imageWidth = args.width;
         if (args.height !== undefined) options.imageHeight = args.height;
         await new Promise((resolve, reject) => {
+          let done = false;
+          const finish = (fn, arg) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            fn(arg);
+          };
+          const timer = setTimeout(
+            () => finish(reject, new HostError(CODES.UNSUPPORTED, "PowerPoint timed out while inserting the image")),
+            imageTimeoutMs,
+          );
           doc.setSelectedDataAsync(base64, options, (result) => {
-            if (result?.status === "succeeded") resolve();
-            else reject(new HostError(CODES.INVALID, `PowerPoint did not accept the image: ${result?.error?.message ?? "unknown error"}`));
+            if (result?.status === "succeeded") finish(resolve);
+            else finish(reject, new HostError(CODES.INVALID, `PowerPoint did not accept the image: ${result?.error?.message ?? "unknown error"}`));
           });
         });
         // The picture is the shape that was not there before it was inserted.
         const after = await shapesOn(ctx, slide);
-        const name = after.length > before ? after[after.length - 1].name : null;
-        const report = name ? await coverReport(ctx, slide, name, targetIndex(args)) : null;
-        return { slide: targetIndex(args), bytes: base64.length, ...(report ?? {}) };
+        const added = after.find((s) => !beforeNames.has(s.name)) ?? (after.length > beforeCount ? after[after.length - 1] : null);
+        const name = added?.name ?? null;
+        const report = name ? await coverReport(ctx, slide, name, slideIdx) : null;
+        return { slide: slideIdx, bytes: base64.length, ...(name ? { shape: name } : {}), ...(report ?? {}) };
       });
     },
 
@@ -1129,10 +1242,68 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
     },
 
     async "ppt.replace_text_everywhere"(args = {}) {
+      // Lossless Undo path: restore exact pre-edit text recorded in result.before.
+      if (Array.isArray(args._restore)) {
+        return run(async (ctx) => {
+          const slides = ctx.presentation.slides;
+          slides.load("items/id");
+          await ctx.sync();
+          let restored = 0;
+          const bySlide = new Map();
+          for (const entry of args._restore) {
+            if (!bySlide.has(entry.slide)) bySlide.set(entry.slide, []);
+            bySlide.get(entry.slide).push(entry);
+          }
+          for (const [slideIdx, entries] of bySlide) {
+            const slide = slides.items[slideIdx];
+            if (!slide) continue;
+            const items = await namedShapes(ctx, slide);
+            const tableUpdates = new Map();
+            for (const entry of entries) {
+              const shape = items.find((s) => s.name === entry.shape);
+              if (!shape) continue;
+              if (entry.row !== undefined && entry.col !== undefined) {
+                if (typeof shape.getTable !== "function") continue;
+                const table = shape.getTable();
+                if (typeof table.getCellOrNullObject === "function") {
+                  const cell = table.getCellOrNullObject(entry.row, entry.col);
+                  cell.load("isNullObject");
+                  await ctx.sync();
+                  if (!cell.isNullObject) {
+                    cell.text = entry.text;
+                    restored += 1;
+                  }
+                } else {
+                  let rows = tableUpdates.get(shape);
+                  if (!rows) {
+                    rows = await tableValuesOf(ctx, shape);
+                    if (!rows) continue;
+                    tableUpdates.set(shape, rows);
+                  }
+                  if (rows[entry.row] && entry.col < rows[entry.row].length) {
+                    rows[entry.row][entry.col] = entry.text;
+                    restored += 1;
+                  }
+                }
+              } else {
+                shape.textFrame.textRange.text = entry.text;
+                restored += 1;
+              }
+            }
+            for (const [shape, rows] of tableUpdates) shape.getTable().values = rows;
+          }
+          await ctx.sync();
+          return { changed: restored, restored: true };
+        });
+      }
       if (typeof args.query !== "string" || !args.query) {
         throw new HostError(CODES.INVALID, "query must be a non-empty string");
       }
       const replacement = args.replace ?? "";
+      const matchCase = asBoolean(args.match_case, "match_case") ?? true;
+      const pattern = matchCase ? null : new RegExp(args.query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+      const matches = (text) => (matchCase ? text.includes(args.query) : (pattern.lastIndex = 0, pattern.test(text)));
+      const swap = (text) => (matchCase ? text.split(args.query).join(replacement) : text.replace(pattern, () => replacement));
       return run(async (ctx) => {
         const slides = ctx.presentation.slides;
         slides.load("items/id");
@@ -1147,9 +1318,9 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           for (const [n, shape] of items.entries()) {
             const text = texts[n];
             if (text !== null) {
-              if (!text.includes(args.query)) continue;
+              if (!matches(text)) continue;
               before.push({ slide: i, shape: shape.name, text });
-              shape.textFrame.textRange.text = text.split(args.query).join(replacement);
+              shape.textFrame.textRange.text = swap(text);
               changed += 1;
               continue;
             }
@@ -1157,19 +1328,29 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
               const rows = await tableValuesOf(ctx, shape);
               if (!rows) continue;
               const table = shape.getTable();
+              const hasCellApi = typeof table.getCellOrNullObject === "function";
+              let tableMutated = false;
               for (let r = 0; r < rows.length; r += 1) {
                 for (let c = 0; c < rows[r].length; c += 1) {
                   const cellText = rows[r][c];
-                  if (!cellText.includes(args.query)) continue;
-                  const cell = table.getCellOrNullObject(r, c);
-                  cell.load("isNullObject");
-                  await ctx.sync();
-                  if (cell.isNullObject) continue;
-                  before.push({ slide: i, shape: shape.name, row: r, col: c, text: cellText });
-                  cell.text = cellText.split(args.query).join(replacement);
+                  if (!matches(cellText)) continue;
+                  const nextText = swap(cellText);
+                  if (hasCellApi) {
+                    const cell = table.getCellOrNullObject(r, c);
+                    cell.load("isNullObject");
+                    await ctx.sync();
+                    if (cell.isNullObject) continue;
+                    before.push({ slide: i, shape: shape.name, row: r, col: c, text: cellText });
+                    cell.text = nextText;
+                  } else {
+                    before.push({ slide: i, shape: shape.name, row: r, col: c, text: cellText });
+                    rows[r][c] = nextText;
+                    tableMutated = true;
+                  }
                   changed += 1;
                 }
               }
+              if (tableMutated) table.values = rows;
             }
           }
         }
@@ -1227,30 +1408,61 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       const color = normaliseColour(args.color, "color");
       if (!color) throw new HostError(CODES.INVALID, "color is required (#RRGGBB)");
       const slideIdx = targetIndex(args);
-      const res = await impl["ppt.add_shape"]({
+      const existing = await run(async (ctx) => {
+        const size = await slideSizeOf(ctx);
+        const slide = await shapesOf(ctx, slideIdx);
+        const items = await shapesOn(ctx, slide);
+        const texts = await textsOf(ctx, items);
+        const found = fullBackdropOf(items, size, texts);
+        if (!found) return { size, updated: null };
+        found.shape.fill.setSolidColor(color);
+        styleOutline(found.shape, "none");
+        if (found.index > 0 && typeof found.shape.setZOrder === "function") found.shape.setZOrder("SendToBack");
+        await ctx.sync();
+        return {
+          size,
+          updated: {
+            slide: slideIdx,
+            shape: found.shape.name,
+            kind: "rectangle",
+            left: 0,
+            top: 0,
+            width: size.width,
+            height: size.height,
+            order: "behind everything else on the slide",
+            replaced_color: found.color,
+          },
+        };
+      });
+      const res = existing.updated ?? await impl["ppt.add_shape"]({
         slide: slideIdx,
         shape: "rectangle",
         left: 0,
         top: 0,
-        width: SLIDE.width,
-        height: SLIDE.height,
+        width: existing.size.width,
+        height: existing.size.height,
         fill: color,
         outline: "none",
         send_to_back: true,
       });
       const readable = readableOn(color);
-      let contrastWarning = null;
-      if (readable === "#FFFFFF") {
-        const textShapes = await run(async (ctx) => {
-          const slide = await shapesOf(ctx, slideIdx);
-          const items = (await shapesOn(ctx, slide)).filter((s) => s.name !== res.shape);
-          const texts = await textsOf(ctx, items);
-          return items.filter((_, i) => String(texts[i] ?? "").trim()).map((s) => s.name);
-        });
-        if (textShapes.length) {
-          contrastWarning = `Dark background ${color} sits behind existing text (${textShapes.slice(0, 6).join(", ")}); set their font color to ${readable} with ppt.format_shape so they stay readable.`;
+      const lowContrastShapes = await run(async (ctx) => {
+        const slide = await shapesOf(ctx, slideIdx);
+        const items = (await shapesOn(ctx, slide)).filter((s) => s.name !== res.shape);
+        const texts = await textsOf(ctx, items);
+        const flagged = [];
+        for (let i = 0; i < items.length; i += 1) {
+          if (!String(texts[i] ?? "").trim()) continue;
+          const fg = await textColourOf(ctx, items[i]);
+          const ratio = fg ? contrastRatio(fg, color) : null;
+          if (ratio !== null ? ratio < MIN_CONTRAST : readable === "#FFFFFF") flagged.push(items[i].name);
         }
-      }
+        return flagged;
+      });
+      const tone = readable === "#FFFFFF" ? "Dark" : "Light";
+      const contrastWarning = lowContrastShapes.length
+        ? `${tone} background ${color} sits behind low-contrast text (${lowContrastShapes.slice(0, 6).join(", ")}); set their font color to ${readable} with ppt.format_shape so they stay readable.`
+        : null;
       return {
         ...res,
         background: color,
@@ -1301,6 +1513,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       }
       const fill = args.fill ? normaliseColour(args.fill, "fill") : null;
       const textColor = args.text_color ? normaliseColour(args.text_color, "text_color") : null;
+      const bold = asBoolean(args.bold, "bold");
       return run(async (ctx) => {
         const slideIdx = targetIndex(args);
         const slide = await shapesOf(ctx, slideIdx);
@@ -1322,10 +1535,10 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           }
           cell.fill.setSolidColor(fill);
         }
-        if (textColor || typeof args.bold === "boolean" || args.font_size !== undefined) {
+        if (textColor || bold !== undefined || args.font_size !== undefined) {
           if (!cell.font) throw new HostError(CODES.UNSUPPORTED, "formatting table cell font requires PowerPointApi 1.9");
           if (textColor) cell.font.color = textColor;
-          if (typeof args.bold === "boolean") cell.font.bold = args.bold;
+          if (bold !== undefined) cell.font.bold = bold;
           if (args.font_size !== undefined) cell.font.size = Number(args.font_size);
         }
         await ctx.sync();
@@ -1340,17 +1553,21 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       if (args.label === undefined || args.label === null || String(args.label).trim() === "") {
         throw new HostError(CODES.INVALID, "label is required for add_callout_card");
       }
+      const size = await getSlideSize();
       const left = Number(args.left);
       const top = Number(args.top);
       const width = Number(args.width ?? 210);
       const height = Number(args.height ?? 110);
-      if (![left, top, width, height].every(Number.isFinite) || left < 0 || top < 0 || width < 80 || height < 88) {
-        throw new HostError(CODES.INVALID, "callout card needs finite left/top >= 0, width >= 80, height >= 88");
+      if (![left, top, width, height].every(Number.isFinite) || left < 0 || top < 0 || width < 80 || height < 88 || left + width > size.width || top + height > size.height) {
+        throw new HostError(CODES.INVALID, `callout card needs finite left/top >= 0, width >= 80, height >= 88, fitting inside the ${size.width}×${size.height} slide`);
       }
       const fill = normaliseColour(args.fill, "fill") ?? "#F8FAFC";
       const accent = normaliseColour(args.accent, "accent") ?? (contrastRatio("#2563EB", fill) >= 3 ? "#2563EB" : readableOn(fill));
       const textColor = normaliseColour(args.text_color, "text_color") ?? readableOn(fill);
       const slideIdx = targetIndex(args);
+      const metricBoxW = Math.max(40, width - 20);
+      const metricText = String(args.metric).trim();
+      const metricSize = Math.max(14, Math.min(28, Math.floor((metricBoxW - 2 * SHAPE_TEXT_INSET) / (GLYPH_EM * metricText.length))));
 
       const card = await impl["ppt.add_shape"]({
         slide: slideIdx,
@@ -1377,10 +1594,10 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         text: String(args.metric),
         left: left + 10,
         top: top + 20,
-        width: Math.max(40, width - 20),
+        width: metricBoxW,
         height: 44,
         color: accent,
-        font_size: 28,
+        font_size: metricSize,
         bold: true,
         align: "Left",
       });
@@ -1389,15 +1606,13 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         text: String(args.label),
         left: left + 10,
         top: top + 64,
-        width: Math.max(40, width - 20),
+        width: metricBoxW,
         height: Math.max(24, height - 72),
         color: textColor,
         font_size: 12,
         align: "Left",
       });
-      const warnings = {};
-      if (card.covers) warnings.covers = card.covers;
-      if (stat.contrast || cap.contrast) warnings.contrast = stat.contrast ?? cap.contrast;
+      const warnings = collectWarnings([card, stat, cap]);
       return { ok: true, slide: slideIdx, shapes: [card.shape, bar.shape, stat.shape, cap.shape].filter(Boolean), ...warnings };
     },
 
@@ -1499,10 +1714,13 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
             if (!text && kind === "table") {
               const rows = await tableValuesOf(ctx, shape);
               if (rows) text = rows.flat().map((c) => c.trim()).filter(Boolean).join(" ");
+            } else if (!text && kind === "group") {
+              const children = await groupTextsOf(ctx, shape);
+              if (children?.length) text = children.map((c) => c.text).join(" ");
             }
             const box = rectOf(shape);
             if (!text) {
-              if (box && (kind === "image" || kind === "table")) {
+              if (box && isVisualMedia(kind)) {
                 textBoxes.push({ name: shape.name, box });
               } else if (box && /content|body|placeholder/i.test(shape.name)) {
                 emptyPlaceholders.push({ name: shape.name, box });
@@ -1511,7 +1729,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
             }
             const wc = text.split(/\s+/).filter(Boolean).length;
             words += wc;
-            if (/^title/i.test(shape.name) || (/^textbox/i.test(shape.name) && box && box.top < 120 && wc <= 15)) hasTitle = true;
+            if (/^title/i.test(shape.name) || (/^text\s*box/i.test(shape.name) && box && box.top < 120 && wc <= 15)) hasTitle = true;
             if (PLACEHOLDER.test(text)) placeholders.push({ slide: i, slide_number: i + 1, shape: shape.name, text: clip(text, 60) });
             if (box) textBoxes.push({ name: shape.name, box });
           }
@@ -1562,6 +1780,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
     async "ppt.read_slide_geometry"(args = {}) {
       return run(async (ctx) => {
         const idx = targetIndex(args);
+        const size = await slideSizeOf(ctx);
         const slide = await shapesOf(ctx, idx);
         const items = await shapesOn(ctx, slide);
         const texts = await textsOf(ctx, items);
@@ -1584,16 +1803,16 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
             ...(text ? { text: clip(text, 100) } : {}),
           });
         }
-        const contentTop = Math.min(SLIDE.height - 120, Math.max(90, titleBottom));
+        const contentTop = Math.min(size.height - 120, Math.max(90, titleBottom));
         return {
           slide: idx,
-          canvas: { width: SLIDE.width, height: SLIDE.height },
+          canvas: { width: size.width, height: size.height },
           shapes,
           suggested_content_box: {
             left: 48,
             top: contentTop,
-            width: SLIDE.width - 96,
-            height: Math.max(80, SLIDE.height - contentTop - 36),
+            width: size.width - 96,
+            height: Math.max(80, size.height - contentTop - 36),
           },
         };
       });
@@ -1604,23 +1823,26 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       if (items.length < 2 || items.length > 4) {
         throw new HostError(CODES.INVALID, "add_card_grid takes 2 to 4 items");
       }
+      const size = await getSlideSize();
       const slideIdx = targetIndex(args);
       const top = Number(args.top ?? 130);
       const height = Number(args.height ?? 320);
-      if (!Number.isFinite(top) || !Number.isFinite(height) || top < 0 || height < 100 || top + height > SLIDE.height) {
-        throw new HostError(CODES.INVALID, "card grid must fit inside the 960×540 slide with height >= 100");
+      if (!Number.isFinite(top) || !Number.isFinite(height) || top < 0 || height < 100 || top + height > size.height) {
+        throw new HostError(CODES.INVALID, `card grid must fit inside the ${size.width}×${size.height} slide with height >= 100`);
       }
       const fill = normaliseColour(args.fill, "fill") ?? "#F8FAFC";
-      const defaultAccent = normaliseColour(args.accent, "accent") ?? "#2563EB";
+      const defaultAccent = normaliseColour(args.accent, "accent") ?? (contrastRatio("#2563EB", fill) >= MIN_CONTRAST ? "#2563EB" : readableOn(fill));
       const bodyColor = readableOn(fill);
       const marginX = 48;
       const gap = 18;
-      const cardW = Math.floor((SLIDE.width - marginX * 2 - gap * (items.length - 1)) / items.length);
+      const cardW = Math.floor((size.width - marginX * 2 - gap * (items.length - 1)) / items.length);
       const created = [];
+      const results = [];
 
       for (let i = 0; i < items.length; i += 1) {
         const it = items[i] ?? {};
         const accent = normaliseColour(it.accent, "accent") ?? defaultAccent;
+        const headingColor = contrastRatio(accent, fill) >= MIN_CONTRAST ? accent : bodyColor;
         const left = marginX + i * (cardW + gap);
         const card = await impl["ppt.add_shape"]({
           slide: slideIdx,
@@ -1649,7 +1871,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           top: top + 26,
           width: cardW - 24,
           height: 44,
-          color: accent,
+          color: headingColor,
           font_size: 16,
           bold: true,
           align: "Left",
@@ -1666,8 +1888,9 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           align: "Left",
         });
         created.push(card.shape, bar.shape, heading.shape, body.shape);
+        results.push(card, heading, body);
       }
-      return { ok: true, slide: slideIdx, cards: items.length, shapes: created.filter(Boolean) };
+      return { ok: true, slide: slideIdx, cards: items.length, shapes: created.filter(Boolean), ...collectWarnings(results) };
     },
 
     async "ppt.add_process_flow"(args = {}) {
@@ -1675,20 +1898,26 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       if (steps.length < 2 || steps.length > 6) {
         throw new HostError(CODES.INVALID, "add_process_flow takes 2 to 6 steps");
       }
+      const size = await getSlideSize();
       const slideIdx = targetIndex(args);
       const top = Number(args.top ?? 170);
       if (!Number.isFinite(top) || top < 40 || top > 360) {
         throw new HostError(CODES.INVALID, "top must be between 40 and 360 points");
       }
+      const backdrop = await slideBackdropColor(slideIdx);
+      const detailColor = backdrop && readableOn(backdrop) === "#FFFFFF" ? "#E2E8F0" : "#334155";
       const PALETTE = ["#2563EB", "#0891B2", "#059669", "#D97706", "#7C3AED", "#DB2777"];
       const colours = Array.isArray(args.colors) && args.colors.length
         ? args.colors.map((c) => normaliseColour(c, "colors") ?? "#2563EB")
         : PALETTE;
       const marginX = 48;
       const gap = 10;
-      const stepW = Math.floor((SLIDE.width - marginX * 2 - gap * (steps.length - 1)) / steps.length);
+      const stepW = Math.floor((size.width - marginX * 2 - gap * (steps.length - 1)) / steps.length);
       const stepH = 72;
+      const capTop = top + stepH + 14;
+      const capHeight = Math.min(110, Math.max(40, size.height - capTop - 12));
       const created = [];
+      const results = [];
 
       for (let i = 0; i < steps.length; i += 1) {
         const st = steps[i] ?? {};
@@ -1707,22 +1936,24 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           bold: true,
         });
         created.push(chev.shape);
+        results.push(chev);
         if (st.detail) {
           const cap = await impl["ppt.add_text_box"]({
             slide: slideIdx,
             text: String(st.detail),
             left,
-            top: top + stepH + 14,
+            top: capTop,
             width: stepW,
-            height: 110,
-            color: "#334155",
+            height: capHeight,
+            color: detailColor,
             font_size: 12,
             align: "Center",
           });
           created.push(cap.shape);
+          results.push(cap);
         }
       }
-      return { ok: true, slide: slideIdx, steps: steps.length, shapes: created.filter(Boolean) };
+      return { ok: true, slide: slideIdx, steps: steps.length, shapes: created.filter(Boolean), ...collectWarnings(results) };
     },
 
     async "ppt.add_timeline"(args = {}) {
@@ -1730,15 +1961,23 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       if (milestones.length < 2 || milestones.length > 6) {
         throw new HostError(CODES.INVALID, "add_timeline takes 2 to 6 milestones");
       }
+      const size = await getSlideSize();
       const slideIdx = targetIndex(args);
       const railY = Number(args.top ?? 250);
       if (!Number.isFinite(railY) || railY < 110 || railY > 380) {
         throw new HostError(CODES.INVALID, "top must be between 110 and 380 points");
       }
+      const backdrop = await slideBackdropColor(slideIdx);
+      const darkSlide = Boolean(backdrop && readableOn(backdrop) === "#FFFFFF");
       const accent = normaliseColour(args.accent, "accent") ?? "#2563EB";
+      const dateColor = backdrop && contrastRatio(accent, backdrop) < MIN_CONTRAST ? readableOn(backdrop) : accent;
+      const titleColor = darkSlide ? "#F8FAFC" : "#0F172A";
+      const detailColor = darkSlide ? "#CBD5E1" : "#475569";
+      const railColor = darkSlide ? "#475569" : "#CBD5E1";
       const marginX = 72;
-      const usableW = SLIDE.width - marginX * 2;
+      const usableW = size.width - marginX * 2;
       const created = [];
+      const results = [];
 
       const rail = await impl["ppt.add_shape"]({
         slide: slideIdx,
@@ -1747,10 +1986,11 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
         top: railY,
         width: usableW,
         height: 4,
-        fill: "#CBD5E1",
+        fill: railColor,
         outline: "none",
       });
       created.push(rail.shape);
+      results.push(rail);
 
       const colW = Math.floor(usableW / milestones.length);
       for (let i = 0; i < milestones.length; i += 1) {
@@ -1764,7 +2004,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           width: 24,
           height: 24,
           fill: accent,
-          outline: "#FFFFFF",
+          outline: backdrop ?? "#FFFFFF",
         });
         const dateBox = await impl["ppt.add_text_box"]({
           slide: slideIdx,
@@ -1773,7 +2013,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           top: railY - 46,
           width: Math.max(60, colW - 8),
           height: 30,
-          color: accent,
+          color: dateColor,
           font_size: 13,
           bold: true,
           align: "Center",
@@ -1785,12 +2025,13 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           top: railY + 22,
           width: Math.max(60, colW - 8),
           height: 36,
-          color: "#0F172A",
+          color: titleColor,
           font_size: 13,
           bold: true,
           align: "Center",
         });
         created.push(node.shape, dateBox.shape, titleBox.shape);
+        results.push(dateBox, titleBox);
         if (m.detail) {
           const detailBox = await impl["ppt.add_text_box"]({
             slide: slideIdx,
@@ -1799,14 +2040,15 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
             top: railY + 58,
             width: Math.max(60, colW - 8),
             height: 80,
-            color: "#475569",
+            color: detailColor,
             font_size: 11,
             align: "Center",
           });
           created.push(detailBox.shape);
+          results.push(detailBox);
         }
       }
-      return { ok: true, slide: slideIdx, milestones: milestones.length, shapes: created.filter(Boolean) };
+      return { ok: true, slide: slideIdx, milestones: milestones.length, shapes: created.filter(Boolean), ...collectWarnings(results) };
     },
 
     async "ppt.match_size"(args = {}) {
@@ -1901,7 +2143,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
           const items = await namedShapes(ctx, slide);
           const texts = await textsOf(ctx, items);
           let titleIdx = items.findIndex((s, n) => /^title/i.test(s.name) && String(texts[n] ?? "").trim());
-          if (titleIdx < 0) titleIdx = items.findIndex((s, n) => /^textbox/i.test(s.name) && String(texts[n] ?? "").trim());
+          if (titleIdx < 0) titleIdx = items.findIndex((s, n) => /^text\s*box/i.test(s.name) && String(texts[n] ?? "").trim());
           const title = titleIdx >= 0 ? String(texts[titleIdx]).trim() : `Slide ${i + 1}`;
           let notes = "";
           if (!notesMissing && slide.notesSlide) {
@@ -1971,6 +2213,90 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
     }
   }
 
+  /** Read text of child shapes inside a PowerPoint Group shape (PowerPointApi 1.8), or null if unavailable. */
+  async function groupTextsOf(ctx, shape) {
+    try {
+      const children = shape?.group?.shapes;
+      if (!children || typeof children.load !== "function") return null;
+      children.load("items/name,items/type");
+      await ctx.sync();
+      const childItems = children.items ?? [];
+      if (!childItems.length) return null;
+      const childTexts = await textsOf(ctx, childItems);
+      const parts = [];
+      for (let i = 0; i < childItems.length; i += 1) {
+        const t = String(childTexts[i] ?? "").trim();
+        if (t) parts.push({ name: childItems[i].name, text: t });
+      }
+      return parts;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Actual slide dimensions in points via presentation.pageSetup, falling back to widescreen 960×540. */
+  async function slideSizeOf(ctx) {
+    try {
+      const setup = ctx.presentation?.pageSetup;
+      if (setup && typeof setup.load === "function") {
+        setup.load("slideWidth,slideHeight");
+        await ctx.sync();
+        const w = Number(setup.slideWidth);
+        const h = Number(setup.slideHeight);
+        if (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) return { width: w, height: h };
+      }
+    } catch { /* older PowerPoint build without pageSetup */ }
+    return SLIDE;
+  }
+
+  const getSlideSize = () => run(slideSizeOf);
+
+  /** Locate an existing textless full-bleed solid backdrop shape on the slide, or null. */
+  function fullBackdropOf(items, size, texts) {
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      if (String(texts[i] ?? "").trim()) continue;
+      const s = items[i];
+      const fill = fillOf(s);
+      if (!fill) continue;
+      const box = rectOf(s);
+      if (!box) continue;
+      if (box.left <= 1 && box.top <= 1 && box.width >= size.width - 2 && box.height >= size.height - 2) {
+        return { shape: s, color: fill, index: i };
+      }
+    }
+    return null;
+  }
+
+  /** Solid colour of the slide's full-bleed backdrop (if any), used by builders to adapt to dark slides. */
+  async function slideBackdropColor(slideIdx) {
+    return run(async (ctx) => {
+      const size = await slideSizeOf(ctx);
+      const slide = await shapesOf(ctx, slideIdx);
+      const items = await shapesOn(ctx, slide);
+      const texts = await textsOf(ctx, items);
+      return fullBackdropOf(items, size, texts)?.color ?? null;
+    }).catch(() => null);
+  }
+
+  /** Merge `covers` and `contrast` warnings from child builder shapes into a single return mixin. */
+  function collectWarnings(results) {
+    const covers = [];
+    const seen = new Set();
+    let contrast = null;
+    for (const r of results) {
+      if (Array.isArray(r?.covers)) {
+        for (const c of r.covers) {
+          if (!seen.has(c.name)) {
+            seen.add(c.name);
+            covers.push(c);
+          }
+        }
+      }
+      if (!contrast && r?.contrast) contrast = r.contrast;
+    }
+    return { ...(covers.length ? { covers } : {}), ...(contrast ? { contrast } : {}) };
+  }
+
   /** A slide's shapes with name and type loaded. */
   async function namedShapes(ctx, slide) {
     slide.shapes.load("items/name,items/type");
@@ -1985,8 +2311,10 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       return "shape";
     }
   };
-  // These have no text frame at all; asking for one fails the whole request.
-  const textless = (shape) => /^(image|table|group|line|unsupported)$/.test(kindOf(shape));
+  // All non-text PowerPoint.ShapeType values: asking for textFrame or fill on these fails batch syncs.
+  const textless = (shape) =>
+    /^(image|table|group|line|unsupported|chart|smartart|diagram|graphic|media|model3d|ole|ink|contentapp)$/.test(kindOf(shape));
+  const isVisualMedia = (kind) => /^(image|table|chart|smartart|diagram|graphic|media)$/.test(kind);
 
   /**
    * The text of each shape, or null for a shape that has none (a picture, a table).
@@ -2036,23 +2364,40 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
   // ───────────────────────────────── what the model cannot see on the slide
 
   /**
-   * A slide's shapes with the geometry and fill a placement question needs, in one batch.
-   * Each of the three batches can fail — an older build, a shape with no fill — and a
-   * failure costs only the feedback; the verb that was asked for is already done.
+   * A slide's shapes with the geometry and fill a placement question needs.
+   * Geometry is loaded across all shapes first; fill is then loaded only on fillable shapes
+   * (skipping tables, images, lines, groups, charts) so a single non-fillable shape on the
+   * slide never drops fill/backdrop metadata for every other shape.
    */
   async function shapesOn(ctx, slide) {
+    let items = null;
     for (const props of [
-      "items/name,items/type,items/left,items/top,items/width,items/height,items/fill/type,items/fill/foregroundColor",
       "items/name,items/type,items/left,items/top,items/width,items/height",
       "items/name,items/type",
     ]) {
       try {
         slide.shapes.load(props);
         await ctx.sync();
-        return slide.shapes.items ?? [];
+        items = slide.shapes.items ?? [];
+        break;
       } catch { /* ask for less: the rest of the answer is still worth having */ }
     }
-    return [];
+    if (!items) return [];
+    const fillable = items.filter((s) => !textless(s));
+    if (fillable.length) {
+      try {
+        for (const s of fillable) s.load?.("fill/type,fill/foregroundColor");
+        await ctx.sync();
+      } catch {
+        for (const s of fillable) {
+          try {
+            s.load?.("fill/type,fill/foregroundColor");
+            await ctx.sync();
+          } catch { /* shape has no readable fill */ }
+        }
+      }
+    }
+    return items;
   }
 
   /** A shape's box in points, or null when it cannot be read. */
@@ -2098,6 +2443,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
    * nothing, because every other shape on the slide — text or not — is in front of it.
    */
   async function coverReport(ctx, slide, shapeName, slideIndex = 0) {
+    const size = await slideSizeOf(ctx);
     const items = await shapesOn(ctx, slide);
     const at = items.findIndex((s) => s.name === shapeName);
     const mine = at > 0 ? rectOf(items[at]) : null;
@@ -2111,7 +2457,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       if (!box) return;
       const text = String(texts[i] ?? "").replace(/\s+/g, " ").trim();
       const kind = text ? null : kindOf(other);
-      const label = text || (kind === "table" || kind === "image" ? `[${kind}]` : "");
+      const label = text || (kind && isVisualMedia(kind) ? `[${kind}]` : "");
       if (!label) return;
       if (coveredFraction(mine, box) < COVERED) return;
       covers.push({ name: other.name, text: clip(label, 40) });
@@ -2121,15 +2467,15 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
     // Below the text it covers, or as low as the slide allows when that would not fit.
     const lowest = Math.max(...bottoms);
     const clear = Math.round(lowest + COVER_GAP);
-    const fits = clear + mine.height <= SLIDE.height;
-    const top = fits ? clear : Math.max(0, Math.round(SLIDE.height - mine.height));
+    const fits = clear + mine.height <= size.height;
+    const top = fits ? clear : Math.max(0, Math.round(size.height - mine.height));
     const where = fits
-      ? `top ${top} sits just below the text it covers and still fits the ${SLIDE.height}-point slide`
-      : `top ${top} is as low as it can go and still fit the ${SLIDE.height}-point slide, so give a smaller height as well`;
+      ? `top ${top} sits just below the text it covers and still fits the ${size.height}-point slide`
+      : `top ${top} is as low as it can go and still fit the ${size.height}-point slide, so give a smaller height as well`;
     return {
       covers,
-      fix: { verb: "ppt.move_shape", args: { slide: slideIndex ?? 0, shape: shapeName, top } },
-      hint: `Move it clear with ppt.move_shape: slide ${(slideIndex ?? 0) + 1} (index ${slideIndex ?? 0}), shape "${shapeName}", ${where} — or send_to_back if it is meant to sit behind the text, or put the text inside the shape.`,
+      fix: { verb: "ppt.move_shape", args: { slide: slideIndex, shape: shapeName, top } },
+      hint: `Move it clear with ppt.move_shape: slide ${slideIndex + 1} (index ${slideIndex}), shape "${shapeName}", ${where} — or send_to_back if it is meant to sit behind the text, or put the text inside the shape.`,
     };
   }
 
@@ -2266,15 +2612,28 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
     }
   }
 
-  /** The undo of an added shape, now that the result names it; undefined for anything else. */
+  /** The undo of an added shape or result-dependent op, now that the result is known; undefined otherwise. */
   function completeInverse(change) {
     if (change.verb === "ppt.add_slide" || change.verb === "ppt.duplicate_slide") {
       const index = change.result?.index;
       return Number.isInteger(index) ? { verb: "ppt.delete_slide", args: { index } } : null;
     }
+    if (change.verb === "ppt.move_slide") {
+      const { from, to } = change.result ?? {};
+      return Number.isInteger(from) && Number.isInteger(to) ? { verb: "ppt.move_slide", args: { from: to, to: from } } : null;
+    }
+    if (change.verb === "ppt.replace_text_everywhere") {
+      const entries = change.result?.before;
+      return Array.isArray(entries) && entries.length
+        ? { verb: "ppt.replace_text_everywhere", args: { _restore: entries } }
+        : null;
+    }
+    if (change.verb === "ppt.set_slide_background" && change.result?.replaced_color) {
+      return { verb: "ppt.set_slide_background", args: { slide: change.result.slide ?? targetIndex(change.args), color: change.result.replaced_color } };
+    }
     if (!ADDS_SHAPE.has(change.verb)) return undefined;
     const shape = change.result?.shape;
-    return shape ? { verb: "ppt.delete_shape", args: { slide: change.result.slide ?? change.args?.slide, shape } } : null;
+    return shape ? { verb: "ppt.delete_shape", args: { slide: change.result.slide ?? targetIndex(change.args), shape } } : null;
   }
 
   async function captureInverse(change) {
@@ -2299,13 +2658,14 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       }).catch(() => null);
     }
     if (verb === "ppt.apply_layout") {
+      const slideIdx = targetIndex(args);
       const before = await run(async (ctx) => {
-        const slide = await slideAt(ctx, targetIndex(args));
+        const slide = await slideAt(ctx, slideIdx);
         slide.layout.load("name");
         await ctx.sync();
         return slide.layout.name;
       }).catch(() => null);
-      return before ? { verb: "ppt.apply_layout", args: { slide: args.slide, layout: before } } : null;
+      return before ? { verb: "ppt.apply_layout", args: { slide: slideIdx, layout: before } } : null;
     }
     if (verb === "ppt.move_slide") {
       return { verb: "ppt.move_slide", args: { from: args.to ?? 0, to: args.from ?? 0 } };
@@ -2313,26 +2673,27 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
     if (verb === "ppt.arrange_shape") {
       // Where the shape sat in the stacking order, from 0 at the back. Undo re-sends it there
       // (`at`), because the reverse of "send to back" depends on what was in front of it.
+      const slideIdx = targetIndex(args);
       const at = await run(async (ctx) => {
-        const slide = await shapesOf(ctx, targetIndex(args));
+        const slide = await shapesOf(ctx, slideIdx);
         return (await shapesOn(ctx, slide)).findIndex((s) => s.name === args.shape);
       }).catch(() => -1);
-      return at < 0 ? null : { verb: "ppt.arrange_shape", args: { slide: args.slide, shape: args.shape, at } };
+      return at < 0 ? null : { verb: "ppt.arrange_shape", args: { slide: slideIdx, shape: args.shape, at } };
     }
     if (verb === "ppt.move_shape") {
       // Where the shape was: the whole box, captured before the move, so undo is the same
       // verb with the old geometry (left, top, width, height) rather than a guess at it.
+      const slideIdx = targetIndex(args);
       return run(async (ctx) => {
-        const slide = await shapesOf(ctx, targetIndex(args));
+        const slide = await shapesOf(ctx, slideIdx);
         const box = rectOf((await shapesOn(ctx, slide)).find((s) => s.name === args.shape));
-        return box ? { verb: "ppt.move_shape", args: { slide: args.slide, shape: args.shape, ...box } } : null;
+        return box ? { verb: "ppt.move_shape", args: { slide: slideIdx, shape: args.shape, ...box } } : null;
       }).catch(() => null);
     }
     if (verb === "ppt.replace_text_everywhere") {
-      if (!args.replace) return null;
-      // Describing the inverse must never change the deck: this used to *run* the
-      // reverse replacement while "capturing", before the user had approved anything.
-      return { verb: "ppt.replace_text_everywhere", args: { query: args.replace, replace: args.query, ...(args.from != null ? { from: args.from } : {}), ...(args.to != null ? { to: args.to } : {}) } };
+      // Exact before-text snapshots are captured during execution (result.before) and
+      // completed in completeInverse so Undo never corrupts colliding text or drops deletions.
+      return { verb: "ppt.replace_text_everywhere", args: { _restore: null } };
     }
     if (verb === "ppt.format_shape") {
       // The formatting as it is now — that is what undo has to put back.
@@ -2353,7 +2714,7 @@ export function createPptAdapter({ PowerPoint = globalThis.PowerPoint, documentU
       }).catch(() => null);
     }
     // The shape's name is PowerPoint's to give: finished from the result (completeInverse).
-    if (ADDS_SHAPE.has(verb)) return { verb: "ppt.delete_shape", args: { slide: args.slide, shape: null } };
+    if (ADDS_SHAPE.has(verb)) return { verb: "ppt.delete_shape", args: { slide: targetIndex(args), shape: null } };
     if (verb === "ppt.add_slide" || verb === "ppt.duplicate_slide") {
       // Where the new slide ends up is only known once it exists — a duplicate lands
       // after its original, and either can be given a position — so the undo is

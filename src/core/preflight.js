@@ -9,6 +9,14 @@
 // This is the decision half. The adapter supplies `facts()`; nothing here touches
 // Office.js.
 
+import { WORD_NON_PARAGRAPH_INDEX_VERBS } from "./citations.js";
+
+const sheetIndex = (sheets, name) => {
+  const target = String(name).toLowerCase();
+  return sheets.findIndex((s) => String(s).toLowerCase() === target);
+};
+const hasSheet = (sheets, name) => sheetIndex(sheets, name) !== -1;
+
 /**
  * @param {{changes: Array, facts: {sheets?: string[], paragraphs?: number, slides?: number}}} opts
  * @returns {{valid: Array, stale: Array<{id, preview, reason}>, reason: string}}
@@ -50,16 +58,24 @@ function advanceVirtual(change, virtual) {
     if (change.verb === "excel.add_sheet" && args.name) virtual.sheets.push(args.name);
     else if (change.verb === "excel.duplicate_sheet" && args.new_name) virtual.sheets.push(args.new_name);
     else if (change.verb === "excel.rename_sheet" && args.sheet && args.new_name) {
-      const idx = virtual.sheets.indexOf(args.sheet);
+      const idx = sheetIndex(virtual.sheets, args.sheet);
       if (idx !== -1) virtual.sheets[idx] = args.new_name;
     } else if (change.verb === "excel.delete_sheet" && args.sheet) {
-      const idx = virtual.sheets.indexOf(args.sheet);
+      const idx = sheetIndex(virtual.sheets, args.sheet);
       if (idx !== -1) virtual.sheets.splice(idx, 1);
     }
   }
   if (typeof virtual.paragraphs === "number") {
     if (change.verb === "word.insert_paragraph" || change.verb === "word.insert_heading" || change.verb === "word.insert_text" || change.verb === "word.insert_ooxml") {
       virtual.paragraphs += 1;
+    } else if (change.verb === "word.append_paragraphs") {
+      virtual.paragraphs += Array.isArray(args.paragraphs) ? args.paragraphs.length : 0;
+    } else if (change.verb === "word.insert_list") {
+      virtual.paragraphs += Array.isArray(args.items) ? args.items.length : 0;
+    } else if (change.verb === "word.insert_table") {
+      virtual.paragraphs += Math.max(1, (Number(args.rows) || 1) * (Number(args.cols) || 1));
+    } else if (change.verb === "word.delete_range" && args.target === "paragraph") {
+      virtual.paragraphs = Math.max(0, virtual.paragraphs - Math.max(1, Number(args.count) || 1));
     }
   }
   if (typeof virtual.slides === "number") {
@@ -76,24 +92,24 @@ function checkChange(change, facts) {
     if (!Array.isArray(facts.sheets) || !facts.sheets.length) return null; // nothing to check against
 
     if (change.verb === "excel.add_sheet") {
-      if (args.name && facts.sheets.includes(args.name)) return `a sheet called “${args.name}” already exists`;
+      if (args.name && hasSheet(facts.sheets, args.name)) return `a sheet called “${args.name}” already exists`;
       return null;
     }
     if (change.verb === "excel.duplicate_sheet") {
-      if (args.sheet && !facts.sheets.includes(args.sheet)) return `sheet “${args.sheet}” is gone`;
-      if (args.new_name && facts.sheets.includes(args.new_name)) return `a sheet called “${args.new_name}” already exists`;
+      if (args.sheet && !hasSheet(facts.sheets, args.sheet)) return `sheet “${args.sheet}” is gone`;
+      if (args.new_name && hasSheet(facts.sheets, args.new_name)) return `a sheet called “${args.new_name}” already exists`;
       return null;
     }
 
     const named = [args.sheet, args.dest_sheet, args.target_sheet].filter((name) => typeof name === "string" && name);
-    const gone = named.find((name) => !facts.sheets.includes(name));
+    const gone = named.find((name) => !hasSheet(facts.sheets, name));
     if (gone) return `sheet “${gone}” is gone`;
     return null;
   }
 
   if (host === "word") {
     if (typeof facts.paragraphs !== "number") return null;
-    if (typeof args.index === "number" && args.index >= facts.paragraphs) {
+    if (typeof args.index === "number" && !WORD_NON_PARAGRAPH_INDEX_VERBS.has(change.verb) && args.index >= facts.paragraphs) {
       return `there is no paragraph ${args.index} any more (${facts.paragraphs} paragraphs)`;
     }
     return null;

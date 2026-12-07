@@ -21,6 +21,6 @@ test/bundle.test.mjs:177  FORBIDDEN: the sibling project's name and prefix, the 
 ## Consequences for anyone editing either file
 
 - Keep the `<picture>` lockup: the licence requires the logo in the work's README.
-- Write the credit as exactly `Robert Currie <rob.currie@ed.ac.uk>`; the test strips that literal string before scanning, so a differently-spaced variant is a failure.
+- Write the credit using the exact author name and email string from `LICENSE`; the test strips that literal string before scanning, so a differently-spaced variant is a failure.
 - A new `.md` at the root is scanned too, so the same forbidden words apply to `ARCHITECTURE.md`.
 - `npm test` is the only check that proves a README edit is safe; run it before committing one.

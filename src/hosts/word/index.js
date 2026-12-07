@@ -41,7 +41,8 @@ const UNAVAILABLE = {
 // coloured heading sends a bare <w:p>…</w:p>, and real Word refuses that with InvalidArgument
 // every time (seen live, 2026-12-01). So a fragment is wrapped in the minimal flat-OPC package
 // Word will read, and the result says that it was; a package is passed through untouched.
-const OOXML_ROOT = /^\s*(?:<\?xml[^>]*\?>\s*)?<([A-Za-z_][\w.-]*(?::[\w.-]+)?)[\s/>]/;
+const OOXML_ROOT = /^\s*(?:(?:<\?[\s\S]*?\?>|<!--[\s\S]*?-->)\s*)*<([A-Za-z_][\w.-]*(?::[\w.-]+)?)[\s/>]/;
+const LEADING_PI = /^\s*(?:<\?[\s\S]*?\?>\s*)+/;
 const NAMESPACES = [
   'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"',
   'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"',
@@ -51,10 +52,15 @@ const NAMESPACES = [
 
 /** A WordprocessingML fragment inside a flat-OPC package: one relationship, one part. */
 export function ooxmlPackage(fragment) {
+  // Strip any leading XML/processing declarations before embedding inside <pkg:xmlData> or <w:body>.
+  const clean = String(fragment ?? "").replace(LEADING_PI, "");
+  // A bare <w:r> or <w:hyperlink> cannot sit directly inside <w:body>; wrap it in a paragraph.
+  const root = OOXML_ROOT.exec(clean)?.[1] ?? "";
+  const bodyContent = root === "w:r" || root === "w:hyperlink" ? `<w:p>${clean}</w:p>` : clean;
   // A whole <w:document> is already the part's content; anything else becomes its body.
-  const document = /^\s*<w:document[\s>]/.test(fragment)
-    ? fragment
-    : `<w:document ${NAMESPACES}><w:body>${fragment}</w:body></w:document>`;
+  const document = /^\s*<w:document[\s>]/.test(clean)
+    ? clean
+    : `<w:document ${NAMESPACES}><w:body>${bodyContent}</w:body></w:document>`;
   return [
     `<pkg:package xmlns:pkg="http://schemas.microsoft.com/office/2006/xmlPackage" ${NAMESPACES}>`,
     '<pkg:part pkg:name="/_rels/.rels" pkg:contentType="application/vnd.openxmlformats-package.relationships+xml">',
@@ -67,21 +73,20 @@ export function ooxmlPackage(fragment) {
   ].join("");
 }
 
-// One XML tag: a name, its attributes (quotes respected) and whether it closes itself.
-const XML_TAG = /<(\/?)([^\s/>]+)([^>]*?)(\/?)>/g;
+// One XML tag (or comment / CDATA / processing instruction to skip): a name, its attributes and self-closing slash.
+const XML_TOKEN = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<(\/?)([^\s/>]+)([^>]*?)(\/?)>/g;
 
 /**
  * The first tag that is left open, or opened and never closed in the right order, as a sentence.
- * Comments and CDATA are skipped: their contents are not tags, and a `<!-- -->` around a fragment
- * would otherwise read as a tag called `!--`.
+ * Comments, CDATA and processing instructions (<?xml ...?>, <?mso-application ...?>) are skipped.
  */
 function unbalancedTag(text) {
-  const bare = text.replace(/<!--[\s\S]*?-->/g, "").replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, "");
   const stack = [];
-  for (const m of bare.matchAll(XML_TAG)) {
+  for (const m of text.matchAll(XML_TOKEN)) {
+    if (!m[2]) continue; // comment, CDATA, or processing instruction
     const closing = m[1] === "/";
     const name = elementName(m[2]);
-    if (m[4] === "/" || /\?$/.test(name)) continue; // self-closing, or a processing instruction
+    if (m[4] === "/") continue; // self-closing
     if (!closing) {
       stack.push(name);
       continue;
@@ -135,7 +140,8 @@ export function explicitParagraphStyles(fragment) {
     styled += 1;
   };
 
-  for (const m of text.matchAll(XML_TAG)) {
+  for (const m of text.matchAll(XML_TOKEN)) {
+    if (!m[2]) continue; // skip XML comments, CDATA and processing instructions
     const closing = m[1] === "/";
     const local = elementName(m[2]);
     const selfClosing = m[4] === "/";
@@ -202,7 +208,10 @@ export function asOoxmlPackage(xml) {
   if (unclosed) throw new HostError(CODES.INVALID, `ooxml must be well-formed XML: ${unclosed}`);
   // A package is the author's own document part: nothing in it is rewritten.
   if (root === "pkg:package") return { xml: text, wrapped: false, paragraphs: 0, styled: 0 };
-  const styled = explicitParagraphStyles(text);
+  // Wrap a bare <w:r> or <w:hyperlink> in <w:p> before styling so it gets Normal style and valid WordprocessingML.
+  const stripped = text.replace(LEADING_PI, "");
+  const bodyFrag = root === "w:r" || root === "w:hyperlink" ? `<w:p>${stripped}</w:p>` : stripped;
+  const styled = explicitParagraphStyles(bodyFrag);
   return { xml: ooxmlPackage(styled.xml), wrapped: true, paragraphs: styled.paragraphs, styled: styled.styled };
 }
 
@@ -284,8 +293,13 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
   }
 
   const paragraphInfo = (p, i) => ({ index: i, text: p.text ?? "", style: p.style ?? "Normal" });
+  /** Strip Word's internal footnote/endnote/field/cell control characters and normalise \r to \n. */
+  const cleanWordText = (value) =>
+    String(value ?? "")
+      .replace(/[\u0001\u0002\u0007]/g, "")
+      .replace(/\r\n?/g, "\n");
   /** Models sometimes emit literal two-character "\\n" escapes inside text; turn them into real newlines unless inside a Windows path. */
-  const unescapeNewlines = (text) => String(text ?? "").replace(/(^|[^\\])\\n(?![A-Za-z0-9_.-]*\\)/g, "$1\n");
+  const unescapeNewlines = (text) => String(text ?? "").replace(/(^|[^:\\])\\n/g, "$1\n");
   const activeTracking = (doc) => (doc?.changeTrackingMode && doc.changeTrackingMode !== "Off" ? doc.changeTrackingMode : null);
 
   const impl = {
@@ -338,13 +352,14 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         all.load("items/text");
         await ctx.sync();
         const text = clip(sel.text ?? "", LIMITS.selectionChars);
-        const firstText = first && !first.isNullObject ? first.text : null;
-        const index = firstText != null ? Math.max(0, all.items.findIndex((p) => p.text === firstText)) : 0;
+        const validPara = first && !first.isNullObject;
+        const firstText = validPara ? first.text : null;
+        const index = validPara ? await resolveParagraphIndex(ctx, first, firstText, all.items) : -1;
         return {
           text,
           style: sel.style ?? "Normal",
-          paragraph: index,
-          anchor: wordAnchor(index, firstText ?? text),
+          paragraph: index >= 0 ? index : null,
+          anchor: index >= 0 ? wordAnchor(index, firstText ?? text) : null,
           truncated: (sel.text ?? "").length > LIMITS.selectionChars,
         };
       });
@@ -388,25 +403,45 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
             return null;
           }
         });
+        const replyCols = comments.items.map((c) => {
+          try {
+            if (!c.replies || typeof c.replies.load !== "function") return null;
+            c.replies.load("items/id,items/content,items/authorName");
+            return c.replies;
+          } catch {
+            return null;
+          }
+        });
         await ctx.sync().catch(() => {});
         const out = [];
-        comments.items.forEach((c, i) => {
-          if (!args.include_resolved && c.resolved) return;
+        for (let i = 0; i < comments.items.length; i += 1) {
+          const c = comments.items[i];
+          if (!args.include_resolved && c.resolved) continue;
           let on = null;
+          let validPara = null;
           try {
             const p = places[i];
-            on = p && !p.isNullObject ? p.text ?? null : null;
+            if (p && !p.isNullObject) {
+              on = p.text ?? null;
+              validPara = p;
+            }
           } catch { /* not loaded */ }
-          const index = on === null ? -1 : all.items.findIndex((p) => p.text === on);
+          const index = validPara ? await resolveParagraphIndex(ctx, validPara, on, all.items) : -1;
+          const replies = (replyCols[i]?.items ?? []).map((r) => ({
+            id: r.id != null ? String(r.id) : null,
+            author: r.authorName ?? "",
+            text: r.content ?? "",
+          }));
           out.push({
             id: String(c.id),
             text: c.content,
             author: c.authorName,
             resolved: Boolean(c.resolved),
-            on: on === null ? null : clip(on, 120),
-            anchor: index === -1 ? null : wordAnchor(index, on),
+            on: on === null ? null : clip(cleanWordText(on), 120),
+            anchor: index === -1 ? null : wordAnchor(index, on ?? ""),
+            replies,
           });
-        });
+        }
         return { comments: out };
       });
     },
@@ -438,8 +473,9 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         // Where it lands, before it lands: at the end that is the document's current length;
         // "in place of the selection" with nothing selected goes in at the cursor, which is
         // not where the model thought it went (seen live, 2026-12-01).
-        const before = await paragraphCount(ctx);
+        const before = await endInsertIndex(ctx);
         const at = replacing ? await selectionParagraph(ctx) : null;
+        let anchorIdx = -1;
         if (replacing) {
           target.insertOoxml(xml, "Replace");
           await ctx.sync();
@@ -454,11 +490,18 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
             anchor.style = "Normal";
           }
           await ctx.sync();
-          anchor.insertOoxml(xml, "Replace");
-          await ctx.sync();
+          anchorIdx = await resolveParagraphIndex(ctx, anchor, null, []);
+          try {
+            anchor.insertOoxml(xml, "Replace");
+            await ctx.sync();
+          } catch (err) {
+            anchor.delete();
+            await ctx.sync().catch(() => {});
+            throw err;
+          }
         }
         const after = await paragraphCount(ctx);
-        const placed = landedAt(replacing ? at.index : Math.min(before, Math.max(0, after - 1)));
+        const placed = landedAt(replacing ? at.index : anchorIdx >= 0 ? anchorIdx : Math.min(before, Math.max(0, after - 1)));
         const notes = [];
         if (wrapped) notes.push("The fragment was wrapped in a flat OPC package: Word's insertOoxml takes a package, not a bare fragment.");
         if (styled) {
@@ -515,10 +558,8 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         const out = [];
         for (const [i, table] of tables.items.entries()) {
           if (args.index !== undefined && args.index !== i) continue;
-          table.load(["rowCount", "values"]);
-          await ctx.sync();
-          const values = table.values ?? [];
-          out.push({ index: i, rows: table.rowCount ?? values.length, cols: values[0]?.length ?? 0, values });
+          const { rows, cols, values, isUniform } = await readTableData(ctx, table);
+          out.push({ index: i, rows, cols, values, ...(isUniform ? {} : { is_uniform: false }) });
         }
         return { tables: out };
       });
@@ -554,8 +595,8 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         return {
           fields: fields.items.slice(0, 100).map((f, index) => ({
             index,
-            code: f.code,
-            result: String((typeof f.result === "string" ? f.result : f.result?.text) ?? "").slice(0, 200),
+            code: cleanWordText(f.code).trim(),
+            result: cleanWordText(typeof f.result === "string" ? f.result : f.result?.text).slice(0, 200),
           })),
         };
       });
@@ -610,12 +651,15 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         // At the start or end of the document the text is a paragraph of its own; text
         // run straight into the first heading ("DRAFTQuarterly review") is never meant.
         const whole = where === "start" || where === "end";
-        const before = await paragraphCount(ctx);
+        const before = await endInsertIndex(ctx);
         const at = whole ? null : await selectionParagraph(ctx);
         const range = whole ? ctx.document.body.insertParagraph(text, location) : ctx.document.getSelection().insertText(text, location);
         if (args.style) range.style = args.style;
         await ctx.sync();
-        const index = whole ? (where === "start" ? 0 : before) : Math.max(0, (at?.index ?? 0) + (where === "after_selection" ? 1 : 0));
+        const resolved = where === "end" ? await resolveParagraphIndex(ctx, range, null, []) : -1;
+        const index = whole
+          ? (where === "start" ? 0 : resolved >= 0 ? resolved : before)
+          : Math.max(0, (at?.index ?? 0) + (where === "after_selection" ? 1 : 0));
         return { inserted: clip(text, 80), location: where, as: whole ? "paragraph" : "text", ...landedAt(index) };
       });
     },
@@ -624,14 +668,17 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       const items = (args.paragraphs ?? []).map(unescapeNewlines);
       return run(async (ctx) => {
         const body = ctx.document.body;
-        const before = await paragraphCount(ctx);
-        let last = null;
+        const before = await endInsertIndex(ctx);
+        let first = null;
         for (const text of items) {
-          last = body.insertParagraph(text, "End");
-          if (args.style) last.style = args.style;
+          const made = body.insertParagraph(text, "End");
+          if (args.style) made.style = args.style;
+          if (!first) first = made;
         }
         await ctx.sync();
-        return { appended: items.length, style: args.style ?? null, ...(items.length ? landedAt(before) : {}) };
+        const resolved = first ? await resolveParagraphIndex(ctx, first, null, []) : -1;
+        const landed = resolved >= 0 ? resolved : before;
+        return { appended: items.length, style: args.style ?? null, ...(items.length ? landedAt(landed) : {}) };
       });
     },
 
@@ -685,17 +732,46 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     },
 
     async "word.search_replace"(args = {}) {
+      const query = String(args.query ?? "");
+      if (!query) throw new HostError(CODES.INVALID, "search_replace needs a non-empty query");
+      const all = asBoolean(args.all, "all") ?? false;
+      const replacement = unescapeNewlines(args.replace);
       return run(async (ctx) => {
         const body = ctx.document.body;
-        const results = body.search(args.query, { matchCase: false, matchWholeWord: false });
-        results.load("items/text");
+        const canNativeSearch = query.length <= 255 && !/[\r\n]/.test(query);
+        if (canNativeSearch) {
+          try {
+            const results = body.search(query, { matchCase: false, matchWholeWord: false });
+            results.load("items/text");
+            await ctx.sync();
+            const matches = results.items;
+            if (!matches.length) return { replaced: 0, query };
+            const targets = all ? matches : [matches[0]];
+            // Replace back-to-front so earlier edits do not shift later match ranges.
+            for (let i = targets.length - 1; i >= 0; i -= 1) targets[i].insertText(replacement, "Replace");
+            await ctx.sync();
+            return { replaced: targets.length, query, replacement };
+          } catch (err) {
+            if (!/SearchStringInvalidOrTooLong|InvalidArgument/i.test(String(err?.code ?? err?.message ?? err))) throw err;
+          }
+        }
+        // Paragraph-level fallback for >255-char, multiline, or Word special-char queries.
+        const paragraphs = body.paragraphs;
+        paragraphs.load("items/text,items/style");
         await ctx.sync();
-        const matches = results.items;
-        if (!matches.length) return { replaced: 0, query: args.query };
-        const targets = args.all ? matches : [matches[0]];
-        for (const r of targets) r.insertText(args.replace ?? "", "Replace");
-        await ctx.sync();
-        return { replaced: targets.length, query: args.query, replacement: args.replace };
+        let replaced = 0;
+        for (const p of paragraphs.items) {
+          const text = String(p.text ?? "");
+          const res = replaceLiteralCI(text, query, replacement, all);
+          if (!res.count) continue;
+          const style = p.style;
+          const range = p.insertText(res.text, "Replace");
+          if (style) range.style = style;
+          replaced += res.count;
+          if (!all) break;
+        }
+        if (replaced) await ctx.sync();
+        return replaced ? { replaced, query, replacement } : { replaced: 0, query };
       });
     },
 
@@ -770,19 +846,51 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     },
 
     async "word.insert_table"(args = {}) {
-      const rows = Number(args.rows ?? (Array.isArray(args.cells) ? args.cells.length : 1));
-      const cols = Number(args.cols ?? (Array.isArray(args.cells) && Array.isArray(args.cells[0]) ? args.cells[0].length : 1));
+      const rawCells = args.cells;
+      if (rawCells !== undefined && !Array.isArray(rawCells)) {
+        throw new HostError(CODES.INVALID, "cells must be a 2D array of rows");
+      }
+      const inferredCols = Array.isArray(rawCells)
+        ? Math.max(1, ...rawCells.map((r) => (Array.isArray(r) ? r.length : 0)))
+        : 1;
+      const rows = Number(args.rows ?? (Array.isArray(rawCells) ? rawCells.length : 1));
+      const cols = Number(args.cols ?? inferredCols);
       if (!Number.isInteger(rows) || rows < 1 || rows > 100) {
         throw new HostError(CODES.INVALID, `rows must be an integer between 1 and 100, and “${clip(args.rows, 20)}” is not`);
       }
       if (!Number.isInteger(cols) || cols < 1 || cols > 20) {
         throw new HostError(CODES.INVALID, `cols must be an integer between 1 and 20, and “${clip(args.cols, 20)}” is not`);
       }
+      let values;
+      if (Array.isArray(rawCells)) {
+        if (rawCells.length > rows) {
+          throw new HostError(CODES.INVALID, `cells has ${rawCells.length} rows, which exceeds rows=${rows}`);
+        }
+        values = Array.from({ length: rows }, (_, r) => {
+          const row = rawCells[r];
+          if (row !== undefined && !Array.isArray(row)) {
+            throw new HostError(CODES.INVALID, `cells[${r}] must be an array of cell values`);
+          }
+          if (row && row.length > cols) {
+            throw new HostError(CODES.INVALID, `cells[${r}] has ${row.length} columns, which exceeds cols=${cols}`);
+          }
+          return Array.from({ length: cols }, (_, c) => {
+            const cell = row?.[c];
+            return cell === undefined || cell === null ? "" : String(cell);
+          });
+        });
+      } else {
+        values = Array.from({ length: rows }, () => Array(cols).fill(""));
+      }
       const loc = args.location ?? "end";
       return run(async (ctx) => {
-        const values = args.cells ?? Array.from({ length: rows }, () => Array(cols).fill(""));
+        const existingTables = ctx.document.body.tables;
+        existingTables.load("items");
+        await ctx.sync();
+        const beforeTables = existingTables.items.length;
         let table;
         let landed;
+        let tableIndex;
         if (loc === "before_paragraph" || loc === "after_paragraph") {
           const paragraphs = ctx.document.body.paragraphs;
           paragraphs.load("items");
@@ -790,18 +898,28 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
           const idx = args.index ?? 0;
           const anchor = paragraphs.items[idx];
           if (!anchor) throw new HostError(CODES.BOUNDS, `there is no paragraph ${idx}`);
+          tableIndex = await tablesBeforeParagraph(ctx, anchor, beforeTables);
           table = anchor.insertTable(rows, cols, loc === "before_paragraph" ? "Before" : "After", values);
           landed = loc === "before_paragraph" ? idx : idx + 1;
         } else {
-          const before = await paragraphCount(ctx);
+          const before = await endInsertIndex(ctx);
           table = ctx.document.body.insertTable(rows, cols, loc === "start" ? "Start" : "End", values);
           landed = loc === "start" ? 0 : before;
+          tableIndex = loc === "start" ? 0 : beforeTables;
+        }
+        // Prevent newly inserted tables from inheriting a preceding Heading style into every cell;
+        // reset paragraph style before applying any requested Word table style.
+        if (typeof table?.getRange === "function") {
+          const tblRange = table.getRange("Whole");
+          try {
+            tblRange.styleBuiltIn = "Normal";
+          } catch {
+            tblRange.style = "Normal";
+          }
         }
         if (args.style) table.style = args.style;
-        // Prevent newly inserted tables from inheriting a preceding Heading style into every cell.
-        if (typeof table?.getRange === "function") table.getRange("Whole").style = "Normal";
         await ctx.sync();
-        return { rows, cols, style: args.style ?? null, ...landedAt(landed) };
+        return { index: tableIndex, rows, cols, style: args.style ?? null, ...landedAt(landed) };
       });
     },
 
@@ -820,7 +938,7 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
             comment_id: String(comment.id),
             text: clip(args.text, 80),
             paragraph: args.index,
-            on_text: clip(target.text, 80),
+            on_text: clip(cleanWordText(target.text), 80),
             anchor: wordAnchor(args.index, target.text),
           };
         }
@@ -829,7 +947,7 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         const comment = sel.insertComment(args.text ?? "");
         comment.load("id");
         await ctx.sync();
-        return { comment_id: String(comment.id), text: clip(args.text, 80), on_text: clip(sel.text, 80) };
+        return { comment_id: String(comment.id), text: clip(args.text, 80), on_text: clip(cleanWordText(sel.text), 80) };
       });
     },
 
@@ -899,9 +1017,10 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       const textColor = hexColour(args.text_color, "text_color");
       const formatting = fill !== undefined || textColor !== undefined || args.bold !== undefined;
       return run(async (ctx) => {
-        const { table, rows, cols } = await tableAt(ctx, args.table);
-        if (!(args.row >= 0 && args.row < rows) || !(args.col >= 0 && args.col < cols)) {
-          throw new HostError(CODES.BOUNDS, `table ${args.table + 1} has ${rows} rows and ${cols} columns; there is no row ${args.row + 1}, column ${args.col + 1}`);
+        const { table, rows, cols, rowLengths } = await tableAt(ctx, args.table);
+        const rowCols = rowLengths[args.row] ?? cols;
+        if (!(args.row >= 0 && args.row < rows) || !(args.col >= 0 && args.col < rowCols)) {
+          throw new HostError(CODES.BOUNDS, `table ${args.table + 1} row ${args.row + 1} has ${rowCols} column(s) across ${rows} row(s); there is no row ${args.row + 1}, column ${args.col + 1}`);
         }
         const cell = table.getCell(args.row, args.col);
         cell.load("value,shadingColor");
@@ -912,10 +1031,20 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         // Two cell colours, not a whole table rebuilt to recolour them (seen live, 2026-12-01).
         const bold = asBoolean(args.bold, "bold");
         cell.value = String(args.text ?? "");
-        if (fill !== undefined) cell.shadingColor = fill;
+        if (fill !== undefined && !clearFill) cell.shadingColor = fill;
         if (textColor !== undefined) cell.body.font.color = textColor;
         if (bold !== undefined) cell.body.font.bold = bold;
         await ctx.sync();
+        if (clearFill) {
+          // Some Mac Word builds reject shadingColor = "" with InvalidArgument; fall back to white.
+          try {
+            cell.shadingColor = "";
+            await ctx.sync();
+          } catch {
+            cell.shadingColor = "#FFFFFF";
+            await ctx.sync();
+          }
+        }
         return {
           table: args.table,
           row: args.row,
@@ -968,7 +1097,7 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         const body = ctx.document.body;
         // Where the first item will be, read before it is written: an index the model can
         // quote back, instead of having to read the document to find its own list.
-        const before = await paragraphCount(ctx);
+        const before = await endInsertIndex(ctx);
         const at = where === "after_selection" ? await selectionParagraph(ctx) : null;
         // The first item where asked, each next one after the one before: the order holds
         // wherever the list goes.
@@ -1000,7 +1129,9 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
           await ctx.sync().catch(() => {});
           throw err;
         }
-        return { items: items.length, style: numbered ? "number" : "bullet", location: where, ...landedAt(where === "start" ? 0 : where === "end" ? before : Math.max(0, (at?.index ?? 0) + 1)) };
+        const resolved = where === "end" ? await resolveParagraphIndex(ctx, first, null, []) : -1;
+        const landed = where === "start" ? 0 : where === "end" ? (resolved >= 0 ? resolved : before) : Math.max(0, (at?.index ?? 0) + 1);
+        return { items: items.length, style: numbered ? "number" : "bullet", location: where, ...landedAt(landed) };
       });
     },
 
@@ -1031,7 +1162,8 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
             ? ctx.document.getSelection().insertInlinePictureFromBase64(base64, "After")
             : ctx.document.body.insertInlinePictureFromBase64(base64, where === "start" ? "Start" : "End");
         if (args.width || args.height) {
-          // One of the two: Word keeps the proportions (lockAspectRatio is on by default).
+          // When both dimensions are given, unlock aspect ratio so height does not overwrite width.
+          if (args.width && args.height) picture.lockAspectRatio = false;
           if (args.width) picture.width = Number(args.width);
           if (args.height) picture.height = Number(args.height);
         }
@@ -1089,12 +1221,18 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     async "word.delete_range"(args = {}) {
       return run(async (ctx) => {
         if (args.target === "paragraph") {
+          if (!Number.isInteger(args.index) || args.index < 0) {
+            throw new HostError(CODES.INVALID, `paragraph index must be a non-negative integer; got ${JSON.stringify(args.index)}`);
+          }
+          const count = args.count === undefined ? 1 : args.count;
+          if (!Number.isInteger(count) || count < 1) {
+            throw new HostError(CODES.INVALID, `count must be a positive integer; got ${JSON.stringify(args.count)}`);
+          }
           const paragraphs = ctx.document.body.paragraphs;
           paragraphs.load("items/text");
           await ctx.sync();
-          const count = Math.max(1, Number(args.count ?? 1));
           const targets = paragraphs.items.slice(args.index, args.index + count);
-          if (!targets.length) throw new HostError(CODES.BOUNDS, `there is no paragraph ${Number(args.index) + 1}; the document has ${paragraphs.items.length}`);
+          if (!targets.length) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index + 1}; the document has ${paragraphs.items.length}`);
           const text = targets[0].text;
           try {
             // Delete from the end backwards so indexes remain valid inside Word.
@@ -1149,7 +1287,11 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     },
 
     async "word.set_track_changes"(args = {}) {
-      const mode = { off: "Off", trackAll: "TrackAll", trackMineOnly: "TrackMineOnly" }[args.mode ?? "off"] ?? "Off";
+      const raw = args.mode === undefined ? "off" : String(args.mode).trim().toLowerCase();
+      const mode = { off: "Off", trackall: "TrackAll", trackmineonly: "TrackMineOnly" }[raw];
+      if (!mode) {
+        throw new HostError(CODES.INVALID, `unknown track changes mode “${args.mode}”; use off, trackAll, or trackMineOnly`);
+      }
       return run(async (ctx) => {
         const doc = ctx.document;
         doc.load("changeTrackingMode");
@@ -1291,7 +1433,7 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         footnotes.load("items/body/text");
         await ctx.sync();
         return {
-          footnotes: footnotes.items.map((fn, i) => ({ index: i, text: String(fn.body?.text ?? "").trim() })),
+          footnotes: footnotes.items.map((fn, i) => ({ index: i, text: cleanWordText(fn.body?.text).trim() })),
         };
       });
     },
@@ -1456,16 +1598,23 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       const doEdit = () =>
         run(async (ctx) => {
           const paragraphs = ctx.document.body.paragraphs;
-          paragraphs.load("items/text");
+          paragraphs.load("items/text,items/style");
           await ctx.sync();
           const p = paragraphs.items[args.index];
           if (!p) throw new HostError(CODES.BOUNDS, `there is no paragraph ${args.index}`);
-          const before = String(p.text ?? "");
+          const rawBefore = String(p.text ?? "");
+          const beforeStyle = p.style;
+          // Preserve Word footnote/endnote (\u0002) and inline object (\u0001) anchors when the
+          // caller supplies clean prose without them, so redlining never deletes footnotes.
+          const hasAnchors = /[\u0001\u0002]/.test(rawBefore) && !/[\u0001\u0002]/.test(nextText);
+          const before = hasAnchors ? rawBefore.replace(/[\u0001\u0002]/g, "") : rawBefore;
           if (before === nextText) {
-            return { index: args.index, changed: false, edits: 0, anchor: wordAnchor(args.index, before) };
+            return { index: args.index, changed: false, edits: 0, anchor: wordAnchor(args.index, rawBefore) };
           }
           const ops = wordDiff(before, nextText);
-          const hunks = [];
+          // Merge adjacent edits separated by <= 24 unchanged chars and split shared context
+          // budgets in half so surgical search ranges are strictly disjoint (never duplicate text).
+          const spans = [];
           for (let i = 0; i < ops.length; i += 1) {
             if (ops[i].op === "same") continue;
             let removed = "";
@@ -1473,14 +1622,36 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
             let j = i;
             while (j < ops.length && ops[j].op !== "same") {
               if (ops[j].op === "del") removed += ops[j].text;
-              else if (ops[j].op === "ins") added += ops[j].text;
+              else added += ops[j].text;
               j += 1;
             }
-            const leftCtx = i > 0 && ops[i - 1].op === "same" ? ops[i - 1].text.slice(-24) : "";
-            const rightCtx = j < ops.length && ops[j].op === "same" ? ops[j].text.slice(0, 24) : "";
-            hunks.push({ find: `${leftCtx}${removed}${rightCtx}`, replace: `${leftCtx}${added}${rightCtx}` });
+            const prev = spans.at(-1);
+            if (prev && i === prev.end + 1 && ops[prev.end].text.length <= 24) {
+              const bridge = ops[prev.end].text;
+              prev.removed += bridge + removed;
+              prev.added += bridge + added;
+              prev.end = j;
+            } else {
+              spans.push({ start: i, end: j, removed, added });
+            }
             i = j - 1;
           }
+          const hunks = spans.map((sp, idx) => {
+            const leftSame = sp.start > 0 ? ops[sp.start - 1].text : "";
+            const rightSame = sp.end < ops.length ? ops[sp.end].text : "";
+            const leftBudget = idx > 0 ? Math.min(12, Math.floor(leftSame.length / 2)) : 16;
+            const rightBudget = idx + 1 < spans.length ? Math.min(12, Math.floor(rightSame.length / 2)) : 16;
+            const leftCtx = leftSame.slice(-leftBudget);
+            const rightCtx = rightSame.slice(0, rightBudget);
+            return {
+              find: `${leftCtx}${sp.removed}${rightCtx}`,
+              replace: `${leftCtx}${sp.added}${rightCtx}`,
+              leftCtx,
+              removed: sp.removed,
+              added: sp.added,
+              rightCtx,
+            };
+          });
           let surgicalApplied = 0;
           let fallbackUsed = false;
           if (hunks.length > 0 && hunks.length <= 12 && hunks.every((hk) => hk.find.length > 0 && hk.find.length <= 240)) {
@@ -1492,8 +1663,34 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
             await ctx.sync();
             const allUnique = searches.every((s) => s.found.items.length === 1);
             if (allUnique) {
-              for (const s of searches) {
-                s.found.items[0].insertText(s.hk.replace, "Replace");
+              // Narrow each context-anchored range to only the changed sub-range when Word supports
+              // Range.search(), so unchanged context characters are never redlined or stripped of formatting.
+              const narrowed = searches.map((s) => {
+                const ctxRange = s.found.items[0];
+                if (typeof ctxRange.search !== "function") return null;
+                const { removed, leftCtx, rightCtx } = s.hk;
+                if (removed.length > 0) {
+                  const sub = ctxRange.search(removed, { matchCase: true });
+                  sub.load("items");
+                  return { mode: "Replace", sub };
+                }
+                if (leftCtx.length > 0) {
+                  const sub = ctxRange.search(leftCtx, { matchCase: true });
+                  sub.load("items");
+                  return { mode: "After", sub };
+                }
+                const sub = ctxRange.search(rightCtx, { matchCase: true });
+                sub.load("items");
+                return { mode: "Before", sub };
+              });
+              if (narrowed.some(Boolean)) await ctx.sync();
+              for (let k = searches.length - 1; k >= 0; k -= 1) {
+                const n = narrowed[k];
+                if (n && n.sub.items.length === 1) {
+                  n.sub.items[0].insertText(searches[k].hk.added, n.mode);
+                } else {
+                  searches[k].found.items[0].insertText(searches[k].hk.replace, "Replace");
+                }
                 surgicalApplied += 1;
               }
               await ctx.sync();
@@ -1504,8 +1701,11 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
             fallbackUsed = true;
           }
           if (fallbackUsed) {
-            p.insertText(nextText, "Replace");
+            const shape = await shapeOf(ctx, p);
+            const range = p.insertText(nextText, "Replace");
+            if (beforeStyle) range.style = beforeStyle;
             await ctx.sync();
+            if (beforeStyle) await restoreShape(ctx, p, { style: beforeStyle, ...shape });
             surgicalApplied = 1;
           }
           return {
@@ -1547,13 +1747,15 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         let range;
         let landed = null;
         let createdPara = false;
+        let createdParaObj = null;
         if (loc === "start" || loc === "end") {
-          const before = await paragraphCount(ctx);
+          const before = await endInsertIndex(ctx);
           const para = ctx.document.body.insertParagraph(args.text !== undefined ? String(args.text) : "", loc === "start" ? "Start" : "End");
           para.style = "Normal";
           range = para.getRange("Whole");
           landed = loc === "start" ? 0 : before;
           createdPara = true;
+          createdParaObj = para;
         } else if (loc === "before_paragraph" || loc === "after_paragraph") {
           const paragraphs = ctx.document.body.paragraphs;
           paragraphs.load("items");
@@ -1584,6 +1786,10 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         if (args.text !== undefined && !createdPara) cc.insertText(String(args.text), "Replace");
         cc.load("id,tag,title");
         await ctx.sync();
+        if (loc === "end" && createdParaObj) {
+          const resolved = await resolveParagraphIndex(ctx, createdParaObj, null, []);
+          if (resolved >= 0) landed = resolved;
+        }
         return { ok: true, id: cc.id, tag: cc.tag, title: cc.title ?? "", ...(landed !== null ? landedAt(landed) : {}) };
       });
     },
@@ -1642,9 +1848,13 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         }
         const out = [];
         let chars = 0;
+        let truncated = false;
         for (let i = start; i <= end; i += 1) {
           const text = String(items[i].text ?? "");
-          if (chars + text.length > LIMITS.chars && out.length > 0) break;
+          if (chars + text.length > LIMITS.chars && out.length > 0) {
+            truncated = true;
+            break;
+          }
           chars += text.length;
           out.push({ index: i, style: items[i].style, text, anchor: wordAnchor(i, text) });
         }
@@ -1653,13 +1863,16 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
           level: baseLevel === 9 ? null : baseLevel,
           start_index: start,
           end_index: end,
+          truncated,
           paragraphs: out,
         };
       });
     },
 
     async "word.add_table_column"(args = {}) {
-      const pos = args.position === "Start" ? "Start" : "End";
+      const rawPos = args.position === undefined ? "end" : String(args.position).trim().toLowerCase();
+      const pos = { start: "Start", end: "End" }[rawPos];
+      if (!pos) throw new HostError(CODES.INVALID, `unknown column position “${args.position}”; use Start or End`);
       return run(async (ctx) => {
         const { table, rows } = await tableAt(ctx, args.table ?? 0);
         if (typeof table.addColumns !== "function") {
@@ -1668,7 +1881,8 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         const vals = Array.isArray(args.values)
           ? Array.from({ length: rows }, (_, i) => [String(args.values[i] ?? "")])
           : undefined;
-        table.addColumns(pos, 1, vals);
+        if (vals) table.addColumns(pos, 1, vals);
+        else table.addColumns(pos, 1);
         await ctx.sync();
         return { ok: true, table: args.table ?? 0, position: pos, rows };
       });
@@ -1681,9 +1895,11 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       }
       const [tr, lc, br, rc] = coords;
       if (br < tr || rc < lc) throw new HostError(CODES.INVALID, "bottom_row >= top_row and right_col >= left_col required");
+      if (tr === br && lc === rc) throw new HostError(CODES.INVALID, "merge_table_cells needs at least two cells (cannot merge a single cell with itself)");
       return run(async (ctx) => {
-        const { table, rows, cols } = await tableAt(ctx, args.table ?? 0);
-        if (br >= rows || rc >= cols) {
+        const { table, rows, cols, rowLengths } = await tableAt(ctx, args.table ?? 0);
+        const maxRow = Math.min(rows, rowLengths.length);
+        if (br >= maxRow || lc >= rowLengths[tr] || rc >= rowLengths[br]) {
           throw new HostError(CODES.BOUNDS, `merge coordinates out of range for ${rows}×${cols} table`);
         }
         if (typeof table.mergeCells !== "function") {
@@ -1756,28 +1972,33 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       return run(async (ctx) => {
         const comments = [];
         try {
-          const cs = ctx.document.body.getComments();
-          cs.load("items/id,items/authorName,items/content,items/resolved,items/creationDate");
-          await ctx.sync();
-          for (const c of cs.items ?? []) {
-            comments.push({
-              id: c.id,
-              author: c.authorName ?? "",
-              text: clip(c.content ?? "", 200),
-              resolved: Boolean(c.resolved),
-              date: c.creationDate ? String(c.creationDate) : null,
-            });
+          const cs = ctx.document.body.getComments
+            ? ctx.document.body.getComments()
+            : ctx.document.getComments?.();
+          if (cs) {
+            cs.load("items/id,items/authorName,items/content,items/resolved,items/creationDate");
+            await ctx.sync();
+            for (const c of cs.items ?? []) {
+              comments.push({
+                id: c.id,
+                author: c.authorName ?? "",
+                text: clip(c.content ?? "", 200),
+                resolved: Boolean(c.resolved),
+                date: c.creationDate ? String(c.creationDate) : null,
+              });
+            }
           }
         } catch { /* host without comments API */ }
 
         const revisions = [];
         try {
           const tc = ctx.document.body.getTrackedChanges();
-          tc.load("items/id,items/author,items/type,items/text,items/date");
+          // Word.TrackedChange (WordApi 1.6) has author, type, text, date — no id property.
+          tc.load("items/author,items/type,items/text,items/date");
           await ctx.sync();
-          for (const ch of tc.items ?? []) {
+          for (const [index, ch] of (tc.items ?? []).entries()) {
             revisions.push({
-              id: ch.id,
+              index,
               author: ch.author ?? "",
               type: ch.type ?? "",
               text: clip(ch.text ?? "", 160),
@@ -1810,9 +2031,58 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
   }
 
   /**
-   * The paragraph the selection starts in, and whether any text was selected. Office.js
-   * gives a range no index, so the body's paragraphs are searched for the first selected one
-   * — by its text, as word.read_selection does.
+   * Where `body.insertParagraph(..., "End")` will land: Word inserts *before* a trailing
+   * empty paragraph mark, so when the last paragraph is empty (`""`) the new paragraph takes
+   * `length - 1` rather than `length` (seen live on Mac Word).
+   */
+  async function endInsertIndex(ctx) {
+    const paragraphs = ctx.document.body.paragraphs;
+    paragraphs.load("items/text");
+    await ctx.sync();
+    const items = paragraphs.items;
+    if (items.length > 0 && items[items.length - 1].text === "") return items.length - 1;
+    return items.length;
+  }
+
+  /**
+   * Resolve a paragraph's exact zero-based index in the body without colliding on blank or
+   * duplicate paragraph text. Uses WordApi 1.1 range expansion from body start when available;
+   * returns -1 if the paragraph is outside the document body (e.g. header/footer/footnote).
+   */
+  async function resolveParagraphIndex(ctx, para, paraText, allItems) {
+    const bodyStart = ctx.document.body.getRange?.("Start");
+    const paraStart = para.getRange?.("Start");
+    if (bodyStart?.expandTo && paraStart) {
+      try {
+        const span = bodyStart.expandTo(paraStart).paragraphs;
+        span.load("items");
+        await ctx.sync();
+        const count = span.items?.length ?? 0;
+        return count > 0 ? count - 1 : -1;
+      } catch {
+        return -1;
+      }
+    }
+    return paraText != null ? allItems.findIndex((p) => p.text === paraText) : -1;
+  }
+
+  /** Count how many tables appear before `anchor` paragraph, for reporting insert_table index. */
+  async function tablesBeforeParagraph(ctx, anchor, fallbackCount) {
+    const bodyStart = ctx.document.body.getRange?.("Start");
+    const paraStart = anchor.getRange?.("Start");
+    if (bodyStart?.expandTo && paraStart) {
+      const span = bodyStart.expandTo(paraStart);
+      if (span?.tables?.load) {
+        span.tables.load("items");
+        await ctx.sync();
+        return span.tables.items?.length ?? fallbackCount;
+      }
+    }
+    return fallbackCount;
+  }
+
+  /**
+   * The paragraph the selection starts in, and whether any text was selected.
    */
   async function selectionParagraph(ctx) {
     const sel = ctx.document.getSelection();
@@ -1822,8 +2092,9 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     const all = ctx.document.body.paragraphs;
     all.load("items/text");
     await ctx.sync();
-    const firstText = first && !first.isNullObject ? first.text : null;
-    const index = firstText != null ? all.items.findIndex((p) => p.text === firstText) : 0;
+    const validPara = first && !first.isNullObject;
+    const firstText = validPara ? first.text : null;
+    const index = validPara ? await resolveParagraphIndex(ctx, first, firstText, all.items) : -1;
     return { index: Math.max(0, index), selected: String(sel.text ?? "").length > 0 };
   }
 
@@ -1850,16 +2121,59 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     return edges.map((e, i) => ({ section: i, header: e.header.text ?? "", footer: e.footer.text ?? "" }));
   }
 
+  /**
+   * Read a table's rows, max column count, per-row cell counts, and text values.
+   * Non-uniform tables (with merged cells) throw on `table.values` in WordApi, so we
+   * transparently fall back to walking `table.rows` -> `row.cells` -> `cell.value`.
+   */
+  async function readTableData(ctx, table) {
+    let values = null;
+    let rowCount;
+    let isUniform = true;
+    try {
+      table.load(["rowCount", "isUniform", "values"]);
+      await ctx.sync();
+      rowCount = table.rowCount;
+      if (table.isUniform === false) {
+        isUniform = false;
+      } else if (Array.isArray(table.values)) {
+        values = table.values.map((r) => (Array.isArray(r) ? r.map((cell) => cleanWordText(cell)) : []));
+      }
+    } catch {
+      isUniform = false;
+    }
+    if (values === null) {
+      const tRows = table.rows;
+      if (tRows && typeof tRows.load === "function") {
+        tRows.load("items");
+        await ctx.sync();
+        const cellCols = (tRows.items ?? []).map((row) => {
+          const cells = row.cells;
+          cells.load("items/value");
+          return cells;
+        });
+        if (cellCols.length) await ctx.sync();
+        values = cellCols.map((c) => (c.items ?? []).map((cell) => cleanWordText(cell.value)));
+      } else {
+        values = [];
+      }
+    }
+    const rowLengths = values.map((r) => r.length);
+    const cols = rowLengths.reduce((m, n) => Math.max(m, n), 0);
+    const rows = rowCount ?? values.length;
+    if (isUniform && rowLengths.some((n) => n !== cols)) isUniform = false;
+    return { rows, cols, values, rowLengths, isUniform };
+  }
+
   /** A table by index, with its size and text; or a refusal that says how many there are. */
-  async function tableAt(ctx, index) {    const tables = ctx.document.body.tables;
+  async function tableAt(ctx, index) {
+    const tables = ctx.document.body.tables;
     tables.load("items");
     await ctx.sync();
     const table = tables.items[index];
     if (!table) throw new HostError(CODES.BOUNDS, `there is no table ${Number(index) + 1}; the document has ${tables.items.length}`);
-    table.load(["rowCount", "values"]);
-    await ctx.sync();
-    const values = table.values ?? [];
-    return { table, rows: table.rowCount ?? values.length, cols: values[0]?.length ?? 0, values };
+    const data = await readTableData(ctx, table);
+    return { table, ...data };
   }
 
   /** A style by name (any case), or a refusal that lists this document's names. */
@@ -1914,7 +2228,8 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
   // setting is always put back: an add-in that leaves track changes on for the rest of
   // a document's life has changed the author's policy without asking.
   let trackEdits = false;
-  const tracksThis = (verb) => trackEdits && TRACKED_EDITS.has(verb);
+  const tracksThis = (verb, args) =>
+    trackEdits && TRACKED_EDITS.has(verb) && !(verb === "word.apply_redline_diff" && args?.track === false);
 
   async function withTracking(fn) {
     const before = await run(async (ctx) => {
@@ -1946,7 +2261,7 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     // Fields and OOXML can make Word fetch a picture, a document or a template from
     // anywhere: refused before anything is written (core/external.js).
     if (VERBS[verb]?.risk !== "read") refuseExternalWrite({ host: "word", verb, args });
-    const tracked = tracksThis(verb);
+    const tracked = tracksThis(verb, args);
     // asHostError: an argument that would not parse is a HostError with a code, not a bare Error.
     const call = async () => {
       try {
@@ -1967,7 +2282,7 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     const { verb, args } = change;
     // A tracked edit is undone in Word — reject the revision — which is better than any
     // inverse we could apply: Word knows exactly what it changed. So there is none here.
-    if (tracksThis(verb)) return null;
+    if (tracksThis(verb, args)) return null;
     if (verb === "word.replace_paragraph") {
       const out = await run(async (ctx) => {
         const paragraphs = ctx.document.body.paragraphs;
@@ -1991,16 +2306,39 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       return out ? { verb: "word.replace_selection", args: { text: out } } : null;
     }
     if (verb === "word.search_replace") {
-      // Replacing A→B is undone by replacing B→A only when B is non-empty, only a single
-      // occurrence is replaced, and at least one occurrence of A actually exists.
-      if (!args.replace || args.all) return null;
-      const hasMatch = await run(async (ctx) => {
-        const results = ctx.document.body.search(args.query, { matchCase: false, matchWholeWord: false });
-        results.load("items/text");
+      // Replacing A→B is undone safely: when B does not already exist in the document we can
+      // reverse-replace B→A; when B already exists (or A > 255 / multiline) we capture the
+      // exact matched paragraph so Undo never corrupts an earlier pre-existing occurrence of B.
+      const all = asBoolean(args.all, "all") ?? false;
+      const query = String(args.query ?? "");
+      const replacement = unescapeNewlines(args.replace);
+      if (!query || !replacement || all) return null;
+      const findParagraphSnapshot = async (ctx) => {
+        const paragraphs = ctx.document.body.paragraphs;
+        if (!paragraphs || typeof paragraphs.load !== "function") return null;
+        paragraphs.load("items/text");
         await ctx.sync();
-        return results.items.length > 0;
-      }).catch(() => false);
-      return hasMatch ? { verb: "word.search_replace", args: { query: args.replace, replace: args.query, all: false } } : null;
+        const lower = query.toLowerCase();
+        const idx = paragraphs.items.findIndex((p) => String(p.text ?? "").toLowerCase().includes(lower));
+        return idx >= 0 ? { verb: "word.replace_paragraph", args: { index: idx, text: paragraphs.items[idx].text, keep_style: true } } : null;
+      };
+      if (query.length > 255 || /[\r\n]/.test(query)) {
+        return run(findParagraphSnapshot).catch(() => null);
+      }
+      return run(async (ctx) => {
+        const results = ctx.document.body.search(query, { matchCase: false, matchWholeWord: false });
+        results.load("items/text");
+        const existing = replacement.length <= 255 && !/[\r\n]/.test(replacement)
+          ? ctx.document.body.search(replacement, { matchCase: false, matchWholeWord: false })
+          : null;
+        if (existing) existing.load("items/text");
+        await ctx.sync();
+        if (!results.items.length) return null;
+        if (existing && !existing.items.length) {
+          return { verb: "word.search_replace", args: { query: replacement, replace: query, all: false } };
+        }
+        return findParagraphSnapshot(ctx);
+      }).catch(() => null);
     }
     if (verb === "word.set_style_format") {
       const HEX = /^#[0-9A-Fa-f]{6}$/;
@@ -2063,8 +2401,9 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       // cell's, colour and weight are the font's, and each is put back separately.
       const wantsFont = args.text_color !== undefined || args.bold !== undefined;
       const was = await run(async (ctx) => {
-        const { table, rows, cols } = await tableAt(ctx, args.table);
-        if (!Number.isInteger(args.row) || !Number.isInteger(args.col) || args.row < 0 || args.col < 0 || args.row >= rows || args.col >= cols) {
+        const { table, rows, cols, rowLengths } = await tableAt(ctx, args.table);
+        const rowCols = rowLengths[args.row] ?? cols;
+        if (!Number.isInteger(args.row) || !Number.isInteger(args.col) || args.row < 0 || args.col < 0 || args.row >= rows || args.col >= rowCols) {
           return null;
         }
         const cell = table.getCell(args.row, args.col);
@@ -2075,7 +2414,7 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
           text: cell.value,
           shading: cell.shadingColor,
           colour: wantsFont ? (cell.body?.font?.color ?? null) : null,
-          bold: wantsFont ? Boolean(cell.body?.font?.bold) : undefined,
+          bold: wantsFont && typeof cell.body?.font?.bold === "boolean" ? cell.body.font.bold : undefined,
         };
       });
       if (!was || was.text === undefined) return null;
@@ -2098,6 +2437,9 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       return values ? { verb: "word.add_table_row", args: { table: args.table, index: args.index, values } } : null;
     }
     if (verb === "word.apply_redline_diff") {
+      // Tracked redlines are undone natively by rejecting the Word revisions, not by
+      // stacking another replace_paragraph on top of active tracked changes.
+      if (args.track !== false) return null;
       const before = await run(async (ctx) => {
         const paragraphs = ctx.document.body.paragraphs;
         paragraphs.load("items/text");
@@ -2132,20 +2474,22 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
       return Object.keys(back).length ? { verb: "word.set_properties", args: back } : null;
     }
     if (verb === "word.append_paragraphs") {
-      const count = (args.paragraphs ?? []).length;
+      const items = (args.paragraphs ?? []).map(unescapeNewlines);
+      const count = items.reduce((n, t) => n + t.split("\n").length, 0);
       if (!count) return null;
-      const before = await run((ctx) => paragraphCount(ctx));
+      const before = await run((ctx) => endInsertIndex(ctx));
       return { verb: "word.delete_range", args: { target: "paragraph", index: before, count } };
     }
     if (verb === "word.insert_text") {
       const where = args.location ?? "end";
       if (where === "after_selection" || where === "before_selection") return null;
+      const count = unescapeNewlines(args.text).split("\n").length;
       const index =
         where === "start" ? 0
         : where === "before_paragraph" ? (args.index ?? 0)
         : where === "after_paragraph" ? (args.index ?? 0) + 1
-        : await run((ctx) => paragraphCount(ctx));
-      return { verb: "word.delete_range", args: { target: "paragraph", index } };
+        : await run((ctx) => endInsertIndex(ctx));
+      return { verb: "word.delete_range", args: { target: "paragraph", index, ...(count > 1 ? { count } : {}) } };
     }
     if (verb === "word.insert_heading") {
       const loc = args.location ?? "end";
@@ -2154,14 +2498,14 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
         loc === "start" ? 0
         : loc === "before_paragraph" ? (args.index ?? 0)
         : loc === "after_paragraph" ? (args.index ?? 0) + 1
-        : await run((ctx) => paragraphCount(ctx));
+        : await run((ctx) => endInsertIndex(ctx));
       return { verb: "word.delete_range", args: { target: "paragraph", index } };
     }
     if (verb === "word.insert_list") {
       const count = (args.items ?? []).map((t) => String(t ?? "")).filter((t) => t.trim()).length;
       const where = args.location ?? "end";
       if (!count || (where !== "start" && where !== "end")) return null;
-      const index = where === "start" ? 0 : await run((ctx) => paragraphCount(ctx));
+      const index = where === "start" ? 0 : await run((ctx) => endInsertIndex(ctx));
       return { verb: "word.delete_range", args: { target: "paragraph", index, count } };
     }
     if (verb === "word.resolve_comment") return { verb: "word.resolve_comment", args: { comment_id: args.comment_id, resolved: args.resolved === false } };
@@ -2181,12 +2525,29 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     return null;
   }
 
+  /** Refine a creation inverse once Word assigns an ID or exact landed paragraph index. */
+  function completeInverse(change) {
+    if (change.verb === "word.insert_comment" && change.result?.comment_id) {
+      return { verb: "word.delete_comment", args: { comment_id: change.result.comment_id } };
+    }
+    if (change.inverse?.verb === "word.delete_range" && Number.isInteger(change.result?.paragraph)) {
+      return { ...change.inverse, args: { ...change.inverse.args, index: change.result.paragraph } };
+    }
+    return undefined;
+  }
+
   /** What is selected, for the chip in the composer. */
   async function selection() {
     try {
       const sel = await impl["word.read_selection"]();
       const words = sel.text.trim() ? sel.text.trim().split(/\s+/).length : 0;
-      return { label: `¶${sel.paragraph}`, paragraph: sel.paragraph, text: clip(sel.text, 80), words, detail: words ? `${words} word${words === 1 ? "" : "s"} selected` : "cursor" };
+      return {
+        label: sel.paragraph !== null ? `¶${sel.paragraph}` : "selection",
+        paragraph: sel.paragraph,
+        text: clip(sel.text, 80),
+        words,
+        detail: words ? `${words} word${words === 1 ? "" : "s"} selected` : "cursor",
+      };
     } catch {
       return null;
     }
@@ -2269,6 +2630,7 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     mentionables,
     execute,
     captureInverse,
+    completeInverse,
     /** Make text edits as tracked changes (and restore the document's own setting after each). */
     setTrackEdits(on) {
       trackEdits = Boolean(on);
@@ -2286,6 +2648,23 @@ export function createWordAdapter({ Word = globalThis.Word, documentUrl = null }
     },
     __impl: impl,
   };
+}
+
+function replaceLiteralCI(text, query, replacement, all) {
+  const lowerText = text.toLowerCase();
+  const lowerQuery = query.toLowerCase();
+  let pos = 0;
+  let out = "";
+  let count = 0;
+  while (true) {
+    const hit = lowerText.indexOf(lowerQuery, pos);
+    if (hit === -1) break;
+    out += text.slice(pos, hit) + replacement;
+    pos = hit + query.length;
+    count += 1;
+    if (!all) break;
+  }
+  return { text: count ? out + text.slice(pos) : text, count };
 }
 
 function docIdFrom(url) {

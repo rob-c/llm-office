@@ -21,6 +21,11 @@
 
 import { HostError, CODES } from "./errors.js";
 
+const WORD_FIELD_VERBS = new Set(["word.insert_ooxml", "word.insert_field", "word.insert_toc"]);
+const WORD_OOXML_VERBS = new Set(["word.insert_ooxml", "word.insert_field", "word.insert_toc", "word.update_headers_footers"]);
+const HYPERLINK_REL = /<Relationship\b[^>]*\bType\s*=\s*["'][^"']*\/hyperlink["'][^>]*\/?>/gi;
+const LEADING_EQUALS = /^\s*=/;
+
 /**
  * Ways a cell, a field or a part can ask for something from the network, and the plain
  * reason each is refused. Order matters only for which sentence a person reads first.
@@ -29,36 +34,42 @@ const RULES = [
   {
     id: "WEBSERVICE",
     hosts: ["excel"],
+    formulaOnly: true,
     pattern: /\bWEBSERVICE\s*\(/i,
     what: "WEBSERVICE asks a website for a value",
   },
   {
     id: "IMAGE",
     hosts: ["excel"],
+    formulaOnly: true,
     pattern: /\bIMAGE\s*\(/i,
     what: "IMAGE fetches a picture from an address",
   },
   {
     id: "RTD",
     hosts: ["excel"],
+    formulaOnly: true,
     pattern: /\bRTD\s*\(/i,
     what: "RTD subscribes to a live data feed from another program or server",
   },
   {
     id: "CUBE",
     hosts: ["excel"],
+    formulaOnly: true,
     pattern: /\bCUBE[A-Z.]*\s*\(/i,
     what: "the CUBE functions read from an external analysis server",
   },
   {
     id: "FILTERXML-web",
     hosts: ["excel"],
+    formulaOnly: true,
     pattern: /\b(?:WEBSERVICE|FILTERXML)\s*\(\s*(?:https?:|"https?:)/i,
     what: "a web address is being read as data",
   },
   {
     id: "DDE",
     hosts: ["word", "powerpoint"],
+    wordVerbs: WORD_FIELD_VERBS,
     pattern: /\bDDE(?:AUTO)?\b/i,
     what: "a DDE field starts another program on this computer",
   },
@@ -77,6 +88,7 @@ const RULES = [
   {
     id: "LINK-field",
     hosts: ["word", "powerpoint"],
+    wordVerbs: WORD_FIELD_VERBS,
     pattern: /\bLINK\s+(?:Excel|Word|PowerPoint|Document|Workbook)\b|\bLINK\s+"[^"]*"/i,
     what: "a LINK field keeps this file tied to another one",
   },
@@ -106,26 +118,36 @@ const RULES = [
   },
   {
     id: "ooxml-external-relationship",
+    wordVerbs: WORD_OOXML_VERBS,
+    stripHyperlinkRels: true,
     pattern: /TargetMode\s*=\s*["']External["']/i,
     what: "an OOXML relationship with TargetMode=\"External\" points at something outside the file",
   },
   {
     id: "ooxml-linked-image",
+    wordVerbs: WORD_OOXML_VERBS,
+    stripHyperlinkRels: true,
     pattern: /<a:blip\b[^>]*\br:link\s*=|<\w*:?imagedata\b[^>]*\bsrc\s*=/i,
     what: "a linked (not embedded) picture loads from outside the file",
   },
   {
     id: "ooxml-remote-target",
+    wordVerbs: WORD_OOXML_VERBS,
+    stripHyperlinkRels: true,
     pattern: /\b(?:src|href|target)\s*=\s*["'](?:https?:|\/\/)/i,
     what: "the part points at a web address instead of carrying its own content",
   },
   {
     id: "ooxml-attached-template",
+    wordVerbs: WORD_OOXML_VERBS,
+    stripHyperlinkRels: true,
     pattern: /<(?:w:)?attachedTemplate\b/i,
     what: "an attached template is fetched when the document is opened",
   },
   {
     id: "ooxml-altchunk",
+    wordVerbs: WORD_OOXML_VERBS,
+    stripHyperlinkRels: true,
     pattern: /<(?:w:)?altChunk\b/i,
     what: "an altChunk part loads content that was not written here",
   },
@@ -151,24 +173,28 @@ const RULES_FOR = {
 };
 
 /** The first thing in this text that would reach the network, or null. */
-export function externalReferenceIn(text, host = "excel") {
+export function externalReferenceIn(text, host = "excel", { verb = null } = {}) {
   const value = String(text ?? "");
   if (!value) return null;
+  let stripped = null;
   for (const rule of RULES_FOR[host] ?? RULES) {
-    if (rule.pattern.test(value)) return { id: rule.id, what: rule.what };
+    if (rule.formulaOnly && !LEADING_EQUALS.test(value)) continue;
+    if (host === "word" && verb && rule.wordVerbs && !rule.wordVerbs.has(verb)) continue;
+    const candidate = rule.stripHyperlinkRels ? (stripped ??= value.replace(HYPERLINK_REL, "")) : value;
+    if (rule.pattern.test(candidate)) return { id: rule.id, what: rule.what };
   }
   return null;
 }
 
 /** Every offending leaf of an argument tree, as {path, value, id, what}. */
-export function externalReferencesIn(args, { host = "excel", path = "args", out = [] } = {}) {
+export function externalReferencesIn(args, { host = "excel", verb = null, path = "args", out = [] } = {}) {
   if (typeof args === "string") {
-    const hit = externalReferenceIn(args, host);
+    const hit = externalReferenceIn(args, host, { verb });
     if (hit) out.push({ path, value: args, ...hit });
   } else if (Array.isArray(args)) {
-    args.forEach((item, index) => externalReferencesIn(item, { host, path: `${path}[${index}]`, out }));
+    args.forEach((item, index) => externalReferencesIn(item, { host, verb, path: `${path}[${index}]`, out }));
   } else if (args && typeof args === "object") {
-    for (const [key, value] of Object.entries(args)) externalReferencesIn(value, { host, path: `${path}.${key}`, out });
+    for (const [key, value] of Object.entries(args)) externalReferencesIn(value, { host, verb, path: `${path}.${key}`, out });
   }
   return out;
 }
@@ -188,7 +214,7 @@ const HOSTS = {
  * instead — because the model reads this sentence too, and "invalid" teaches it nothing.
  */
 export function refusalFor({ host, verb, args } = {}) {
-  const hits = externalReferencesIn(args, { host });
+  const hits = externalReferencesIn(args, { host, verb });
   if (!hits.length) return null;
   const [first] = hits;
   const name = HOSTS[host] ?? "Office";

@@ -206,3 +206,63 @@ test("a stale change keeps its preview and its verb, for the card", () => {
     reason: "sheet “Gone” is gone",
   });
 });
+
+test("Word verbs whose index is not a paragraph index are never flagged against paragraph count", () => {
+  const changes = [
+    change("a", "word.accept_tracked_changes", { index: 5 }),
+    change("b", "word.reject_tracked_changes", { index: 6 }),
+    change("c", "word.add_table_row", { table: 0, index: 8 }),
+    change("d", "word.delete_table_row", { table: 0, index: 9 }),
+  ];
+  const result = preflight({ changes, facts: { paragraphs: 2 } });
+  assert.equal(result.valid.length, 4);
+  assert.equal(result.stale.length, 0);
+});
+
+test("advanceVirtual tracks Word append_paragraphs, insert_list, insert_table, and delete_range", () => {
+  const grew = preflight({
+    changes: [
+      change("a", "word.append_paragraphs", { paragraphs: ["p1", "p2", "p3"] }),
+      change("a2", "word.append_paragraphs", {}),
+      change("b", "word.insert_list", { items: ["i1", "i2"] }),
+      change("b2", "word.insert_list", {}),
+      change("c", "word.insert_table", { rows: 2, cols: 2 }),
+      change("c2", "word.insert_table", {}),
+      change("d", "word.replace_paragraph", { index: 11 }), // 2 + 3 + 2 + 4 + 1 = 12 paragraphs -> ¶11 valid
+    ],
+    facts: { paragraphs: 2 },
+  });
+  assert.equal(grew.valid.length, 7);
+  assert.equal(grew.stale.length, 0);
+
+  const shrunk = preflight({
+    changes: [
+      change("del_sel", "word.delete_range", { target: "selection" }),
+      change("del_one", "word.delete_range", { target: "paragraph", index: 0 }),
+      change("del_two", "word.delete_range", { target: "paragraph", index: 0, count: 2 }),
+      change("oob", "word.replace_paragraph", { index: 2 }), // 5 - 1 - 2 = 2 paragraphs -> ¶2 stale
+    ],
+    facts: { paragraphs: 5 },
+  });
+  assert.equal(shrunk.valid.length, 3);
+  assert.equal(shrunk.stale.length, 1);
+  assert.equal(shrunk.stale[0].id, "oob");
+});
+
+test("Excel sheet existence checks and virtual updates are case-insensitive", () => {
+  const result = preflight({
+    changes: [
+      change("w", "excel.write_range", { sheet: "sheet1", address: "A1" }),
+      change("dup_add", "excel.add_sheet", { name: "SHEET1" }),
+      change("dup_ok", "excel.duplicate_sheet", { sheet: "sheet1", new_name: "Copy" }),
+      change("dup_clash", "excel.duplicate_sheet", { sheet: "sheet1", new_name: "copy" }),
+      change("ren", "excel.rename_sheet", { sheet: "COPY", new_name: "Archive" }),
+      change("w2", "excel.write_range", { sheet: "archive", address: "B2" }),
+      change("del", "excel.delete_sheet", { sheet: "ARCHIVE" }),
+      change("gone", "excel.write_range", { sheet: "Archive", address: "C3" }),
+    ],
+    facts: { sheets: ["Sheet1"] },
+  });
+  assert.deepEqual(result.valid.map((c) => c.id), ["w", "dup_ok", "ren", "w2", "del"]);
+  assert.deepEqual(result.stale.map((c) => c.id), ["dup_add", "dup_clash", "gone"]);
+});

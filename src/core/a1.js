@@ -40,7 +40,13 @@ export function parseRange(text) {
   const raw = String(text).trim();
   const bang = raw.lastIndexOf("!");
   const local = bang === -1 ? raw : raw.slice(bang + 1);
-  const sheet = bang === -1 ? null : raw.slice(0, bang).replace(/^'|'$/g, "");
+  const rawSheet = bang === -1 ? null : raw.slice(0, bang);
+  const sheet =
+    rawSheet == null
+      ? null
+      : rawSheet.startsWith("'") && rawSheet.endsWith("'")
+        ? rawSheet.slice(1, -1).replace(/''/g, "'")
+        : rawSheet;
   const parts = local.split(":");
   if (parts.length > 2) throw new Error(`${text} is not a range`);
 
@@ -141,12 +147,12 @@ export function qualifyFormula(formula, sheet) {
   if (!sheet) return text;
   const prefix = `${quoteSheet(sheet)}!`;
   return text
-    .split(/("(?:[^"]|"")*"|'(?:[^']|'')*'![$A-Za-z0-9:]*)/)
+    .split(/("(?:[^"]|"")*"|'(?:[^']|'')*'![$A-Za-z0-9:]*|\[(?:[^\[\]]|\[[^\[\]]*\])*\])/)
     .map((part, i) => (i % 2 ? part : part.replace(BARE_REF, (m, before, ref) => `${before}${prefix}${ref}`)))
     .join("");
 }
 
-const A1_REF = String.raw`\$?[A-Za-z]{1,3}\$?\d{1,7}(?::\$?[A-Za-z]{1,3}\$?\d{1,7})?`;
+const A1_REF = String.raw`\$?[A-Za-z]{1,3}\$?\d{1,7}(?::\$?[A-Za-z]{1,3}\$?\d{1,7})?|\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3}|\$?\d{1,7}:\$?\d{1,7}`;
 const ANY_REF = new RegExp(String.raw`(?:('(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!)?(${A1_REF})(?![A-Za-z0-9_(.!])`, "g");
 
 /**
@@ -157,8 +163,10 @@ const ANY_REF = new RegExp(String.raw`(?:('(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*
  *     → [{sheet:"Sales", address:"B2:B9"}, {sheet:"Targets", address:"C1"}]
  */
 export function formulaReferences(formula, sheet = null) {
-  // Blank out text in double quotes, keeping the length so positions still line up.
-  const text = String(formula ?? "").replace(/"(?:[^"]|"")*"/g, (m) => `"${" ".repeat(m.length - 2)}"`);
+  // Blank out text in double quotes and bracketed structured table refs, keeping length so positions line up.
+  const text = String(formula ?? "")
+    .replace(/"(?:[^"]|"")*"/g, (m) => `"${" ".repeat(m.length - 2)}"`)
+    .replace(/\[(?:[^\[\]]|\[[^\[\]]*\])*\]/g, (m) => `[${" ".repeat(m.length - 2)}]`);
   const out = [];
   const seen = new Set();
   for (const m of text.matchAll(ANY_REF)) {
@@ -176,64 +184,106 @@ export function formulaReferences(formula, sheet = null) {
 
 // ────────────────────────────────────────────── a formula, or text that starts with "="?
 
-// 10, 2.5, .5, 50%: a number as a formula writes it — no sign (that is an operator) and no
-// thousands separators (those make "1,200" two arguments).
-const LITERAL_NUMBER = /^(?:\d+(?:\.\d+)?|\.\d+)%?$/;
-const CELL_REF = /^\$?[A-Za-z]{1,3}\$?\d{1,7}$/;
+// 10, 2.5, .5, 50%, 1e6, 1.5e-3: a number as a formula writes it — no leading sign (that is an operator)
+// and no thousands separators (those make "1,200" two arguments).
+const LITERAL_NUMBER = /^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?%?$/;
+const SCI_PREFIX = /^\s*(?:\d+(?:\.\d+)?|\.\d+)[eE]$/;
+const CELL_REF = /^\$?[A-Za-z]{1,3}\$?\d{1,7}#?$/;
 // SUM(, AVERAGE(, IFERROR(: a call. What is inside the brackets is Excel's business —
 // "B3:B10", ">1", a quoted string, an array constant — so only the shape is checked.
 const FORMULA_CALL = /^[A-Za-z_][A-Za-z0-9_.]*\(/;
-// 'My Sheet'!B4 and Sales!B4: a reference that names its sheet.
-const SHEET_REF = /^(?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!\$?[A-Za-z]{1,3}\$?\d{1,7}$/;
+// 'My Sheet'!B4 and Sales!B4#: a reference that names its sheet (with optional spill "#").
+const SHEET_REF = /^(?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!\$?[A-Za-z]{1,3}\$?\d{1,7}#?$/;
+const STRING_LITERAL = /^"(?:[^"]|"")*"$/;
+const BOOL_LITERAL = /^(?:TRUE|FALSE)$/i;
+const NAMED_REF = /^[A-Za-z_][A-Za-z0-9_.]*$/;
+// Structured table references: [@Price], [@[Unit Price]], Table1[@Rev], Table1[[#Totals],[Rev]].
+const TABLE_REF = /^(?:[A-Za-z_][A-Za-z0-9_.]*\[(?:[^\[\]]|\[[^\[\]]+\])+\]|\[(?:[@#]|\[)(?:[^\[\]]|\[[^\[\]]+\])*\])$/;
 const OPERATORS = "+-*/^&=<>";
+const TWO_CHAR_OPS = new Set([">=", "<=", "<>"]);
+
+/** Find the closing double quote for a string literal starting at `start`, skipping Excel `""` escapes. */
+function skipString(text, start) {
+  for (let i = start + 1; i < text.length; i++) {
+    if (text[i] === '"') {
+      if (text[i + 1] === '"') i += 1;
+      else return i;
+    }
+  }
+  return -1;
+}
 
 /**
  * Where the bracket opened at `open` closes, or -1. Text between double quotes is skipped.
- * isOperand() refuses a half-written string before this is called, so every quote here has
+ * isExpression() refuses a half-written string before this is called, so every quote here has
  * its pair and the search always finds it.
  */
 function closing(text, open) {
   let depth = 0;
   for (let i = open; i < text.length; i++) {
-    if (text[i] === '"') i = text.indexOf('"', i + 1);
+    if (text[i] === '"') i = skipString(text, i);
     else if (text[i] === "(") depth += 1;
     else if (text[i] === ")" && --depth === 0) return i;
   }
   return -1;
 }
 
-/** One operand: a number, a cell, a call, a quoted string, or a whole bracketed expression. */
-function isOperand(text) {
+/** One operand: a number, cell, sheet ref, string, boolean, table ref, named range (in an expression), call, or bracketed expression. */
+function isOperand(text, { allowBareName = false } = {}) {
   const s = text.trim();
-  if (LITERAL_NUMBER.test(s) || CELL_REF.test(s) || SHEET_REF.test(s) || /^"[^"]*"$/.test(s)) return true;
+  if (
+    LITERAL_NUMBER.test(s) ||
+    CELL_REF.test(s) ||
+    SHEET_REF.test(s) ||
+    STRING_LITERAL.test(s) ||
+    BOOL_LITERAL.test(s) ||
+    TABLE_REF.test(s) ||
+    (allowBareName && NAMED_REF.test(s))
+  ) {
+    return true;
+  }
   const open = s.indexOf("(");
   if (open < 0 || closing(s, open) !== s.length - 1) return false;
   if (FORMULA_CALL.test(s)) return true;
-  return open === 0 && isExpression(s.slice(1, -1));
+  return open === 0 && isExpression(s.slice(1, -1), { allowBareName: true });
 }
 
 /** Operands joined by operators at the top level: "B14-B4", "2*(B3+B4)", 'A1&" of "&B1'. */
-function isExpression(text) {
+function isExpression(text, { allowBareName = false } = {}) {
   let depth = 0;
+  let bracketDepth = 0;
   let from = 0;
+  let hasOp = false;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (ch === '"') {
-      i = text.indexOf('"', i + 1);
+      i = skipString(text, i);
       if (i < 0) return false;
     } else if (ch === "(") depth += 1;
     else if (ch === ")") {
       if (--depth < 0) return false;
-    } else if (!depth && OPERATORS.includes(ch)) {
-      // A sign in front of the first operand is part of it: "=+2", "=-B4".
-      if (!i && (ch === "+" || ch === "-")) from = 1;
-      else if (!isOperand(text.slice(from, i))) return false;
-      else from = i + 1;
+    } else if (ch === "[") bracketDepth += 1;
+    else if (ch === "]") {
+      if (--bracketDepth < 0) return false;
+    } else if (!depth && !bracketDepth && (OPERATORS.includes(ch) || ch === "@")) {
+      const before = text.slice(from, i);
+      if ((ch === "+" || ch === "-") && SCI_PREFIX.test(before)) continue;
+      // A unary sign or implicit intersection "@" at the start or right after an operator: "=+2", "=A1*-1", "=@A1".
+      if (!before.trim() && (ch === "+" || ch === "-" || ch === "@")) {
+        hasOp = true;
+        from = i + 1;
+        continue;
+      }
+      if (ch === "@") return false;
+      if (!isOperand(before, { allowBareName: true })) return false;
+      hasOp = true;
+      if (TWO_CHAR_OPS.has(text.slice(i, i + 2))) i += 1;
+      from = i + 1;
     }
   }
   // Balanced brackets, then the operands: checked in this order so an unclosed bracket is
   // refused by the scan that finds it rather than as a side effect of the count.
-  return isOperand(text.slice(from)) && depth === 0;
+  return isOperand(text.slice(from), { allowBareName: allowBareName || hasOp }) && depth === 0 && bracketDepth === 0;
 }
 
 /**

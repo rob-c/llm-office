@@ -22,6 +22,7 @@ import {
 test("hashText is stable: the same paragraph hashes the same twice", () => {
   assert.equal(hashText("Hello world"), hashText("Hello world"));
   assert.equal(hashText("Hello world"), "594d");
+  assert.equal(hashText(null), hashText(""));
 });
 
 test("hashText is four hex characters, always", () => {
@@ -49,8 +50,12 @@ test("excelAnchor reads as sheet!address", () => {
   assert.equal(excelAnchor("Sheet1", "B2:D20"), "excel:Sheet1!B2:D20");
 });
 
-test("wordAnchor carries the paragraph index and its text hash", () => {
+test("wordAnchor carries the paragraph index and omits the hash when text is absent", () => {
   assert.equal(wordAnchor(14, "Hello world"), "word:¶14#594d");
+  assert.equal(wordAnchor(14), "word:¶14");
+  assert.equal(wordAnchor(14, null), "word:¶14");
+  assert.equal(wordAnchor(14, ""), "word:¶14#811c");
+  assert.deepEqual(parseAnchor(wordAnchor(14)), { kind: "word", index: 14, hash: null });
 });
 
 test("pptAnchor carries the slide and, when there is one, the shape", () => {

@@ -3,11 +3,20 @@
 // Loaded the first time a change is about to be made: a pane that is only being read
 // from never needs it (docs/01 §7.3 — the budget is what it takes to open the pane).
 
-import { parseRange, formatRange, numberToColumn } from "../../core/a1.js";
+import { parseRange, formatRange, formatCell, numberToColumn } from "../../core/a1.js";
 
 /** @param {object} h  the adapter's helpers, as extra.js takes them, plus CREATED */
 export function inverseFor(h) {
-  const { Excel, run, sheetOf, tableOf, pivotOf, describePivot, bareAddress, usedRangeOf, describeTarget, impl, toMatrix, widthOf, CREATED, AGGREGATIONS } = h;
+  const { Excel, run, sheetOf, tableOf, pivotOf, describePivot, bareAddress, usedRangeOf, describeTarget, resolveRef, asLiteral, impl, toMatrix, widthOf, CREATED, AGGREGATIONS } = h;
+
+  const resolveSheet = async (sheet) => {
+    if (sheet) return sheet;
+    return run(async (ctx) => {
+      const ws = sheetOf(ctx);
+      await ctx.sync();
+      return ws.name;
+    });
+  };
 
   /** Before-state for the inverse operation; null when there is none to capture. */
   return async function captureInverse(change) {
@@ -39,7 +48,9 @@ export function inverseFor(h) {
         verb: "excel.format_range",
         args: {
           sheet: before.sheet, address: args.address,
-          bold: f.bold, italic: f.italic, number_format: f.numberFormat,
+          bold: f.bold, italic: f.italic,
+          ...(f.fontSize !== undefined ? { font_size: f.fontSize } : {}),
+          number_format: f.numberFormat,
           fill: f.fill, font_color: f.fontColor, wrap_text: f.wrapText,
           horizontal_alignment: f.horizontalAlignment,
         },
@@ -93,7 +104,7 @@ export function inverseFor(h) {
         },
       };
     }
-    if (verb === "excel.add_comment") return { verb: "excel.delete_comment", args: { sheet: args.sheet, cell: args.cell } };
+    if (verb === "excel.add_comment") return { verb: "excel.delete_comment", args: { sheet: await resolveSheet(args.sheet), cell: args.cell } };
     if (verb === "excel.set_named_range") {
       // A name that already existed is being pointed somewhere else: the undo points it
       // back. Deleting it — what this used to do — lost a name the user had defined.
@@ -105,9 +116,10 @@ export function inverseFor(h) {
       return ref ? { verb: "excel.set_named_range", args: { name: was.name, sheet: (ref[1] ?? ref[2]).replace(/''/g, "'"), address: ref[3].replace(/\$/g, "") } } : null;
     }
     if (verb === "excel.fill_down") {
+      const ref = resolveRef(args.sheet, args.address);
       const before = await run(async (ctx) => {
-        const ws = sheetOf(ctx, args.sheet);
-        const range = ws.getRange(args.address);
+        const ws = sheetOf(ctx, ref.sheet);
+        const range = ws.getRange(ref.address);
         range.load(["address", "formulas"]);
         await ctx.sync();
         return { sheet: ws.name, address: bareAddress(range.address), formulas: range.formulas };
@@ -137,12 +149,13 @@ export function inverseFor(h) {
       // The destination is given as a corner, but the copy lands on a block the size of
       // the source: all of it is put back, as formulas where it held formulas. (The
       // undo used to restore the corner cell and leave the rest overwritten.)
-      const { start, end } = parseRange(bareAddress(args.source));
-      const corner = parseRange(bareAddress(args.dest)).start;
+      const srcRef = resolveRef(args.sheet, args.source);
+      const dstRef = resolveRef(args.dest_sheet ?? srcRef.sheet, args.dest);
+      const { start, end } = parseRange(srcRef.address);
+      const corner = parseRange(dstRef.address).start;
       const address = formatRange({ start: corner, end: { row: corner.row + (end.row - start.row), col: corner.col + (end.col - start.col) } });
-      const sheet = args.dest_sheet ?? args.sheet;
       const before = await run(async (ctx) => {
-        const ws = sheetOf(ctx, sheet);
+        const ws = sheetOf(ctx, dstRef.sheet);
         const range = ws.getRange(address);
         range.load("formulas");
         await ctx.sync();
@@ -165,11 +178,11 @@ export function inverseFor(h) {
       return back.column_width || back.row_height ? { verb: "excel.resize", args: back } : null;
     }
     if (verb === "excel.insert_columns") {
-      return { verb: "excel.delete_columns", args: { sheet: args.sheet, address: args.address, count: args.count } };
+      return { verb: "excel.delete_columns", args: { sheet: await resolveSheet(args.sheet), address: args.address, count: args.count } };
     }
-    if (verb === "excel.filter") return args.clear ? null : { verb: "excel.filter", args: { sheet: args.sheet, clear: true } };
+    if (verb === "excel.filter") return args.clear ? null : { verb: "excel.filter", args: { sheet: await resolveSheet(args.sheet), clear: true } };
     if (verb === "excel.insert_rows") {
-      return { verb: "excel.delete_rows", args: { sheet: args.sheet, address: args.address, ...(args.count !== undefined ? { count: args.count } : {}) } };
+      return { verb: "excel.delete_rows", args: { sheet: await resolveSheet(args.sheet), address: args.address, ...(args.count !== undefined ? { count: args.count } : {}) } };
     }
     if (verb === "excel.set_number_format") {
       const before = await impl["excel.read_format"]({ sheet: args.sheet, address: args.address });
@@ -193,9 +206,9 @@ export function inverseFor(h) {
       });
       return { verb: "excel.toggle_table_totals", args: before };
     }
-    if (verb === "excel.hide_rows") return { verb: "excel.hide_rows", args: { ...args, hidden: args.hidden === false } };
-    if (verb === "excel.hide_columns") return { verb: "excel.hide_columns", args: { ...args, hidden: args.hidden === false } };
-    if (verb === "excel.merge_cells") return { verb: "excel.unmerge_cells", args: { sheet: args.sheet, address: args.address } };
+    if (verb === "excel.hide_rows") return { verb: "excel.hide_rows", args: { ...args, sheet: await resolveSheet(args.sheet), hidden: args.hidden === false } };
+    if (verb === "excel.hide_columns") return { verb: "excel.hide_columns", args: { ...args, sheet: await resolveSheet(args.sheet), hidden: args.hidden === false } };
+    if (verb === "excel.merge_cells") return { verb: "excel.unmerge_cells", args: { sheet: await resolveSheet(args.sheet), address: args.address } };
     if (verb === "excel.freeze_panes") {
       const before = await run(async (ctx) => {
         const ws = sheetOf(ctx, args.sheet);
@@ -209,10 +222,24 @@ export function inverseFor(h) {
         ? { verb: "excel.freeze_panes", args: { sheet: before.sheet, address: before.address, freeze: true } }
         : { verb: "excel.freeze_panes", args: { sheet: before.sheet, freeze: false } };
     }
-    if (verb === "excel.protect_sheet") return { verb: "excel.protect_sheet", args: { sheet: args.sheet, protect: args.protect === false } };
+    if (verb === "excel.protect_sheet") return { verb: "excel.protect_sheet", args: { sheet: await resolveSheet(args.sheet), protect: args.protect === false } };
     if (verb === "excel.clean_range" || verb === "excel.convert_to_values") {
       const before = await impl["excel.read_range"]({ sheet: args.sheet, address: args.address, include_formulas: true });
-      return { verb: "excel.write_formulas", args: { sheet: before.sheet, address: before.address, formulas: before.formulas } };
+      let formulas;
+      if (Array.isArray(before.formulas) && Array.isArray(before.formulas[0])) {
+        formulas = before.formulas;
+      } else {
+        const start = parseRange(before.address).start;
+        const byCell = new Map((before.formulas ?? []).map((f) => [f.cell, f.formula]));
+        formulas = before.values.map((row, r) =>
+          row.map((val, c) => {
+            const cellFormula = byCell.get(formatCell({ row: start.row + r, col: start.col + c }));
+            if (cellFormula !== undefined) return cellFormula;
+            return asLiteral(val, { forceText: typeof val === "string" && /^0\d+$/.test(val) });
+          }),
+        );
+      }
+      return { verb: "excel.write_formulas", args: { sheet: before.sheet, address: before.address, formulas } };
     }
     if (verb === "excel.set_sheet_visibility") {
       const before = await run(async (ctx) => {

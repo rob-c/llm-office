@@ -322,7 +322,12 @@ def("ppt", "replace_text_everywhere", {
   risk: RISK.OVERWRITE,
   reversible: true,
   description: "Replace a string in every shape on every slide, or on slides from…to.",
-  parameters: { query: { type: "string" }, replace: { type: "string" }, ...SPAN },
+  parameters: {
+    query: { type: "string" },
+    replace: { type: "string" },
+    match_case: { type: "boolean", description: "Match letter case exactly. Default true; set false for case-insensitive replacement." },
+    ...SPAN,
+  },
   required: ["query", "replace"],
   preview: (a) => `Replace “${clip(a.query, 20)}” with “${clip(a.replace, 20)}” ${spanText(a) ? spanText(a).trim() : "on every slide"}`,
 });

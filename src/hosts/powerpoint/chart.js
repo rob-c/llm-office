@@ -15,6 +15,50 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 const round = (n) => Math.round(n * 100) / 100;
 const short = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s));
 
+/** WCAG contrast ink (#FFFFFF or #1F2933) for a #RRGGBB fill, defaulting to white. */
+function contrastInk(hexColor) {
+  const hex = String(hexColor).replace(/^#/, "");
+  if (!/^[0-9a-f]{6}$/i.test(hex)) return "#FFFFFF";
+  const lin = (i) => {
+    const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  };
+  const L = 0.2126 * lin(0) + 0.7152 * lin(2) + 0.0722 * lin(4);
+  return 1.05 / (L + 0.05) >= (L + 0.05) / 0.0637 ? "#FFFFFF" : "#1F2933";
+}
+
+/** Axis gridline and muted tick colours adapted for light or dark chart paper. */
+function gridColours(paper) {
+  const dark = contrastInk(paper) === "#FFFFFF";
+  return dark
+    ? { grid: "#334155", zero: "#64748B", muted: "#94A3B8" }
+    : { grid: "#E3E8EE", zero: "#8894A3", muted: "#8894A3" };
+}
+
+/** Plot box and label layout shared by SVG and Canvas renderers. */
+function plotGeometry({ type, categories, series, width, height, top, legendH, ticks }) {
+  const horizontal = type === "bar";
+  const showLabels = type !== "line" && series.length === 1 && categories.length <= 12;
+  const hasNeg = ticks[0] < 0;
+  const rawLabelW = horizontal ? Math.min(140, Math.max(...categories.map((c) => c.length)) * 6.5 + 12) : Math.max(...ticks.map((t) => compact(t).length)) * 7 + 14;
+  const labelW = Math.min(rawLabelW, Math.max(24, width * 0.45));
+  const rightPad = horizontal
+    ? showLabels
+      ? Math.min(72, Math.max(24, Math.max(...series[0].values.map((v) => compact(v).length)) * 7 + 14))
+      : 22
+    : 16;
+  const topPad = !horizontal && showLabels ? 16 : 8;
+  const bottomPad = horizontal ? 34 : showLabels && hasNeg ? 56 : 44;
+  const plot = {
+    x: 16 + labelW,
+    y: top + topPad,
+    w: Math.max(40, width - 16 - rightPad - labelW),
+    h: Math.max(40, height - top - legendH - topPad - bottomPad + 8),
+  };
+  const catLabelOffset = !horizontal && showLabels && hasNeg ? 28 : 16;
+  return { horizontal, showLabels, plot, catLabelOffset };
+}
+
 /** 1234567 → "1.2M": axis and data labels have little room. */
 export function compact(n) {
   const a = Math.abs(n);
@@ -108,7 +152,7 @@ export function chartSvg(spec, { width = 640, height = 360, palette = DEFAULT_PA
       else out.push(`<path d="M${round(cx)},${round(cy)} L${round(x1)},${round(y1)} A${round(r)},${round(r)} 0 ${sweep > Math.PI ? 1 : 0} 1 ${round(x2)},${round(y2)} Z" fill="${colour(i)}" stroke="${paper}" stroke-width="1.5"/>`);
       if (v / total >= 0.06) {
         const mid = angle + sweep / 2;
-        out.push(`<text x="${round(cx + r * 0.62 * Math.cos(mid))}" y="${round(cy + r * 0.62 * Math.sin(mid) + 4)}" text-anchor="middle" ${font} font-size="12" font-weight="600" fill="#FFFFFF">${Math.round((v / total) * 100)}%</text>`);
+        out.push(`<text x="${round(cx + r * 0.62 * Math.cos(mid))}" y="${round(cy + r * 0.62 * Math.sin(mid) + 4)}" text-anchor="middle" ${font} font-size="12" font-weight="600" fill="${contrastInk(colour(i))}">${Math.round((v / total) * 100)}%</text>`);
       }
       angle += sweep;
     });
@@ -117,31 +161,23 @@ export function chartSvg(spec, { width = 640, height = 360, palette = DEFAULT_PA
   }
 
   const all = series.flatMap((s) => s.values);
-  const horizontal = type === "bar";
   // Bars start at zero — a bar that starts elsewhere lies about its length. A line may not.
   const lo = type === "line" ? Math.min(...all) : Math.min(0, ...all);
   const hi = type === "line" ? Math.max(...all) : Math.max(0, ...all);
   const ticks = niceTicks(lo, hi);
   const [min, max] = [ticks[0], ticks[ticks.length - 1]];
-  const rawLabelW = horizontal ? Math.min(140, Math.max(...categories.map((c) => c.length)) * 6.5 + 12) : Math.max(...ticks.map((t) => compact(t).length)) * 7 + 14;
-  const labelW = Math.min(rawLabelW, Math.max(24, width * 0.45));
-  const plot = {
-    x: 16 + labelW,
-    y: top + 8,
-    w: Math.max(40, width - 32 - labelW),
-    h: Math.max(40, height - top - legendH - (horizontal ? 34 : 44)),
-  };
+  const { horizontal, showLabels, plot, catLabelOffset } = plotGeometry({ type, categories, series, width, height, top, legendH, ticks });
   const scale = (v) => (v - min) / (max - min);
-  const muted = "#8894A3";
+  const { grid, zero: zeroStroke, muted } = gridColours(paper);
 
   for (const t of ticks) {
     if (horizontal) {
       const x = round(plot.x + scale(t) * plot.w);
-      out.push(`<line x1="${x}" y1="${plot.y}" x2="${x}" y2="${plot.y + plot.h}" stroke="${t === 0 ? muted : "#E3E8EE"}" stroke-width="1"/>`);
+      out.push(`<line x1="${x}" y1="${plot.y}" x2="${x}" y2="${plot.y + plot.h}" stroke="${t === 0 ? zeroStroke : grid}" stroke-width="1"/>`);
       out.push(`<text x="${x}" y="${plot.y + plot.h + 16}" text-anchor="middle" ${font} font-size="11" fill="${muted}">${esc(compact(t))}</text>`);
     } else {
       const y = round(plot.y + plot.h - scale(t) * plot.h);
-      out.push(`<line x1="${plot.x}" y1="${y}" x2="${plot.x + plot.w}" y2="${y}" stroke="${t === 0 ? muted : "#E3E8EE"}" stroke-width="1"/>`);
+      out.push(`<line x1="${plot.x}" y1="${y}" x2="${plot.x + plot.w}" y2="${y}" stroke="${t === 0 ? zeroStroke : grid}" stroke-width="1"/>`);
       out.push(`<text x="${plot.x - 8}" y="${y + 4}" text-anchor="end" ${font} font-size="11" fill="${muted}">${esc(compact(t))}</text>`);
     }
   }
@@ -150,7 +186,7 @@ export function chartSvg(spec, { width = 640, height = 360, palette = DEFAULT_PA
   const labelLimit = horizontal ? 20 : Math.max(4, Math.floor(band / 6.5));
   categories.forEach((name, i) => {
     if (horizontal) out.push(`<text x="${plot.x - 8}" y="${round(plot.y + band * (i + 0.5) + 4)}" text-anchor="end" ${font} font-size="11" fill="${ink}">${esc(short(name, labelLimit))}</text>`);
-    else out.push(`<text x="${round(plot.x + band * (i + 0.5))}" y="${plot.y + plot.h + 16}" text-anchor="middle" ${font} font-size="11" fill="${ink}">${esc(short(name, labelLimit))}</text>`);
+    else out.push(`<text x="${round(plot.x + band * (i + 0.5))}" y="${plot.y + plot.h + catLabelOffset}" text-anchor="middle" ${font} font-size="11" fill="${ink}">${esc(short(name, labelLimit))}</text>`);
   });
 
   if (type === "line") {
@@ -177,7 +213,7 @@ export function chartSvg(spec, { width = 640, height = 360, palette = DEFAULT_PA
       });
     });
     // With one series and room for it, say the numbers: a slide is read from a distance.
-    if (series.length === 1 && categories.length <= 12) {
+    if (showLabels) {
       series[0].values.forEach((v, i) => {
         if (horizontal) {
           const endX = plot.x + scale(v) * plot.w;
@@ -280,7 +316,7 @@ export async function rasterize(specOrSvg, widthOrLook = 640, height = 360, scal
       }
       if (v / total >= 0.06) {
         const mid = angle + sweep / 2;
-        ctx.fillStyle = "#FFFFFF";
+        ctx.fillStyle = contrastInk(colour(i));
         ctx.font = `600 12px ${fontFace}`;
         ctx.textAlign = "center";
         ctx.fillText(`${Math.round((v / total) * 100)}%`, cx + r * 0.62 * Math.cos(mid), cy + r * 0.62 * Math.sin(mid) + 4);
@@ -292,26 +328,18 @@ export async function rasterize(specOrSvg, widthOrLook = 640, height = 360, scal
 
   const all = series.flatMap((s) => s.values ?? []);
   if (!all.length) throw new Error("chart series contains no values");
-  const horizontal = type === "bar";
   const lo = type === "line" ? Math.min(...all) : Math.min(0, ...all);
   const hi = type === "line" ? Math.max(...all) : Math.max(0, ...all);
   const ticks = niceTicks(lo, hi);
   const [min, max] = [ticks[0], ticks[ticks.length - 1]];
-  const rawLabelW = horizontal ? Math.min(140, Math.max(...categories.map((c) => c.length)) * 6.5 + 12) : Math.max(...ticks.map((t) => compact(t).length)) * 7 + 14;
-  const labelW = Math.min(rawLabelW, Math.max(24, width * 0.45));
-  const plot = {
-    x: 16 + labelW,
-    y: top + 8,
-    w: Math.max(40, width - 32 - labelW),
-    h: Math.max(40, h - top - legendH - (horizontal ? 34 : 44)),
-  };
+  const { horizontal, showLabels, plot, catLabelOffset } = plotGeometry({ type, categories, series, width, height: h, top, legendH, ticks });
   const scaleV = (v) => (v - min) / (max - min);
-  const muted = "#8894A3";
+  const { grid, zero: zeroStroke, muted } = gridColours(paper);
 
   ctx.font = `400 11px ${fontFace}`;
   ctx.lineWidth = 1;
   for (const t of ticks) {
-    ctx.strokeStyle = t === 0 ? muted : "#E3E8EE";
+    ctx.strokeStyle = t === 0 ? zeroStroke : grid;
     ctx.beginPath();
     if (horizontal) {
       const x = plot.x + scaleV(t) * plot.w;
@@ -341,7 +369,7 @@ export async function rasterize(specOrSvg, widthOrLook = 640, height = 360, scal
       ctx.fillText(short(name, labelLimit), plot.x - 8, plot.y + band * (i + 0.5) + 4);
     } else {
       ctx.textAlign = "center";
-      ctx.fillText(short(name, labelLimit), plot.x + band * (i + 0.5), plot.y + plot.h + 16);
+      ctx.fillText(short(name, labelLimit), plot.x + band * (i + 0.5), plot.y + plot.h + catLabelOffset);
     }
   });
 
@@ -382,7 +410,7 @@ export async function rasterize(specOrSvg, widthOrLook = 640, height = 360, scal
         }
       });
     });
-    if (series.length === 1 && categories.length <= 12) {
+    if (showLabels) {
       ctx.fillStyle = ink;
       series[0].values.forEach((v, i) => {
         if (horizontal) {

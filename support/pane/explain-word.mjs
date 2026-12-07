@@ -56,7 +56,7 @@ await settled(document);
 await waitFor(() => /30-day delivery obligation/.test(textOf(document.getElementById("app"))), "Word answer");
 
 const posted = JSON.stringify(stub.requests.find((r) => r.method === "POST").body);
-assert.match(posted, /\[¶0\]/, "Word explain prompt names paragraph anchor ¶0");
+assert.match(posted, /\[¶2\]/, "Word explain prompt names paragraph anchor ¶2");
 
 const cites = document.querySelectorAll("button.cite").filter((b) => b.getAttribute("data-anchor"));
 assert.ok(cites.length >= 1, "Word citation button rendered");

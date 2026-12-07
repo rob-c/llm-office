@@ -127,9 +127,15 @@ test("the cells a formula reads are listed in the order it names them, without r
     { sheet: "Targets", address: "C1" },
   ]);
   assert.deepEqual(formulaReferences("=B1+B1", "Sales"), [{ sheet: "Sales", address: "B1" }], "a cell named twice is one precedent");
-  // A whole-column reference is not a cell address: the caller resolves it against the used
-  // range, so it is not listed as a precedent here.
-  assert.deepEqual(formulaReferences("=SUM(B:B)", "Sales"), []);
+  // Whole-column and whole-row references (bare or cross-sheet) are returned as precedents
+  // so dependency_map tracks lookup sheets; bracketed structured table refs are ignored.
+  assert.deepEqual(formulaReferences("=SUM(B:B)", "Sales"), [{ sheet: "Sales", address: "B:B" }]);
+  assert.deepEqual(formulaReferences("=VLOOKUP(A2,Lookup!A:C,3,FALSE)", "Sales"), [
+    { sheet: "Sales", address: "A2" },
+    { sheet: "Lookup", address: "A:C" },
+  ]);
+  assert.deepEqual(formulaReferences("=INDEX('Ref ''26'!$1:$5,2,3)", "Sales"), [{ sheet: "Ref '26", address: "1:5" }]);
+  assert.deepEqual(formulaReferences("=SUM(Sales[Q1])+B2", "Dashboard"), [{ sheet: "Dashboard", address: "B2" }]);
   // A name that merely ends in something cell-shaped is not a reference.
   assert.deepEqual(formulaReferences("=Rate2024*2", "Sales"), []);
   assert.deepEqual(formulaReferences("=A1&B2", "Sales"), [
@@ -165,4 +171,67 @@ test("a string that starts with = is a formula only when it is shaped like one",
   assert.equal(looksLikeFormula("=-.5"), true);
   // A bare range is not an operand in this grammar — "=B1:B4" is text, and the sheet shows it.
   assert.equal(looksLikeFormula("=B1:B4"), false);
+});
+
+test("parseRange unescapes doubled apostrophes in quoted sheet names", () => {
+  assert.deepEqual(parseRange("'Q1 ''26 Revenue'!A1:D10"), {
+    sheet: "Q1 '26 Revenue",
+    start: { row: 1, col: 1 },
+    end: { row: 10, col: 4 },
+  });
+  assert.equal(parseRange("'O''Brien'!B:B").sheet, "O'Brien");
+});
+
+test("qualifyFormula leaves bracketed structured table references untouched", () => {
+  assert.equal(qualifyFormula("=SUM(Sales[Q1])", "Dashboard"), "=SUM(Sales[Q1])");
+  assert.equal(qualifyFormula("=SUM(Sales[[#Data],[M12]])+B2", "Dashboard"), "=SUM(Sales[[#Data],[M12]])+'Dashboard'!B2");
+  assert.equal(qualifyFormula("=[@Price]*[@Qty]+C1", "Orders"), "=[@Price]*[@Qty]+'Orders'!C1");
+  assert.equal(qualifyFormula("=INDEX(Sales[Y1],MATCH(A2,Sales[ID],0))", "Summary"), "=INDEX(Sales[Y1],MATCH('Summary'!A2,Sales[ID],0))");
+});
+
+test("looksLikeFormula accepts comparisons, unary operators, spill refs, scientific notation, escaped quotes, named ranges, and table refs", () => {
+  for (const formula of [
+    "=A1>=10",
+    "=A1<=B1",
+    '=A1<>""',
+    "=A1*-1",
+    "=A1/+2",
+    "=@A1",
+    "=A1+@B1",
+    "=A1*--B1",
+    "=A2#*1.1",
+    "=Sales!A2#",
+    "=1e6",
+    "=1.5e-3*A1",
+    "=2.5E+10+B1",
+    '="Say ""hi"""',
+    '=IF(A1="","a""b","c")',
+    '=SUM("a""b")+1',
+    "=B2*TaxRate",
+    "=TaxRate*1.05",
+    "=-(TaxRate)",
+    "=TRUE",
+    "=FALSE",
+    "=A1=TRUE",
+    "=[@Price]*[@Qty]",
+    "=Table1[@Rev]",
+    "=Table1[[#Totals],[Rev]]",
+    "=Table1[Net-Gross]+1",
+  ]) {
+    assert.equal(looksLikeFormula(formula), true, `${formula} should be a formula`);
+  }
+  for (const text of [
+    "= TBC",
+    "=foo@bar",
+    "=@",
+    "=A1*-",
+    "=A1==B1",
+    '="a""',
+    "=Table1[@Rev",
+    "=Table1[@Rev]]",
+    "=[TBD]",
+    "=[]",
+  ]) {
+    assert.equal(looksLikeFormula(text), false, `${JSON.stringify(text)} should be text`);
+  }
 });

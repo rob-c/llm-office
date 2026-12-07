@@ -630,7 +630,7 @@ test("Word fixes: insert_ooxml creates fresh Normal paragraph, set_table_cell un
   assert.equal(invOutOfBounds, null);
   await assert.rejects(
     () => adapter.execute({ verb: "word.set_table_cell", args: { table: 0, row: 9, col: 0, text: "x" } }),
-    /2 rows and 2 columns/,
+    /2 column\(s\) across 2 row\(s\)/,
   );
 
   // Item 9: list_bookmarks calls body.getRange("Whole").getBookmarks(true, true)

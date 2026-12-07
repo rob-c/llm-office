@@ -84,8 +84,9 @@ const TREES = repeat(30, () => argTree());
 for (const [index, args] of TREES.entries()) {
   test(`fence tree #${index + 1}: the refusal exists exactly when a hit does`, () => {
     for (const host of HOSTS) {
-      const hits = externalReferencesIn(args, { host });
-      const message = refusalFor({ host, verb: `${host}.write`, args });
+      const verb = host === "word" ? "word.insert_ooxml" : `${host}.write`;
+      const hits = externalReferencesIn(args, { host, verb });
+      const message = refusalFor({ host, verb, args });
       assert.equal(Boolean(message), hits.length > 0, `${hits.length} hits but the message was ${message ? "present" : "absent"}`);
       if (message) {
         assert.match(message, /will not be asked to fetch anything from outside this file/);

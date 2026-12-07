@@ -16,13 +16,15 @@ function clip(text, max = 140) {
 }
 
 const TRAILING_STOP = new Set([
-  "a", "about", "additional", "all", "an", "and", "another", "any", "as", "at",
-  "better", "between", "both", "by", "cleaner", "clearer", "current", "each",
+  "a", "about", "above", "across", "additional", "after", "against", "all", "an",
+  "and", "another", "any", "around", "as", "at", "before", "below", "better",
+  "between", "both", "by", "cleaner", "clearer", "current", "during", "each",
   "easier", "entire", "every", "existing", "faster", "for", "from", "further",
   "in", "into", "its", "more", "multiple", "my", "new", "of", "on", "or", "other",
-  "our", "pending", "remaining", "selected", "several", "some", "specific",
-  "that", "the", "their", "these", "this", "those", "to", "updated", "via",
-  "when", "where", "which", "with", "without", "your",
+  "our", "over", "pending", "remaining", "selected", "several", "some", "specific",
+  "that", "the", "their", "these", "this", "those", "through", "to", "toward",
+  "towards", "under", "updated", "via", "when", "where", "which", "with",
+  "within", "without", "your",
 ]);
 
 const ING_NOUNS = new Set([
@@ -41,7 +43,17 @@ function isDanglingTail(picked) {
   const last = picked[picked.length - 1].toLowerCase();
   if (TRAILING_STOP.has(last)) return true;
   if (/^[a-z]{4,}ing$/.test(last) && !ING_NOUNS.has(last)) return true;
-  return picked[picked.length - 2].toLowerCase() === "to" && TRAILING_INFINITIVE.has(last);
+  return picked.length > 2 && picked[picked.length - 2].toLowerCase() === "to" && TRAILING_INFINITIVE.has(last);
+}
+
+function cleanStep(text) {
+  return text
+    .trim()
+    .replace(/^(?:(?:[-*•]|\d+[.)])\s*)+/, "")
+    .replace(/^\[\s*(?:\\?["'`])+|(?:\\?["'`])+\s*,?\s*\]$/g, "")
+    .replace(/^\[(?=[^\]]*$)/, "")
+    .replace(/^\\?["'`]+|\\?["'`]+,?\s*\]?$/g, "")
+    .trim();
 }
 
 function shortLabel(prompt) {
@@ -57,7 +69,7 @@ function shortLabel(prompt) {
     picked.push(word);
     len = nextLen;
   }
-  while (picked.length > 2 && isDanglingTail(picked)) {
+  while (picked.length > 1 && isDanglingTail(picked)) {
     picked.pop();
   }
   return picked.join(" ").replace(/\s*\([^)]*$/, "").replace(/[,:;]+$/, "");
@@ -92,7 +104,7 @@ export function parseNextSteps(text) {
     return { cleanText: raw.replace(NEXT_STEPS_OPEN, "").trimEnd(), suggestions: [] };
   }
   const cleanText = raw.slice(0, match.index).trimEnd();
-  const inner = match[1].trim();
+  const inner = match[1].trim().replace(/^```[a-z0-9_-]*\s*/i, "").replace(/\s*```$/, "").trim();
   let items = [];
   if (inner.startsWith("[")) {
     try {
@@ -104,23 +116,12 @@ export function parseNextSteps(text) {
   }
   if (!items.length) {
     const quoted = inner.startsWith("[") ? [...inner.matchAll(/"((?:[^"\\]|\\.)+)"/g)].map((m) => m[1]) : [];
-    items = quoted.length
-      ? quoted
-      : inner
-          .split(/\r?\n/)
-          .map((line) =>
-            line
-              .replace(/^\s*\[?\s*(?:[-*•]|\d+[.)])?\s*/, "")
-              .replace(/\s*,?\s*\]?\s*$/, "")
-              .replace(/^["'`]+|["'`]+$/g, "")
-              .trim(),
-          )
-          .filter(Boolean);
+    items = quoted.length ? quoted : inner.split(/\r?\n/).filter(Boolean);
   }
   const suggestions = [];
   const seen = new Set();
   for (const rawItem of items) {
-    const prompt = clip(rawItem, 140);
+    const prompt = clip(cleanStep(rawItem), 140);
     const key = normaliseKey(prompt);
     if (!prompt || prompt.length < 6 || seen.has(key)) continue;
     seen.add(key);
@@ -307,7 +308,9 @@ export function suggestNextQueries({
 
   const hideNotes = host === "powerpoint" && Array.isArray(supportedVerbs) && supportedVerbs.length > 0 && !supportedVerbs.includes("ppt.set_notes");
   for (const s of modelSuggestions ?? []) {
-    if (hideNotes && /\bspeaker\s+notes\b/i.test(`${s?.label ?? ""} ${s?.prompt ?? ""}`)) continue;
+    const text = `${s?.label ?? ""} ${s?.prompt ?? ""}`;
+    if (hideNotes && /\bspeaker\s+notes\b/i.test(text)) continue;
+    if (pendingCount === 0 && /\b(review|apply|confirm|approve|discard)\b.*\b(pending|queued)\b/i.test(text)) continue;
     push({ ...s, source: "model" });
   }
   if (pendingCount > 0 && merged.length < limit) {

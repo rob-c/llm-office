@@ -555,3 +555,135 @@ test("identical queued pending changes are deduplicated instead of piling up", a
   assert.equal(second.changeId, first.changeId);
   assert.equal(set.pending.length, 1);
 });
+
+test("Word index-shifting verbs act as document-wide barriers and consecutive revisions/deletions sort descending", () => {
+  const set = new Changeset();
+  set.add(verb("word.replace_paragraph", RISK.OVERWRITE, { index: 0, text: "Intro" }, { preview: "replace 0" }));
+  set.add(verb("word.apply_style", RISK.OVERWRITE, { target: "paragraph", index: 1, style: "Heading 2" }, { preview: "style 1" }));
+  set.add(verb("word.insert_heading", RISK.ADDITIVE, { location: "start", text: "Title" }, { preview: "heading" }));
+  set.add(verb("word.format_paragraph", RISK.OVERWRITE, { index: 2, bold: true }, { preview: "format 2" }));
+  set.approveAll();
+  assert.deepEqual(set.ordered().map((c) => c.preview), ["replace 0", "style 1", "heading", "format 2"]);
+
+  const revs = new Changeset();
+  revs.add(verb("word.accept_tracked_changes", RISK.OVERWRITE, { index: 0 }, { preview: "accept 0" }));
+  revs.add(verb("word.reject_tracked_changes", RISK.DESTRUCTIVE, { index: 1 }, { preview: "reject 1" }));
+  revs.add(verb("word.accept_tracked_changes", RISK.OVERWRITE, { index: 2 }, { preview: "accept 2" }));
+  revs.approveAll();
+  assert.deepEqual(revs.ordered().map((c) => c.preview), ["accept 2", "reject 1", "accept 0"]);
+
+  const dels = new Changeset();
+  dels.add(verb("word.delete_range", RISK.DESTRUCTIVE, { target: "paragraph", index: 1 }, { preview: "del 1" }));
+  dels.add(verb("word.delete_range", RISK.DESTRUCTIVE, { target: "paragraph", index: 4 }, { preview: "del 4" }));
+  dels.add(verb("word.insert_text", RISK.ADDITIVE, { location: "end", text: "Tail" }, { preview: "tail" }));
+  dels.add(verb("word.delete_table_row", RISK.STRUCTURAL, { table: 0, index: 1 }, { preview: "row 1" }));
+  dels.add(verb("word.delete_table_row", RISK.STRUCTURAL, { table: 0, index: 3 }, { preview: "row 3" }));
+  dels.approveAll();
+  assert.deepEqual(dels.ordered().map((c) => c.preview), ["del 4", "del 1", "tail", "row 3", "row 1"]);
+});
+
+test("Excel ordering keeps unprotect first, protect last, charts before configure, writes before append/convert, and overlapping clear before write", () => {
+  const workflow = new Changeset();
+  workflow.add(verb("excel.protect_sheet", RISK.STRUCTURAL, { sheet: "Report", protect: false }, { preview: "unprotect" }));
+  workflow.add(verb("excel.clear_range", RISK.DESTRUCTIVE, { sheet: "Report", address: "A1:D20" }, { preview: "clear" }));
+  workflow.add(verb("excel.write_range", RISK.OVERWRITE, { sheet: "Report", address: "A1", values: [["Name", "Q1"], ["A", 10]] }, { preview: "headers" }));
+  workflow.add(verb("excel.append_rows", RISK.ADDITIVE, { sheet: "Report", values: [["B", 20]] }, { preview: "append" }));
+  workflow.add(verb("excel.fill_down", RISK.OVERWRITE, { sheet: "Report", address: "C1:C3" }, { preview: "fill" }));
+  workflow.add(verb("excel.convert_to_values", RISK.OVERWRITE, { sheet: "Report", address: "C1:C3" }, { preview: "freeze" }));
+  workflow.add(verb("excel.create_chart", RISK.ADDITIVE, { sheet: "Report", source: "A1:B3" }, { preview: "create_chart" }));
+  workflow.add(verb("excel.configure_chart", RISK.OVERWRITE, { sheet: "Report", chart: "Chart 1", title: "Sales" }, { preview: "config_chart" }));
+  workflow.add(verb("excel.configure_chart_series", RISK.OVERWRITE, { sheet: "Report", chart: "Chart 1", series_index: 0 }, { preview: "config_series" }));
+  workflow.add(verb("excel.protect_sheet", RISK.STRUCTURAL, { sheet: "Report", protect: true }, { preview: "protect" }));
+  workflow.approveAll();
+  assert.deepEqual(workflow.ordered().map((c) => c.preview), [
+    "unprotect",
+    "clear",
+    "headers",
+    "append",
+    "fill",
+    "freeze",
+    "create_chart",
+    "config_chart",
+    "config_series",
+    "protect",
+  ]);
+
+  // Without a prior clear, headers run before append, create_chart before configure_chart*, fill_down before convert_to_values, protect last
+  const build = new Changeset();
+  build.add(verb("excel.write_range", RISK.OVERWRITE, { sheet: "S", address: "A1:B1", values: [["H1", "H2"]] }, { preview: "write" }));
+  build.add(verb("excel.append_rows", RISK.ADDITIVE, { sheet: "S", values: [[1, 2]] }, { preview: "append" }));
+  build.add(verb("excel.configure_chart", RISK.OVERWRITE, { sheet: "S", chart: "C1" }, { preview: "cfg" }));
+  build.add(verb("excel.configure_chart_series", RISK.OVERWRITE, { sheet: "S", chart: "C1" }, { preview: "cfg_s" }));
+  build.add(verb("excel.create_chart", RISK.ADDITIVE, { sheet: "S", source: "A1:B2" }, { preview: "chart" }));
+  build.add(verb("excel.convert_to_values", RISK.OVERWRITE, { sheet: "S", address: "A2:B2" }, { preview: "freeze" }));
+  build.add(verb("excel.protect_sheet", RISK.STRUCTURAL, { sheet: "S" }, { preview: "protect" }));
+  build.approveAll();
+  assert.deepEqual(build.ordered().map((c) => c.preview), ["write", "append", "chart", "cfg", "cfg_s", "freeze", "protect"]);
+
+  // Whole-column, whole-row, unparseable range, copy/move/duplicate/rename/delete sheet footprints, and protect transitions
+  const sheets = new Changeset();
+  sheets.add(verb("excel.clear_range", RISK.DESTRUCTIVE, { sheet: "S", address: "A:B" }, { preview: "clear_col" }));
+  sheets.add(verb("excel.write_range", RISK.OVERWRITE, { sheet: "S", address: "B5", values: [1] }, { preview: "write_in_col" }));
+  sheets.add(verb("excel.clear_range", RISK.DESTRUCTIVE, { sheet: "R", address: "1:3" }, { preview: "clear_row" }));
+  sheets.add(verb("excel.write_range", RISK.OVERWRITE, { sheet: "R", address: "D2", values: [[1]] }, { preview: "write_in_row" }));
+  sheets.add(verb("excel.clear_range", RISK.DESTRUCTIVE, { sheet: "X", address: "INVALID" }, { preview: "clear_bad" }));
+  sheets.add(verb("excel.write_range", RISK.OVERWRITE, { sheet: "X", address: "A1" }, { preview: "write_bad" }));
+  sheets.add(verb("excel.duplicate_sheet", RISK.ADDITIVE, { sheet: "S", new_name: "S2" }, { preview: "dup" }));
+  sheets.add(verb("excel.rename_sheet", RISK.STRUCTURAL, { sheet: "S2", new_name: "S3" }, { preview: "ren" }));
+  sheets.add(verb("excel.copy_range", RISK.OVERWRITE, { sheet: "S3", source: "A1:B2", dest: "C1:D2" }, { preview: "copy" }));
+  sheets.add(verb("excel.delete_sheet", RISK.DESTRUCTIVE, { sheet: "S3" }, { preview: "del_sheet" }));
+  sheets.add(verb("excel.protect_sheet", RISK.STRUCTURAL, { sheet: "P", protect: true }, { preview: "p_on" }));
+  sheets.add(verb("excel.protect_sheet", RISK.STRUCTURAL, { sheet: "P", protect: false }, { preview: "p_off" }));
+  sheets.approveAll();
+  const ids = sheets.ordered().map((c) => c.preview);
+  assert.ok(ids.indexOf("clear_col") < ids.indexOf("write_in_col"));
+  assert.ok(ids.indexOf("clear_row") < ids.indexOf("write_in_row"));
+  assert.ok(ids.indexOf("clear_bad") < ids.indexOf("write_bad"));
+  assert.ok(ids.indexOf("dup") < ids.indexOf("ren"));
+  assert.ok(ids.indexOf("ren") < ids.indexOf("copy"));
+  assert.ok(ids.indexOf("copy") < ids.indexOf("del_sheet"));
+  assert.ok(ids.indexOf("p_on") < ids.indexOf("p_off"));
+});
+
+test("PowerPoint slide-mutating verbs act as deck-wide barriers, shape ops use slide-level anchors, and consecutive slide deletes sort descending", () => {
+  const replaceSlide = new Changeset();
+  replaceSlide.add(verb("ppt.delete_slide", RISK.DESTRUCTIVE, { index: 1 }, { preview: "delete 1" }));
+  replaceSlide.add(verb("ppt.add_slide", RISK.ADDITIVE, { layout: "Blank", position: 1 }, { preview: "add 1" }));
+  replaceSlide.add(verb("ppt.add_card_grid", RISK.ADDITIVE, { slide: 1, items: [] }, { preview: "cards 1" }));
+  replaceSlide.approveAll();
+  assert.deepEqual(replaceSlide.ordered().map((c) => c.preview), ["delete 1", "add 1", "cards 1"]);
+
+  const moveAndShape = new Changeset();
+  moveAndShape.add(verb("ppt.move_slide", RISK.STRUCTURAL, { from: 2, to: 0 }, { preview: "move" }));
+  moveAndShape.add(verb("ppt.delete_shape", RISK.DESTRUCTIVE, { slide: 0, shape: "Old" }, { preview: "del shape" }));
+  moveAndShape.add(verb("ppt.add_shape", RISK.ADDITIVE, { slide: 0, shape: "rectangle" }, { preview: "add shape" }));
+  moveAndShape.approveAll();
+  assert.deepEqual(moveAndShape.ordered().map((c) => c.preview), ["move", "del shape", "add shape"]);
+
+  const multiDel = new Changeset();
+  multiDel.add(verb("ppt.delete_slide", RISK.DESTRUCTIVE, { index: 1 }, { preview: "del 1" }));
+  multiDel.add(verb("ppt.delete_slide", RISK.DESTRUCTIVE, { slide: 3 }, { preview: "del 3" }));
+  multiDel.approveAll();
+  assert.deepEqual(multiDel.ordered().map((c) => c.preview), ["del 3", "del 1"]);
+});
+
+test("previewAnchor classifies PPT index verbs as ppt anchors and ignores non-paragraph Word index verbs", async () => {
+  const pptSet = new Changeset();
+  const pptRunner = createActionRunner({ adapter: fakeAdapter({ kind: "powerpoint" }), changeset: pptSet, mode: "review" });
+  await pptRunner.run("ppt.duplicate_slide", { index: 2 });
+  await pptRunner.run("ppt.delete_slide", { index: 1 });
+  await pptRunner.run("ppt.move_slide", { from: 0, to: 2 });
+  assert.deepEqual(pptSet.changes.map((c) => c.anchor), ["ppt:2", "ppt:1", null]);
+
+  const wordSet = new Changeset();
+  const wordRunner = createActionRunner({ adapter: fakeAdapter({ kind: "word" }), changeset: wordSet, mode: "review" });
+  await wordRunner.run("word.accept_tracked_changes", { index: 0 });
+  await wordRunner.run("word.delete_table_row", { table: 0, index: 1 });
+  await wordRunner.run("word.replace_paragraph", { index: 3, text: "hi" });
+  assert.deepEqual(wordSet.changes.map((c) => c.anchor), [null, null, "word:¶3"]);
+
+  const excelSet = new Changeset();
+  const excelRunner = createActionRunner({ adapter: fakeAdapter({ kind: "excel" }), changeset: excelSet, mode: "review" });
+  await excelRunner.run("excel.protect_sheet", { sheet: "Sheet1" });
+  assert.equal(excelSet.changes[0].anchor, "excel:Sheet1");
+});
