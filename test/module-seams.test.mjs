@@ -136,7 +136,7 @@ test("a token estimate is a character count over four, whatever the script", () 
 
 test("an escaped pipe inside a table cell does not split the cell", () => {
   const html = renderMarkdown("| a \\| b | c |\n|---|---|\n| 1 | 2 |");
-  assert.match(html, /<th scope="col">a \\/);
+  assert.match(html, /<th scope="col">a \| b<\/th><th scope="col">c<\/th>/);
 });
 
 test("a citation inside a table cell is still a citation", () => {

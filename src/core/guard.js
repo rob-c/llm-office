@@ -36,7 +36,9 @@ const REASONS = {
 export function addressOf(raw, base = "https://bundle.invalid/") {
   try {
     const url = new URL(String(raw ?? ""), base);
-    return { origin: url.origin, address: `${url.origin}${url.pathname}`, full: url.href };
+    const origin = url.origin === "null" ? "" : url.origin;
+    const address = origin ? `${origin}${url.pathname}` : `${url.protocol}${url.pathname}`;
+    return { origin, address, full: url.href };
   } catch {
     return { origin: "", address: String(raw ?? ""), full: String(raw ?? "") };
   }
@@ -67,16 +69,17 @@ const nowMs = () => Date.now();
 
 function classifyIn(cell, raw, base) {
   const { origin, address } = addressOf(raw, base);
-  if (!cell.origin || origin !== cell.origin) return { ok: false, origin, address };
+  if (!cell.origin || !origin || origin !== cell.origin) return { ok: false, origin, address };
   return { ok: true, origin, address };
 }
 
 function refuseIn(cell, kind, url, why = REASONS[kind] ?? REASONS.fetch) {
-  const { origin, address, full } = addressOf(url, cell.base || undefined);
+  const { origin, address } = addressOf(url, cell.base || undefined);
   // Counted apart, and never dropped from the count: a request aimed at the place this page
   // was downloaded from is the one a reader most wants to know was refused.
   if (cell.home && origin === cell.home && cell.home !== cell.origin) cell.homeRefused += 1;
-  const entry = { at: nowMs(), kind, url: full, address, why };
+  // Never store query strings or fragments in the refusal log (they can carry tokens/keys).
+  const entry = { at: nowMs(), kind, url: address, address, why };
   cell.refusedTotal += 1;
   cell.refusals.push(entry);
   if (cell.refusals.length > 50) cell.refusals.shift();
@@ -164,6 +167,16 @@ export function createNetworkGuard({ origin = "", window: win = null, fetchImpl 
       if (typeof originalSend === "function") {
         xhrProto.send = function send(...args) {
           if (this?.__llmBlocked) throw blocked(this.__llmBlocked);
+          if (typeof this.addEventListener === "function") {
+            this.addEventListener("readystatechange", () => {
+              if (!this.responseURL) return;
+              const verdict = classifyIn(cell, this.responseURL, target.location?.href);
+              if (!verdict.ok) {
+                refuseIn(cell, "redirect", this.responseURL);
+                this.abort?.();
+              }
+            });
+          }
           return originalSend.apply(this, args);
         };
       }

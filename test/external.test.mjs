@@ -21,8 +21,8 @@ const EXCEL_REFUSALS = [
   ['=WEBSERVICE("https://x")', "WEBSERVICE"],
   ["=[Book2.xlsx]Sheet1!A1", "external-workbook"],
   ["='https://example.com/data'!A1", "external-sheet"],
-  ["file:///C:/secrets.csv", "file-path"],
-  ["\\\\server\\share\\book.xlsx", "unc-path"],
+  ["=file:///C:/secrets.csv", "file-path"],
+  ["=\\\\server\\share\\book.xlsx", "unc-path"],
 ];
 for (const [text, id] of EXCEL_REFUSALS) {
   test(`Excel refuses ${id}: ${JSON.stringify(text)}`, () => {
@@ -136,7 +136,7 @@ test("a clean write has no refusal at all", () => {
 
 test("a refusal is a HostError with the argument code, so the tool result carries it", () => {
   try {
-    refuseExternalWrite({ host: "word", verb: "word.insert_paragraph", args: { text: "{INCLUDEPICTURE \"x\"}" } });
+    refuseExternalWrite({ host: "word", verb: "word.insert_field", args: { text: "{INCLUDEPICTURE \"x\"}" } });
     assert.fail("should have thrown");
   } catch (err) {
     assert.equal(err.code, CODES.INVALID);

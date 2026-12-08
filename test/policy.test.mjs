@@ -171,8 +171,8 @@ test("an intersection that would empty the list keeps the tenant's list instead"
   assert.deepEqual(mergePolicy({ allowedModels: ["a", "b"] }, { allowedModels: ["z"] }).allowedModels, ["a", "b"]);
 });
 
-test("an empty tenant model list stays empty — that means 'any model'", () => {
-  assert.deepEqual(mergePolicy({ allowedModels: [] }, { allowedModels: ["a"] }).allowedModels, []);
+test("an empty tenant model list lets the user narrow to specific models", () => {
+  assert.deepEqual(mergePolicy({ allowedModels: [] }, { allowedModels: ["a"] }).allowedModels, ["a"]);
 });
 
 test("hosts are narrowed to the ones the tenant allows", () => {

@@ -167,10 +167,14 @@ for (const [index, applied] of APPLIED.entries()) {
 }
 
 for (const [index, applied] of APPLIED.entries()) {
-  test(`rewind #${index + 1} reverses in the order the changes were made, newest first`, () => {
+  test(`rewind #${index + 1} reverses in the order the changes were made, newest first, stopping at any irreversible barrier`, () => {
     const point = { id: "rp", messageCount: 1, changeIds: [], documentVersion: 1 };
     const plan = planRestore({ messages: [{ role: "user" }], restorePoint: point, applied });
-    const expected = applied.filter((c) => c.inverse).map((c) => c.id).reverse();
+    const expected = [];
+    for (const c of [...applied].reverse()) {
+      if (!c.inverse) break;
+      expected.push(c.id);
+    }
     assert.deepEqual(plan.undo.map((u) => u.args.back).map((i) => `c${i + 1}`), expected);
   });
 }

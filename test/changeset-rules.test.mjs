@@ -137,7 +137,7 @@ test("the inverse of a changeset reverses what can be reversed and reports what 
 
 test("structural changes go first, deletions last, and insertion order breaks ties", () => {
   const set = new Changeset();
-  set.add(change({ id: "del", verb: "excel.delete_rows", args: { sheet: "S", address: "A1" }, risk: RISK.DESTRUCTIVE }));
+  set.add(change({ id: "del", verb: "excel.delete_rows", args: { sheet: "S", address: "10:10" }, risk: RISK.DESTRUCTIVE }));
   set.add(change({ id: "write", verb: "excel.write_range", args: { sheet: "S", address: "B2" }, risk: RISK.OVERWRITE }));
   set.add(change({ id: "add", verb: "excel.add_sheet", args: { name: "New" }, risk: RISK.STRUCTURAL }));
   assert.deepEqual(set.ordered().map((c) => c.id), ["add", "write", "del"]);

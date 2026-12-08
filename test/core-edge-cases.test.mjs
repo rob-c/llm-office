@@ -126,8 +126,8 @@ test("restore & restore-flow: missing changeIds, missing preview, missing adapte
     messages: [{ role: "user", content: "hi" }],
     point: { messageCount: 0, changeIds: [] },
     journal: [
-      { changeId: "c1", verb: "excel.write_range", preview: "Write A1", risk: "overwrite", inverse: { verb: "excel.write_range", args: { address: "A1", values: [[""]] } }, reverted: false },
-      { changeId: "c2", verb: "excel.delete_sheet", preview: "Delete Sheet1", risk: "destructive", inverse: null, reverted: false },
+      { changeId: "c1", verb: "excel.delete_sheet", preview: "Delete Sheet1", risk: "destructive", inverse: null, reverted: false },
+      { changeId: "c2", verb: "excel.write_range", preview: "Write A1", risk: "overwrite", inverse: { verb: "excel.write_range", args: { address: "A1", values: [[""]] } }, reverted: false },
     ],
   });
   assert.equal(res.ok, true);

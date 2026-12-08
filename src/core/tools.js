@@ -280,10 +280,20 @@ export function createToolRunner({ host } = {}) {
     const name = call?.name ?? call?.function?.name ?? "";
     const rawArgs = call?.arguments ?? call?.function?.arguments ?? "{}";
     let args = {};
-    try {
-      args = typeof rawArgs === "string" && rawArgs.trim() ? JSON.parse(rawArgs) : {};
-    } catch {
-      return { ok: false, content: `error: the arguments for ${name} were not valid JSON` };
+    if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+      args = rawArgs;
+    } else if (typeof rawArgs === "string") {
+      try {
+        const parsed = rawArgs.trim() ? JSON.parse(rawArgs) : {};
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return { ok: false, content: `error: the arguments for ${name} must be a JSON object` };
+        }
+        args = parsed;
+      } catch {
+        return { ok: false, content: `error: the arguments for ${name} were not valid JSON` };
+      }
+    } else {
+      return { ok: false, content: `error: the arguments for ${name} must be a JSON object` };
     }
     try {
       if (name === "read_selection") {
@@ -392,6 +402,7 @@ export async function runTurn({
   let rounds = 0;
 
   for (let round = 1; round <= Math.max(1, maxRounds); round += 1) {
+    if (signal?.aborted) throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
     rounds = round;
     const outbound =
       systemPrompt && conversation[0]?.role !== "system"
@@ -399,11 +410,14 @@ export async function runTurn({
         : conversation;
     const res = await client.chat(chatPayload({ model, messages: outbound, tools: offered }), { signal });
     let roundText = "";
+    let roundHasText = false;
     const accumulator = new Map();
     let failure = null;
 
     for await (const event of streamEvents(res)) {
       if (event.type === "text") {
+        if (text && !roundHasText) text += "\n\n";
+        roundHasText = true;
         roundText += event.text;
         text += event.text;
         onEvent(event);
@@ -444,6 +458,7 @@ export async function runTurn({
     });
 
     for (const call of toolCalls) {
+      if (signal?.aborted) throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
       onEvent({ type: "tool_start", name: call.function.name, id: call.id });
       const result = await runner({ name: call.function.name, arguments: call.function.arguments, id: call.id });
       onEvent({ type: "tool_result", name: call.function.name, id: call.id, ok: result.ok, content: result.content });

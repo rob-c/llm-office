@@ -53,17 +53,22 @@ test("nextStep resumes at the first unfinished step and falls back to the last w
   assert.equal(nextStep({ host: "excel", settings: {}, done: { intro: true } }), "model");
   assert.equal(
     nextStep({ host: "excel", settings: { baseUrl: "http://127.0.0.1:11434/v1" } }),
-    "permissions",
-    "a half-configured profile with baseUrl resumes on step 3 (permissions)",
+    "model",
+    "baseUrl without model still requires completing the model step",
   );
   assert.equal(
-    nextStep({ host: "word", settings: { baseUrl: "http://127.0.0.1:11434/v1" }, done: { permissions: true } }),
+    nextStep({ host: "excel", settings: { baseUrl: "http://127.0.0.1:11434/v1", model: "qwen" } }),
+    "permissions",
+    "a configured profile with baseUrl and model resumes on step 3 (permissions)",
+  );
+  assert.equal(
+    nextStep({ host: "word", settings: { baseUrl: "http://127.0.0.1:11434/v1", model: "qwen" }, done: { permissions: true } }),
     "try",
   );
   assert.equal(
     nextStep({
       host: "excel",
-      settings: { baseUrl: "http://127.0.0.1:11434/v1", onboardedAt: "2026-12-05T00:00:00.000Z" },
+      settings: { baseUrl: "http://127.0.0.1:11434/v1", model: "qwen", onboardedAt: "2026-12-05T00:00:00.000Z" },
     }),
     "try",
   );

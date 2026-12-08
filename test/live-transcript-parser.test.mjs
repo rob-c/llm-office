@@ -600,3 +600,79 @@ test("handles JSON string input, null/empty inputs, and parseDurationMs edge val
   assert.equal(parseDurationMs("not a time"), null);
   assert.equal(parseDurationMs(123), null);
 });
+
+test("detects mode and Word Track toggle when WKWebView exposes aria-pressed buttons as AXCheckBox", () => {
+  const toggleCheck = (title, checked, opts = {}) => ({
+    role: "AXCheckBox",
+    title,
+    description: opts.description ?? "",
+    value: checked ? 1 : 0,
+    enabled: opts.enabled ?? true,
+    frame: { x: 0, y: 0, w: 60, h: 24 },
+    children: opts.children ?? [],
+  });
+
+  // Review active as AXCheckBox with tooltip in description, plus Track: ON as AXCheckBox
+  const tree1 = webArea(
+    groupNode(
+      toggleCheck("Read", false, { description: "Read-only mode" }),
+      toggleCheck("Review", true, { description: "Review every edit before applying" }),
+      toggleCheck("Append", false, { description: "Auto-apply additive edits" }),
+      toggleCheck("Auto", false, { description: "Auto mode" }),
+      toggleCheck("Track: ON", true, { description: "Make Word edits as Tracked Changes" }),
+    ),
+    groupNode(textNode("Summarize")),
+    groupNode(textNode("Done.")),
+  );
+  const parsed1 = parsePaneAxTree(tree1);
+  assert.equal(parsed1.mode, "Review");
+  assert.equal(parsed1.track, true);
+  assert.equal(parsed1.user, "Summarize");
+  assert.equal(parsed1.answer, "Done.");
+
+  // Auto timer exposed as AXCheckBox with child static text
+  const tree2 = webArea(
+    groupNode(
+      toggleCheck("Read", false),
+      toggleCheck("Review", false),
+      toggleCheck("Append", false),
+      toggleCheck("", true, { children: [textNode("Auto"), textNode("19:45")] }),
+      toggleCheck("Track: OFF", false),
+    ),
+    groupNode(textNode("Hi")),
+    groupNode(textNode("Hello")),
+  );
+  const parsed2 = parsePaneAxTree(tree2);
+  assert.equal(parsed2.mode, "Auto 19:45");
+  assert.equal(parsed2.modeTimer, "19:45");
+  assert.equal(parsed2.track, false);
+
+  // AXButton with pressed=true / value="1" also works
+  const tree3 = webArea(
+    groupNode(
+      btnNode("Read"),
+      btnNode("Review"),
+      btnNode("Append", { value: "1" }),
+      btnNode("Auto"),
+    ),
+    groupNode(textNode("Check")),
+    groupNode(textNode("Checked")),
+  );
+  const parsed3 = parsePaneAxTree(tree3);
+  assert.equal(parsed3.mode, "Append");
+
+  // Review card checkbox is still NOT consumed as mode button
+  const tree4 = webArea(
+    groupNode(toggleCheck("Review", true)),
+    groupNode(
+      checkNode("Include this change when applying", true),
+      textNode("OVERWRITE"),
+      textNode("Write A1"),
+      btnNode("Apply"),
+    ),
+  );
+  const parsed4 = parsePaneAxTree(tree4);
+  assert.equal(parsed4.mode, "Review");
+  assert.equal(parsed4.cards.length, 1);
+  assert.equal(parsed4.cards[0].label, "Write A1");
+});

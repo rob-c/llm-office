@@ -34,16 +34,19 @@ export const CODES = {
   POLICY: "POLICY_REFUSED",
 };
 
+const READ_ONLY_PATTERN = /access.?denied|read.?only|protected|cannot be edited/i;
+
 /** Normalise anything thrown by an adapter into a HostError-shaped value. */
 export function asHostError(err) {
   if (err instanceof HostError) return err;
   const base = String(err?.message || err);
   const loc = err?.debugInfo?.errorLocation ? ` (${err.debugInfo.errorLocation})` : "";
   const message = `${base}${loc}`;
-  const code = err?.code || CODES.API;
+  const rawCode = typeof err?.code === "string" && err.code ? err.code : "";
+  const code = READ_ONLY_PATTERN.test(rawCode) || READ_ONLY_PATTERN.test(message) ? CODES.READ_ONLY : rawCode || CODES.API;
   // Office.js surfaces busy/blocked work with these fragments.
   const retryable = /busy|another action|blocked|still running/i.test(message);
-  return new HostError(typeof code === "string" ? code : CODES.API, message, { retryable });
+  return new HostError(code, message, { retryable });
 }
 
 /** One JSON-friendly shape for tool results, whatever the host threw. */
@@ -68,27 +71,28 @@ export function toolFailure(name, err) {
  * @param {string} message  the error text, which may contain the server's JSON body
  * @returns {{kind: string, title: string, body: string, offer: Array<"retry"|"models">}}
  */
-export function describeTurnError(message) {
+export function describeTurnError(message, { status: optStatus = 0, code = null } = {}) {
   const text = String(message ?? "");
-  const status = Number(/\bHTTP (\d{3})\b/.exec(text)?.[1] ?? /\breturned (\d{3})\b/.exec(text)?.[1] ?? 0);
+  const parsedStatus = Number(/\b(?:HTTP|returned|answered) (\d{3})\b/.exec(text)?.[1] ?? 0);
+  const status = Number(optStatus) > 0 ? Number(optStatus) : parsedStatus;
   const is = (pattern, ...statuses) => statuses.includes(status) || (pattern && pattern.test(text));
 
-  if (is(/unauthor|forbidden|api key/i, 401, 403)) {
+  if (code === "AUTH" || is(/unauthor|forbidden|api key/i, 401, 403)) {
     return { kind: "auth", title: "The server did not accept the credential", body: "Check your API key, username/password, or custom header in Settings.", offer: [] };
   }
-  if (is(/rate limit/i, 429)) {
+  if (code === "RATE_LIMIT" || is(/rate limit/i, 429)) {
     return { kind: "rate", title: "Rate limit reached", body: "The server asked us to slow down. Wait a few seconds and try again.", offer: ["retry"] };
   }
-  if (is(/timed? ?out|aborted/i, 408, 504)) {
+  if (code === "TIMEOUT" || is(/timed? ?out|aborted|in time\b/i, 408, 504)) {
     return { kind: "timeout", title: "The server took too long to answer", body: "Nothing was changed. A shorter prompt or smaller range usually gets through.", offer: ["retry"] };
   }
-  if (is(/model.*not (found|available)|empty model list/i, 404)) {
+  if (code === "NOT_FOUND" || is(/model.*not (found|available)|empty model list/i, 404)) {
     return { kind: "model", title: "That model is not available", body: "Check the model id in Settings or press List models.", offer: [] };
   }
-  if (is(null, 400, 413, 422)) {
+  if (code === "BAD_REQUEST" || is(null, 400, 413, 422)) {
     return { kind: "request", title: "The server rejected the request", body: "This is usually a conversation that outgrew the model's context window or a mismatched endpoint path.", offer: [] };
   }
-  if (status >= 500 || /fetch|network|ECONN|gateway|upstream|could not reach/i.test(text)) {
+  if (code === "UNREACHABLE" || code === "UPSTREAM" || code === "BLOCKED" || status >= 500 || /fetch|network|ECONN|gateway|upstream|could not (?:be )?reach(?:ed)?/i.test(text)) {
     return { kind: "gateway", title: "Could not reach the model server", body: "Check the base URL, CORS headers, and credential in Settings.", offer: ["retry"] };
   }
   return { kind: "other", title: "That turn stopped", body: text.length && text.length < 180 ? text : "The model returned an error.", offer: ["retry"] };

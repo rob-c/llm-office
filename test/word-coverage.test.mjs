@@ -484,7 +484,7 @@ test("ooxmlPackage passes a whole <w:document> through untouched and wraps fragm
 test("asOoxmlPackage rejects null/empty input and mismatched/stray closing tags", () => {
   assert.throws(() => asOoxmlPackage(undefined), (e) => e instanceof HostError && e.code === CODES.INVALID);
   assert.throws(() => asOoxmlPackage("<w:p/></w:p>"), /closes nothing/);
-  assert.throws(() => asOoxmlPackage("<w:p><w:r></w:p></w:r>"), /closes <r>, which is still open/);
+  assert.throws(() => asOoxmlPackage("<w:p><w:r></w:p></w:r>"), /closes <w:r>, which is still open/);
 });
 
 test("explicitParagraphStyles handles stray closing </w:p> and nested <w:numPr>", () => {
@@ -526,7 +526,7 @@ test("replace_paragraph restores style, alignment, and list membership (detach, 
         },
       ],
     });
-    const res = await exec(word, "word.replace_paragraph", { index: 0 });
+    const res = await exec(word, "word.replace_paragraph", { index: 0, text: "" });
     assert.equal(res.note, undefined);
   }
 
@@ -586,7 +586,7 @@ test("replace_paragraph restores style, alignment, and list membership (detach, 
       onSync(n) {
         syncs = n;
         // Fail on the restore sync (after replace, inside restoreShape)
-        if (n === 8) throw new Error("cannot rejoin list");
+        if (n === 9) throw new Error("cannot rejoin list");
       },
     });
     const res = await exec(word, "word.replace_paragraph", { index: 0, text: "New" });
@@ -826,7 +826,8 @@ test("reply_comment without text, read_headers_footers undefined texts, update_h
       },
     ],
   });
-  const rep = await exec(word, "word.reply_comment", { comment_id: "c1" });
+  await assert.rejects(() => exec(word, "word.reply_comment", { comment_id: "c1" }), (e) => e.code === CODES.INVALID);
+  const rep = await exec(word, "word.reply_comment", { comment_id: "c1", text: "Noted" });
   assert.equal(rep.replied, true);
 
   const edges = await exec(word, "word.read_headers_footers");
@@ -843,10 +844,10 @@ test("reply_comment without text, read_headers_footers undefined texts, update_h
 
 test("set_table_cell clearFill, bounds, undefined text; add_table_row null values; delete_table_row single row", async () => {
   const { word } = makeWord();
-  // Clear fill and omit text
+  // Clear fill and omit text -> preserves existing cell text
   const rClear = await exec(word, "word.set_table_cell", { table: 0, row: 0, col: 0, fill: "" });
   assert.equal(rClear.fill, "");
-  assert.equal(rClear.text, "");
+  assert.equal(rClear.text, "H1");
 
   // Out of bounds row and col
   await assert.rejects(() => exec(word, "word.set_table_cell", { table: 0, row: 9, col: 0, text: "x" }), (e) => e.code === CODES.BOUNDS);
@@ -873,9 +874,8 @@ test("insert_list covers null items, rollback on error (with failing cleanup syn
   const r1 = await exec(word, "word.insert_list", { items: [null, "Item 1"], location: "after_selection" });
   assert.equal(r1.items, 1);
 
-  // Non-standard location hits at?.index ?? 0 fallback; default end location hits resolved === -1 fallback
-  const r2 = await exec(word, "word.insert_list", { items: ["Item 2"], location: "custom" });
-  assert.equal(r2.paragraph, 1);
+  // Invalid location is refused; default end location hits resolved === -1 fallback
+  await assert.rejects(() => exec(word, "word.insert_list", { items: ["Item 2"], location: "custom" }), (e) => e.code === CODES.INVALID);
   const rEnd = await exec(word, "word.insert_list", { items: ["Item 3"] });
   assert.equal(typeof rEnd.paragraph, "number");
 
@@ -883,7 +883,7 @@ test("insert_list covers null items, rollback on error (with failing cleanup syn
   const { word: wFail } = makeWord({
     throwOnStartNewList: new Error("list failed"),
     onSync(n) {
-      if (n >= 3) throw new Error("cleanup sync failed");
+      if (n >= 4) throw new Error("cleanup sync failed");
     },
   });
   await assert.rejects(() => exec(wFail, "word.insert_list", { items: ["A", "B"] }), /list failed/);
@@ -941,9 +941,22 @@ test("set_page_setup validation errors and per_section restore (matching, skippi
   assert.deepEqual(r3.margins, { top: 36 });
 });
 
-test("delete_range handles GeneralException (object and string) and rethrows other errors", async () => {
+test("delete_range handles GeneralException (clears unremovable or rejects if clear also fails) and rethrows other errors", async () => {
+  const { word: wGenClear, state: sGenClear } = makeWord({
+    paragraphs: [
+      { text: "Table cell para", style: "Normal", throwOnDelete: { code: "GeneralException" } },
+      { text: "Keep", style: "Normal" },
+    ],
+  });
+  const cleared = await exec(wGenClear, "word.delete_range", { target: "paragraph", index: 0 });
+  assert.equal(sGenClear.paragraphs[0].text, "");
+  assert.match(cleared.note, /unremovable paragraph was cleared/);
+
   const { word: wGenObj } = makeWord({
-    paragraphs: [{ text: "TOC entry", style: "Normal", throwOnDelete: { code: "GeneralException" } }],
+    paragraphs: [
+      { text: "TOC entry", style: "Normal", throwOnDelete: { code: "GeneralException" }, onReplaceText() { throw { code: "GeneralException" }; } },
+      { text: "Keep", style: "Normal" },
+    ],
   });
   await assert.rejects(
     () => exec(wGenObj, "word.delete_range", { target: "paragraph", index: 0 }),
@@ -951,7 +964,10 @@ test("delete_range handles GeneralException (object and string) and rethrows oth
   );
 
   const { word: wGenStr } = makeWord({
-    paragraphs: [{ text: "TOC entry", style: "Normal", throwOnDelete: "GeneralException" }],
+    paragraphs: [
+      { text: "TOC entry", style: "Normal", throwOnDelete: "GeneralException", onReplaceText() { throw "GeneralException"; } },
+      { text: "Keep", style: "Normal" },
+    ],
   });
   await assert.rejects(
     () => exec(wGenStr, "word.delete_range", { target: "paragraph", index: 0 }),
@@ -959,7 +975,10 @@ test("delete_range handles GeneralException (object and string) and rethrows oth
   );
 
   const { word: wOther } = makeWord({
-    paragraphs: [{ text: "Other", style: "Normal", throwOnDelete: new Error("DiskFull") }],
+    paragraphs: [
+      { text: "Other", style: "Normal", throwOnDelete: new Error("DiskFull") },
+      { text: "Keep", style: "Normal" },
+    ],
   });
   await assert.rejects(
     () => exec(wOther, "word.delete_range", { target: "paragraph", index: 0 }),
@@ -981,8 +1000,9 @@ test("list_tracked_changes and set_track_changes handle undefined items/fields a
   await assert.rejects(() => exec(wSparse, "word.set_track_changes", { mode: "weird" }), (e) => e.code === CODES.INVALID);
   const rMode = await exec(wSparse, "word.set_track_changes", { mode: "TrackAll" });
   assert.equal(rMode.mode, "TrackAll");
-  const rDefaultMode = await exec(wSparse, "word.set_track_changes", {});
-  assert.equal(rDefaultMode.mode, "Off");
+  await assert.rejects(() => exec(wSparse, "word.set_track_changes", {}), (e) => e.code === CODES.INVALID);
+  const rOffMode = await exec(wSparse, "word.set_track_changes", { mode: "off" });
+  assert.equal(rOffMode.mode, "Off");
 });
 
 test("format_paragraph covers invalid align, highlight none, underline false, and undefined selection paragraphs", async () => {
@@ -1035,8 +1055,7 @@ test("style_table header_bold false and plain call", async () => {
   const { word } = makeWord();
   const r1 = await exec(word, "word.style_table", { table: 0, header_bold: false });
   assert.equal(r1.ok, true);
-  const r2 = await exec(word, "word.style_table", { table: 0 });
-  assert.equal(r2.ok, true);
+  await assert.rejects(() => exec(word, "word.style_table", { table: 0 }), (e) => e.code === CODES.INVALID);
 });
 
 test("document_audit detects empty paragraphs, heading skips, placeholders, >15 long sentences, fallback comments, and API errors", async () => {
@@ -1073,11 +1092,12 @@ test("document_audit detects empty paragraphs, heading skips, placeholders, >15 
   assert.equal("pending_tracked_changes" in auditErr, false);
 });
 
-test("apply_redline_diff covers no-op unchanged paragraph, undefined text/new_text, and fallback when hunk find is empty", async () => {
+test("apply_redline_diff covers no-op unchanged paragraph, undefined text/missing new_text, and fallback when hunk find is empty", async () => {
   const { word } = makeWord({
     paragraphs: [{ text: undefined, style: "Normal" }],
   });
-  const noop = await exec(word, "word.apply_redline_diff", { index: 0 });
+  await assert.rejects(() => exec(word, "word.apply_redline_diff", { index: 0 }), (e) => e.code === CODES.INVALID);
+  const noop = await exec(word, "word.apply_redline_diff", { index: 0, new_text: "" });
   assert.equal(noop.changed, false);
   assert.equal(noop.edits, 0);
 
@@ -1135,21 +1155,21 @@ test("add_table_column unsupported, merge_table_cells validation/bounds/unsuppor
   const { word: wNoCol } = makeWord({ noAddColumns: true, noMergeCells: true });
   await assert.rejects(() => exec(wNoCol, "word.add_table_column", { table: 0 }), (e) => e.code === CODES.UNSUPPORTED);
   await assert.rejects(
-    () => exec(wNoCol, "word.merge_table_cells", { top_row: 1, left_col: 0, bottom_row: 0, right_col: 0 }),
+    () => exec(wNoCol, "word.merge_table_cells", { table: 0, top_row: 1, left_col: 0, bottom_row: 0, right_col: 0 }),
     (e) => e.code === CODES.INVALID,
   );
   await assert.rejects(
-    () => exec(wNoCol, "word.merge_table_cells", { top_row: 0, left_col: 0, bottom_row: 5, right_col: 0 }),
+    () => exec(wNoCol, "word.merge_table_cells", { table: 0, top_row: 0, left_col: 0, bottom_row: 5, right_col: 0 }),
     (e) => e.code === CODES.BOUNDS,
   );
   await assert.rejects(
-    () => exec(wNoCol, "word.merge_table_cells", { top_row: 0, left_col: 0, bottom_row: 1, right_col: 1 }),
+    () => exec(wNoCol, "word.merge_table_cells", { table: 0, top_row: 0, left_col: 0, bottom_row: 1, right_col: 1 }),
     (e) => e.code === CODES.UNSUPPORTED,
   );
 
-  // Merge succeeds with omitted table arg
+  // Merge succeeds with explicit table arg
   const { word: wOk } = makeWord();
-  const merged = await exec(wOk, "word.merge_table_cells", { top_row: 0, left_col: 0, bottom_row: 1, right_col: 1 });
+  const merged = await exec(wOk, "word.merge_table_cells", { table: 0, top_row: 0, left_col: 0, bottom_row: 1, right_col: 1 });
   assert.equal(merged.table, 0);
 
   // Properties missing & sparse
@@ -1208,8 +1228,12 @@ test("captureInverse covers all verbs and edge cases", async () => {
     args: { style: "Heading 1", color: "#000000", size: 14, bold: false, italic: true, font: "Arial" },
   });
   assert.deepEqual(invStyle.args, { style: "Heading 1", color: "#003366", size: 16, bold: true, italic: false, font: "Calibri" });
-  assert.equal(
+  assert.deepEqual(
     await word.captureInverse({ verb: "word.set_style_format", args: { style: "Normal", color: "#112233", size: 12, bold: true, italic: true, font: "Arial" } }),
+    { verb: "word.set_style_format", args: { style: "Normal", color: "Auto" } },
+  );
+  assert.equal(
+    await word.captureInverse({ verb: "word.set_style_format", args: { style: "Normal", size: 12, bold: true, italic: true, font: "Arial" } }),
     null,
   );
   assert.equal(
@@ -1217,17 +1241,17 @@ test("captureInverse covers all verbs and edge cases", async () => {
     null,
   );
 
-  // apply_style: paragraph target (valid & out-of-bounds/missing index) and selection with undefined style
+  // apply_style: paragraph target (valid & out-of-bounds/missing index) and selection with undefined/mixed style
   const invParaStyle = await word.captureInverse({ verb: "word.apply_style", args: { target: "paragraph", index: 0, style: "Normal" } });
   assert.equal(invParaStyle.args.style, "Heading 1");
   const invParaOob = await word.captureInverse({ verb: "word.apply_style", args: { target: "paragraph", index: 99, style: "Normal" } });
-  assert.equal(invParaOob.args.style, "Normal");
+  assert.equal(invParaOob, null);
   const invParaNoIdx = await word.captureInverse({ verb: "word.apply_style", args: { target: "paragraph", style: "Normal" } });
-  assert.equal(invParaNoIdx.args.style, "Heading 1");
+  assert.equal(invParaNoIdx, null);
 
   const { word: wNoSelStyle } = makeWord({ selection: { text: "a", style: undefined } });
   const invSelStyle = await wNoSelStyle.captureInverse({ verb: "word.apply_style", args: { style: "Heading 1" } });
-  assert.equal(invSelStyle.args.style, "Normal");
+  assert.equal(invSelStyle, null);
 
   // update_headers_footers: header only, footer only, per_section
   const invHdr = await word.captureInverse({ verb: "word.update_headers_footers", args: { header: "New" } });
@@ -1368,7 +1392,7 @@ test("Word append/insert verbs provide 1-click Undo inverses and multi-paragraph
   assert.equal(VERBS["word.delete_range"].preview({ target: "paragraph", count: 2 }), "Delete 2 paragraphs from ¶0");
   assert.equal(VERBS["word.delete_range"].preview({ target: "paragraph", index: 0 }), "Delete ¶0");
 
-  const { word, state } = makeWord({ paragraphs: [{ text: "Intro" }] });
+  const { word, state } = makeWord({ paragraphs: [{ text: "Intro" }], selection: { text: "Intro", style: "Normal", paraText: "Intro" } });
 
   // word.append_paragraphs -> inverse deletes the appended count
   assert.equal(await word.captureInverse({ verb: "word.append_paragraphs", args: { paragraphs: [] } }), null);
@@ -1401,23 +1425,20 @@ test("Word append/insert verbs provide 1-click Undo inverses and multi-paragraph
     verb: "word.delete_range",
     args: { target: "paragraph", index: 0 },
   });
-  assert.deepEqual(await word.captureInverse({ verb: "word.insert_heading", args: { text: "H", location: "before_paragraph" } }), {
-    verb: "word.delete_range",
-    args: { target: "paragraph", index: 0 },
-  });
+  assert.equal(await word.captureInverse({ verb: "word.insert_heading", args: { text: "H", location: "before_paragraph" } }), null);
   assert.deepEqual(await word.captureInverse({ verb: "word.insert_heading", args: { text: "H", location: "after_paragraph", index: 0 } }), {
     verb: "word.delete_range",
     args: { target: "paragraph", index: 1 },
   });
-  assert.deepEqual(await word.captureInverse({ verb: "word.insert_heading", args: { text: "H", location: "after_paragraph" } }), {
-    verb: "word.delete_range",
-    args: { target: "paragraph", index: 1 },
-  });
+  assert.equal(await word.captureInverse({ verb: "word.insert_heading", args: { text: "H", location: "after_paragraph" } }), null);
   assert.deepEqual(await word.captureInverse({ verb: "word.insert_heading", args: { text: "H" } }), {
     verb: "word.delete_range",
     args: { target: "paragraph", index: 1 },
   });
-  assert.equal(await word.captureInverse({ verb: "word.insert_heading", args: { text: "H", location: "after_selection" } }), null);
+  assert.deepEqual(await word.captureInverse({ verb: "word.insert_heading", args: { text: "H", location: "after_selection" } }), {
+    verb: "word.delete_range",
+    args: { target: "paragraph", index: 1 },
+  });
 
   // word.insert_list (start, end, after_selection, empty)
   assert.deepEqual(await word.captureInverse({ verb: "word.insert_list", args: { items: ["A", "B"], location: "start" } }), {
@@ -1428,7 +1449,10 @@ test("Word append/insert verbs provide 1-click Undo inverses and multi-paragraph
     verb: "word.delete_range",
     args: { target: "paragraph", index: 1, count: 2 },
   });
-  assert.equal(await word.captureInverse({ verb: "word.insert_list", args: { items: ["A"], location: "after_selection" } }), null);
+  assert.deepEqual(await word.captureInverse({ verb: "word.insert_list", args: { items: ["A"], location: "after_selection" } }), {
+    verb: "word.delete_range",
+    args: { target: "paragraph", index: 1, count: 1 },
+  });
   assert.equal(await word.captureInverse({ verb: "word.insert_list", args: {} }), null);
 
   // word.apply_redline_diff enables Track Changes by default and respects track: false
@@ -1453,18 +1477,20 @@ test("Word paragraph-anchored insert_text/insert_table/insert_comment, literal n
   // replace_paragraph reports Track Changes note & normalises literal \n while keeping Windows paths
   const rep = await word.execute({ verb: "word.replace_paragraph", args: { index: 0, text: "Line1\\nLine2 C:\\new\\file" } });
   assert.match(rep.note, /Track Changes is active/);
-  assert.equal(state.paragraphs[0].text, "Line1\nLine2 C:\\new\\file");
+  assert.equal(state.paragraphs[0].text, "Line1");
+  assert.equal(state.paragraphs.at(-1).text, "Line2 C:\\new\\file");
+  assert.equal(rep.anchor, wordAnchor(0, "Line1"));
 
   // insert_text before_paragraph & after_paragraph (plus bounds error & captureInverse)
   await assert.rejects(() => word.execute({ verb: "word.insert_text", args: { text: "X", location: "before_paragraph", index: 99 } }), /no paragraph 99/);
   const insBefore = await word.execute({ verb: "word.insert_text", args: { text: "Before\\nZero", location: "before_paragraph", index: 0, style: "Normal" } });
   assert.equal(insBefore.paragraph, 0);
-  const insAfter = await word.execute({ verb: "word.insert_text", args: { text: "AfterZero", location: "after_paragraph" } });
+  const insAfter = await word.execute({ verb: "word.insert_text", args: { text: "AfterZero", location: "after_paragraph", index: 0 } });
   assert.equal(insAfter.paragraph, 1);
   assert.deepEqual(await word.captureInverse({ verb: "word.insert_text", args: { text: "X", location: "before_paragraph", index: 2 } }), { verb: "word.delete_range", args: { target: "paragraph", index: 2 } });
-  assert.deepEqual(await word.captureInverse({ verb: "word.insert_text", args: { text: "X", location: "before_paragraph" } }), { verb: "word.delete_range", args: { target: "paragraph", index: 0 } });
+  assert.equal(await word.captureInverse({ verb: "word.insert_text", args: { text: "X", location: "before_paragraph" } }), null);
   assert.deepEqual(await word.captureInverse({ verb: "word.insert_text", args: { text: "X", location: "after_paragraph", index: 1 } }), { verb: "word.delete_range", args: { target: "paragraph", index: 2 } });
-  assert.deepEqual(await word.captureInverse({ verb: "word.insert_text", args: { text: "X", location: "after_paragraph" } }), { verb: "word.delete_range", args: { target: "paragraph", index: 1 } });
+  assert.equal(await word.captureInverse({ verb: "word.insert_text", args: { text: "X", location: "after_paragraph" } }), null);
   assert.equal(await word.captureInverse({ verb: "word.insert_text", args: { text: "X", location: "before_selection" } }), null);
 
   // insert_table start, before_paragraph, after_paragraph, bounds error
@@ -1473,7 +1499,7 @@ test("Word paragraph-anchored insert_text/insert_table/insert_comment, literal n
   assert.equal(tblStart.paragraph, 0);
   const tblBefore = await word.execute({ verb: "word.insert_table", args: { rows: 1, cols: 2, location: "before_paragraph", index: 0 } });
   assert.equal(tblBefore.paragraph, 0);
-  const tblAfter = await word.execute({ verb: "word.insert_table", args: { rows: 1, cols: 2, location: "after_paragraph" } });
+  const tblAfter = await word.execute({ verb: "word.insert_table", args: { rows: 1, cols: 2, location: "after_paragraph", index: 0 } });
   assert.equal(tblAfter.paragraph, 1);
 
   // insert_comment with paragraph index (and bounds error) + selection fallback
@@ -1481,8 +1507,7 @@ test("Word paragraph-anchored insert_text/insert_table/insert_comment, literal n
   const cIdx = await word.execute({ verb: "word.insert_comment", args: { index: 0, text: "Check ¶0" } });
   assert.equal(cIdx.paragraph, 0);
   assert.ok(cIdx.anchor);
-  const cIdxEmpty = await word.execute({ verb: "word.insert_comment", args: { index: 0 } });
-  assert.equal(cIdxEmpty.paragraph, 0);
+  await assert.rejects(() => word.execute({ verb: "word.insert_comment", args: { index: 0 } }), (e) => e.code === CODES.INVALID);
   const cSel = await word.execute({ verb: "word.insert_comment", args: { text: "Selection note" } });
   assert.equal(typeof cSel.on_text, "string");
 
@@ -1496,7 +1521,7 @@ test("Word paragraph-anchored insert_text/insert_table/insert_comment, literal n
   assert.equal(typeof ccEnd.paragraph, "number");
   const ccBefore = await word.execute({ verb: "word.insert_content_control", args: { tag: "t_bef", location: "before_paragraph", index: 0, text: "Before" } });
   assert.equal(ccBefore.paragraph, 0);
-  const ccAfter = await word.execute({ verb: "word.insert_content_control", args: { tag: "t_aft", location: "after_paragraph" } });
+  const ccAfter = await word.execute({ verb: "word.insert_content_control", args: { tag: "t_aft", location: "after_paragraph", index: 0 } });
   assert.equal(ccAfter.paragraph, 1);
   const ccSel = await word.execute({ verb: "word.insert_content_control", args: { tag: "t_sel", location: "selection", text: "SelText" } });
   assert.equal(ccSel.tag, "t_sel");
@@ -1969,16 +1994,17 @@ test("Fix 6: search_replace handles >255-char, multiline, Word-error queries, al
   assert.equal(state.paragraphs[1].text, "Intro SHORT outro");
   assert.equal(state.paragraphs[1].style, "Heading 2");
 
-  // Multiline query & no-match paragraph fallback
-  const rMulti = await exec(word, "word.search_replace", { query: "Line1\nLine2", replace: "Merged\\nLine" });
-  assert.equal(rMulti.replaced, 1);
-  assert.equal(state.paragraphs[2].text, "Merged\nLine stays");
+  // Multiline query is rejected with CODES.INVALID; no-match >255-char paragraph fallback returns 0
+  await assert.rejects(
+    () => exec(word, "word.search_replace", { query: "Line1\nLine2", replace: "Merged\\nLine" }),
+    (e) => e.code === CODES.INVALID,
+  );
   const rMiss = await exec(word, "word.search_replace", { query: "x".repeat(260), replace: "y" });
   assert.equal(rMiss.replaced, 0);
 
-  // Native search throwing SearchStringInvalidOrTooLong falls back; other errors rethrow
+  // Caret query routes to literal fallback; native search throwing SearchStringInvalidOrTooLong falls back; other errors rethrow
   let errToThrow = { code: "SearchStringInvalidOrTooLong" };
-  const pCaret = [{ text: "x^2 + y^2", style: "Normal", load() {}, insertText(t) { this.text = t; return {}; } }];
+  const pCaret = [{ text: "x^2 + y^2 + alpha", style: "Normal", load() {}, insertText(t) { this.text = t; return {}; } }];
   const wSearchErr = createWordAdapter({
     Word: {
       async run(fn) {
@@ -1996,7 +2022,10 @@ test("Fix 6: search_replace handles >255-char, multiline, Word-error queries, al
   });
   const rCaret = await exec(wSearchErr, "word.search_replace", { query: "x^2", replace: "x²" });
   assert.equal(rCaret.replaced, 1);
-  assert.equal(pCaret[0].text, "x² + y^2");
+  assert.equal(pCaret[0].text, "x² + y^2 + alpha");
+  const rSearchFb = await exec(wSearchErr, "word.search_replace", { query: "alpha", replace: "beta" });
+  assert.equal(rSearchFb.replaced, 1);
+  assert.equal(pCaret[0].text, "x² + y^2 + beta");
   errToThrow = new Error("DiskFull");
   await assert.rejects(() => exec(wSearchErr, "word.search_replace", { query: "x", replace: "y" }), /DiskFull/);
 
@@ -2353,7 +2382,7 @@ test("Fix 10: insert_ooxml handles <?xml?>/<?mso-application?> packages, bare <w
   // 5. insert_ooxml deletes orphan blank anchor paragraph when insertOoxml fails at location: "end" (even if cleanup sync also rejects)
   const { word: wFailXml, state: sFailXml } = makeWord({
     onInsertOoxml() { throw new Error("corrupt OOXML"); },
-    onSync(n) { if (n >= 3) throw new Error("cleanup sync failed"); },
+    onSync(n) { if (n >= 4) throw new Error("cleanup sync failed"); },
   });
   const countBefore = sFailXml.paragraphs.length;
   await assert.rejects(() => exec(wFailXml, "word.insert_ooxml", { ooxml: "<w:p><w:r><w:t>Bad</w:t></w:r></w:p>" }), /corrupt OOXML/);

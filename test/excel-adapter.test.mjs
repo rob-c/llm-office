@@ -24,7 +24,7 @@ test("the snapshot is a short map of the workbook, not a dump of it", async () =
   const snapshot = await run(excel, "excel.snapshot");
   assert.match(snapshot.snapshot, /^# workbook \(Excel\)/);
   assert.match(snapshot.snapshot, /Sheets \(1\)/);
-  assert.match(snapshot.snapshot, /Sheet1 — used A1:B2 {2}← active/);
+  assert.match(snapshot.snapshot, /Sheet1 — used A1:B2; tables: Sales; charts: 1 {2}← active/);
 });
 
 test("the snapshot names the named ranges and the selection", async () => {
@@ -37,7 +37,7 @@ test("the snapshot names the named ranges and the selection", async () => {
 test("the sheet list carries each sheet's used range and size", async () => {
   const { excel } = adapter();
   assert.deepEqual(await run(excel, "excel.list_sheets"), {
-    sheets: [{ name: "Sheet1", used_range: "A1:B2", rows: 2, cols: 2 }],
+    sheets: [{ name: "Sheet1", used_range: "A1:B2", rows: 2, cols: 2, visibility: "Visible" }],
   });
 });
 
@@ -249,8 +249,8 @@ test("merging cells reports that it merged", async () => {
 
 test("a table is created with the name that was asked for", async () => {
   const { excel } = adapter();
-  const table = await run(excel, "excel.create_table", { sheet: "Sheet1", address: "A1:B2", name: "T9" });
-  assert.equal(table.table, "T9");
+  const table = await run(excel, "excel.create_table", { sheet: "Sheet1", address: "A1:B2", name: "SalesTbl" });
+  assert.equal(table.table, "SalesTbl");
   assert.equal(table.address, "A1:B2");
 });
 

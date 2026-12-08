@@ -75,7 +75,7 @@ test("a sheet can be named in the range, in Excel's own quoting", () => {
   assert.deepEqual(splitSheetRange("'O''Brien'!A1"), { sheet: "O'Brien", range: "A1" });
   assert.deepEqual(splitSheetRange(""), { sheet: "", range: "" });
   assert.deepEqual(splitSheetRange(null), { sheet: "", range: "" });
-  assert.deepEqual(splitSheetRange("Sheet2!A1", "Sheet3"), { sheet: "Sheet3", range: "Sheet2!A1" });
+  assert.deepEqual(splitSheetRange("Sheet2!A1", "Sheet3"), { sheet: "Sheet3", range: "A1" });
   // A single quote at each end of a one-character name is not a quote pair to strip.
   assert.deepEqual(splitSheetRange("'!A1"), { sheet: "'", range: "A1" });
 });
@@ -384,7 +384,7 @@ test("a table goes into Word at the selection, the start or the end", async () =
 
   assert.deepEqual(await host.wordInsertTable({ rows }), { ok: true, rows: 2, cols: 2, location: "Selection" });
   assert.equal(word.state.inserted[0].target, "selection");
-  assert.equal(word.state.inserted[0].location, "Replace", "the selection is replaced, not extended");
+  assert.equal(word.state.inserted[0].location, "After", "selection table insertion uses After (not invalid Replace)");
 
   await host.wordInsertTable({ rows, location: "Start" });
   assert.equal(word.state.inserted[1].target, "body");
@@ -506,4 +506,223 @@ test("a host that answers and then throws is answered, not failed", async () => 
     }).Office,
   );
   assert.deepEqual(await host.readSelection(), { text: "answered first", available: true });
+});
+
+// ─────────────────────────────────────────── R2 office-host hardening & edge cases
+
+test("withRunTimeout rejects a hanging Excel.run or Word.run after 12s", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const hangingExcel = createOfficeHost(null, { Excel: { run: () => new Promise(() => {}) } });
+  const pExcel = hangingExcel.excelGetWorkbookInfo();
+  t.mock.timers.tick(12_000);
+  await assert.rejects(() => pExcel, /did not answer in time/);
+
+  const hangingWord = createOfficeHost(null, { Word: { run: () => new Promise(() => {}) } });
+  const pWord = hangingWord.wordReadDocument();
+  t.mock.timers.tick(12_000);
+  await assert.rejects(() => pWord, /did not answer in time/);
+});
+
+test("PowerPoint with PowerPoint.run is marked available even without Common API", () => {
+  const powerpoint = { run: async (cb) => cb({}) };
+  const host = createOfficeHost(null, { PowerPoint: powerpoint });
+  assert.equal(host.kind, "powerpoint");
+  assert.equal(host.available, true);
+});
+
+test("maybeNumber preserves 16+ digit numeric IDs as strings", () => {
+  assert.deepEqual(parseTextForExcel("4111111111111111").matrix, [["4111111111111111"]]);
+  assert.deepEqual(parseTextForExcel("123456789012345").matrix, [[123456789012345]]);
+  assert.deepEqual(parseTextForExcel("1234567890123456.5").matrix, [["1234567890123456.5"]]);
+});
+
+test("excelWriteRange escapes decorative = strings while keeping real formulas", async () => {
+  const { host } = excelPane();
+  const res = await host.excelWriteRange({
+    range: "A1",
+    values: [["=== Notes ===", "=", "=   ", "=SUM(B1:B2)", 42]],
+  });
+  assert.deepEqual(res.formulas[0], ["'=== Notes ===", "'=", "'=   ", "=SUM(B1:B2)", 42]);
+});
+
+test("excelGetWorkbookInfo isolates getSelectedRange failure (chart/shape selected) and excelReadRange respects sheet without range", async () => {
+  const { host, excel } = excelPane({ used: { address: "A1:B2", rowCount: 2, columnCount: 2, values: [["k", "v"], ["x", 1]] } });
+  excel.workbook.getSelectedRange = () => {
+    throw new Error("selection is a chart");
+  };
+  const info = await host.excelGetWorkbookInfo();
+  assert.equal(info.selection, null);
+  assert.equal(info.activeSheet, "Sheet1");
+
+  // Sheet with usedRange and empty range reads usedRange
+  const usedRead = await host.excelReadRange({ sheet: "Sheet1" });
+  assert.equal(usedRead.sheet, "Sheet1");
+  assert.deepEqual(usedRead.values, [["k", "v"], ["x", 1]]);
+
+  // Empty sheet with empty range returns empty result (isNullObject)
+  const emptyRead = await host.excelReadRange({ sheet: "Sheet2" });
+  assert.equal(emptyRead.sheet, "Sheet2");
+  assert.equal(emptyRead.rowCount, 0);
+  assert.deepEqual(emptyRead.values, []);
+});
+
+test("excelFormatRange bounds giant whole-column numberFormat and skips inside borders on 1-row/1-col ranges", async () => {
+  // Case 1: whole-column range with getIntersectionOrNullObject narrowing to small usedRange
+  let capturedInter = null;
+  const makeBigHost = ({ interNull = false, interRows = 5, interCols = 1, hasInter = true } = {}) => {
+    let lastTarget = null;
+    const ws = {
+      name: "Sheet1",
+      load() {},
+      getUsedRangeOrNullObject: () => ({ isNullObject: false, rowCount: interRows, columnCount: interCols }),
+      getRange: () => {
+        const range = {
+          address: "Sheet1!A:A",
+          rowCount: 10000,
+          columnCount: 1,
+          worksheet: ws,
+          numberFormat: null,
+          format: { font: {}, fill: {}, borders: { getItem: () => ({ style: null, weight: null }) } },
+          load() {},
+          getCell: () => range,
+          getResizedRange: (r, c) => {
+            const sub = { rowCount: r + 1, columnCount: c + 1, numberFormat: null };
+            lastTarget = sub;
+            return sub;
+          },
+          ...(hasInter
+            ? {
+                getIntersectionOrNullObject: () => {
+                  const inter = {
+                    isNullObject: interNull,
+                    rowCount: interRows,
+                    columnCount: interCols,
+                    numberFormat: null,
+                    load() {},
+                    getCell: () => inter,
+                    getResizedRange: (r, c) => {
+                      const sub = { rowCount: r + 1, columnCount: c + 1, numberFormat: null };
+                      lastTarget = sub;
+                      return sub;
+                    },
+                  };
+                  capturedInter = inter;
+                  return inter;
+                },
+              }
+            : {}),
+        };
+        return range;
+      },
+    };
+    const host = createOfficeHost(
+      { context: { host: "excel" } },
+      {
+        Excel: {
+          run: async (cb) =>
+            cb({
+              workbook: { worksheets: { getActiveWorksheet: () => ws, getItem: () => ws } },
+              sync: async () => {},
+            }),
+        },
+      },
+    );
+    return { host, getLastTarget: () => lastTarget };
+  };
+
+  const h1 = makeBigHost({ interNull: false, interRows: 5, interCols: 1 });
+  await h1.host.excelFormatRange({ range: "A:A", numberFormat: "0.00" });
+  assert.equal(capturedInter.numberFormat.length, 5);
+  assert.equal(capturedInter.numberFormat[0].length, 1);
+
+  // Case 2: intersection is null -> falls back to bounded slice (100x1)
+  const h2 = makeBigHost({ interNull: true });
+  await h2.host.excelFormatRange({ range: "A:A", numberFormat: "0.00" });
+  assert.equal(h2.getLastTarget().numberFormat.length, 100);
+  assert.equal(h2.getLastTarget().numberFormat[0].length, 1);
+
+  // Case 3: host lacks getIntersectionOrNullObject -> bounded slice
+  const h3 = makeBigHost({ hasInter: false });
+  await h3.host.excelFormatRange({ range: "A:A", numberFormat: "0.00" });
+  assert.equal(h3.getLastTarget().numberFormat.length, 100);
+
+  // Case 4: 1x1 range skips InsideHorizontal and InsideVertical borders
+  const single = excelPane({ selection: { address: "A1", rowCount: 1, columnCount: 1, values: [["x"]] } });
+  await single.host.excelFormatRange({ borders: "thin" });
+  const edges = [...single.excel.workbook.selection.format.borders.applied.keys()];
+  assert.ok(!edges.includes("InsideHorizontal"));
+  assert.ok(!edges.includes("InsideVertical"));
+  assert.deepEqual(edges, ["EdgeTop", "EdgeBottom", "EdgeLeft", "EdgeRight"]);
+});
+
+test("Word host uses Word.run for readSelection, insertText, case-insensitive wordInsertTable, and isolated body.tables", async () => {
+  let insertedText = null;
+  let selectionText = "selected clause";
+  const word = {
+    run: async (cb) =>
+      cb({
+        document: {
+          body: {
+            text: "Hello Word",
+            load() {},
+            paragraphs: { items: [{}, {}], load() {} },
+            tables: { getCount: () => ({ value: 3 }) },
+            insertTable() {},
+          },
+          getSelection: () => ({
+            text: selectionText,
+            load() {},
+            insertText(t, loc) {
+              insertedText = { t, loc };
+            },
+            insertTable() {},
+          }),
+        },
+        sync: async () => {},
+      }),
+  };
+  const host = createOfficeHost({ context: { host: "word" } }, { Word: word });
+
+  assert.deepEqual(await host.readSelection(), { text: "selected clause", available: true });
+  selectionText = null;
+  assert.deepEqual(await host.readSelection(), { text: "", available: true });
+
+  assert.deepEqual(await host.insertText("new words"), { ok: true });
+  assert.deepEqual(insertedText, { t: "new words", loc: "Replace" });
+
+  // getCount path in wordReadDocument
+  const doc = await host.wordReadDocument();
+  assert.equal(doc.tableCount, 3);
+  assert.equal(doc.paragraphCount, 2);
+
+  // body.tables throwing (WordApi < 1.3) falls back cleanly to tableCount: 0
+  const oldWord = createOfficeHost(
+    { context: { host: "word" } },
+    {
+      Word: {
+        run: async (cb) =>
+          cb({
+            document: {
+              body: {
+                text: "Old Word",
+                load() {},
+                paragraphs: { items: [{}], load() {} },
+                get tables() {
+                  throw new Error("WordApi 1.3 required");
+                },
+              },
+            },
+            sync: async () => {},
+          }),
+      },
+    },
+  );
+  assert.deepEqual(await oldWord.wordReadDocument(), { text: "Old Word", truncated: false, paragraphCount: 1, tableCount: 0 });
+
+  // Case-insensitive location normalization in wordInsertTable
+  const w = createWordHost();
+  const wh = createOfficeHost({ context: { host: "word" } }, { Word: w.Word });
+  assert.equal((await wh.wordInsertTable({ rows: [["a"]], location: "start" })).location, "Start");
+  assert.equal((await wh.wordInsertTable({ rows: [["a"]], location: "END" })).location, "End");
+  assert.equal((await wh.wordInsertTable({ rows: [["a"]], location: null })).location, "Selection");
 });

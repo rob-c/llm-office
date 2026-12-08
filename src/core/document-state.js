@@ -57,15 +57,23 @@ export function describeDelta(before = {}, after = {}) {
   for (const name of beforeSheets.keys()) {
     if (!afterSheets.has(name)) lines.push(`sheet “${name}” is gone`);
   }
+  const beforeOrder = [...beforeSheets.keys()].filter((name) => afterSheets.has(name));
+  const afterOrder = [...afterSheets.keys()].filter((name) => beforeSheets.has(name));
+  if (beforeOrder.length > 1 && beforeOrder.some((name, i) => afterOrder[i] !== name)) {
+    lines.push("sheets were reordered");
+  }
 
   if (typeof before.paragraphs === "number" && typeof after.paragraphs === "number" && before.paragraphs !== after.paragraphs) {
     lines.push(`the document went from ${before.paragraphs} to ${after.paragraphs} paragraphs`);
   }
+  if (typeof before.words === "number" && typeof after.words === "number" && before.words !== after.words) {
+    lines.push(`the document went from ${before.words} to ${after.words} words`);
+  }
   if (typeof before.slides === "number" && typeof after.slides === "number" && before.slides !== after.slides) {
     lines.push(`the deck went from ${before.slides} to ${after.slides} slides`);
   }
-  if (Array.isArray(before.slideTitles) && Array.isArray(after.slideTitles)) {
-    const changed = after.slideTitles.filter((title, i) => before.slideTitles[i] !== undefined && before.slideTitles[i] !== title);
+  if (Array.isArray(before.slideTitles) && Array.isArray(after.slideTitles) && before.slideTitles.length === after.slideTitles.length) {
+    const changed = after.slideTitles.filter((title, i) => before.slideTitles[i] !== title);
     if (changed.length) lines.push(`${changed.length} slide title${changed.length === 1 ? "" : "s"} changed`);
   }
 

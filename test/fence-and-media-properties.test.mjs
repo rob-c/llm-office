@@ -35,8 +35,8 @@ const DANGEROUS = [
   ['=IMAGE("https://example.com/a.png")', "excel"],
   ['=RTD("prog.id",,"topic")', "excel"],
   ["=[Book2.xlsx]Sheet1!A1", "excel"],
-  ["file:///tmp/secrets.csv", "excel"],
-  ["\\\\server\\share\\book.xlsx", "excel"],
+  ["=file:///tmp/secrets.csv", "excel"],
+  ["=\\\\server\\share\\book.xlsx", "excel"],
   ['{INCLUDETEXT "C:\\\\a.docx"}', "word"],
   ['{INCLUDEPICTURE "https://x/a.png"}', "word"],
   ["{DDE excel|sheet!a1}", "word"],
@@ -106,13 +106,12 @@ for (const [index, args] of TREES.entries()) {
   });
 }
 
-test("the same markup is a link in an email draft and a fetched part in a document", () => {
+test("the same markup is a link in an email draft and a fetched part in Word/PowerPoint OOXML", () => {
   const markup = '<a href="https://example.com/report">the report</a>';
-  // Outlook may carry it: a hyperlink in a draft is only followed when somebody clicks it.
+  // Outlook and Excel allow plain HTML/link prose; Word/PowerPoint OOXML rules catch remote targets.
   assert.equal(externalReferenceIn(markup, "outlook"), null);
-  // Excel, Word and PowerPoint read it as an OOXML part that points somewhere else, which is what
-  // the fence exists to stop.
-  for (const host of ["excel", "word", "powerpoint"]) assert.equal(externalReferenceIn(markup, host)?.id, "ooxml-remote-target", host);
+  assert.equal(externalReferenceIn(markup, "excel"), null);
+  for (const host of ["word", "powerpoint"]) assert.equal(externalReferenceIn(markup, host)?.id, "ooxml-remote-target", host);
 });
 
 test("a hyperlink written by the hyperlink verb is not an OOXML part and passes the fence", () => {

@@ -102,7 +102,7 @@ test("a stored record never carries a megabyte of base64", () => {
   const record = normaliseRecord({
     messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }] }],
   });
-  assert.equal(record.messages[0].content[0].image_url.url, "[image omitted in saved history]");
+  assert.deepEqual(record.messages[0].content[0], { type: "text", text: "[image omitted in saved history]" });
 });
 
 test("restore points are normalised with their change ids", () => {
@@ -130,7 +130,9 @@ test("when a record is too big, long tool results are trimmed first", () => {
     { messages: [{ role: "tool", content: "z".repeat(2000) }], transcript: [{ kind: "user", text: "hi" }] },
     { maxBytes: 1200 },
   );
-  assert.match(compacted.messages[0].content, /\[truncated in saved history\]$/);
+  const parsed = JSON.parse(compacted.messages[0].content);
+  assert.equal(parsed.truncated, true);
+  assert.equal(parsed.note, "truncated in saved history");
 });
 
 test("a long thinking trace is trimmed after the tool results", () => {

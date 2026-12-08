@@ -79,11 +79,11 @@ test("a table at the start of the document goes on the body too", async () => {
   assert.equal(inserted[0].where, "body");
 });
 
-test("a table anywhere else replaces the selection, which is where the person is looking", async () => {
+test("a table anywhere else inserts after the selection, which is where the person is looking", async () => {
   const { host, inserted } = hostFor();
   await host.wordInsertTable({ rows: [["a"]], location: "Selection" });
   assert.equal(inserted[0].where, "selection");
-  assert.equal(inserted[0].location, "Replace");
+  assert.equal(inserted[0].location, "After");
 });
 
 test("with no location named, the selection is used", async () => {

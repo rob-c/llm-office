@@ -16,19 +16,35 @@ export const SKILL_TOOLS = new Set(["meta.skills_list", "meta.skills_load", "met
  * @param {() => Array<{name, description, hosts?}>} opts.skills  what is installed, for this host
  * @param {(name: string) => Promise<string>} opts.load          a skill's body, by its exact name
  */
-export function createSkillTools({ host = null, skills = () => [], load }) {
-  const installed = () => skills() ?? [];
+function normaliseHost(host) {
+  if (!host) return null;
+  const h = String(host).toLowerCase();
+  return h === "ppt" ? "powerpoint" : h;
+}
+
+export function createSkillTools({ host = null, skills = () => [], load, supportedVerbs = null }) {
+  const canonicalHost = normaliseHost(host);
+  const matchesHost = (s) => {
+    const hosts = (s?.hosts ?? []).map(normaliseHost).filter(Boolean);
+    return !canonicalHost || !hosts.length || hosts.includes(canonicalHost);
+  };
+  const allInstalled = () => skills() ?? [];
+  const prioritised = () => {
+    const all = allInstalled();
+    return canonicalHost ? [...all.filter(matchesHost), ...all.filter((s) => !matchesHost(s))] : all;
+  };
 
   /** A name as the model wrote it — exact, spaces/underscores for hyphens, or short slug without host prefix. */
   const resolve = (wanted) => {
     const w = String(wanted ?? "").trim().replace(/^\/+/, "");
     const norm = (s) => String(s).toLowerCase().replace(/[\s_]+/g, "-");
-    const stripHost = (s) => norm(s).replace(/^(excel|word|ppt|outlook)-/, "");
+    const stripHost = (s) => norm(s).replace(/^(excel|word|ppt|powerpoint|outlook)-/, "");
     const wn = norm(w);
+    const ordered = prioritised();
     return (
-      installed().find((s) => s.name === w) ??
-      installed().find((s) => norm(s.name) === wn) ??
-      installed().find((s) => stripHost(s.name) === wn) ??
+      ordered.find((s) => s.name === w) ??
+      ordered.find((s) => norm(s.name) === wn) ??
+      ordered.find((s) => stripHost(s.name) === wn) ??
       null
     );
   };
@@ -38,10 +54,16 @@ export function createSkillTools({ host = null, skills = () => [], load }) {
 
     async run(name, args = {}) {
       if (name === "meta.skills_list") {
-        return { skills: installed().map(({ name: n, description }) => ({ name: n, description })) };
+        return { skills: prioritised().map(({ name: n, description }) => ({ name: n, description })) };
       }
       if (name === "meta.skills_suggest") {
-        const found = suggestSkills({ request: args.request ?? "", host: args.host ?? host, skills: installed(), limit: 3 });
+        const found = suggestSkills({
+          request: args.request ?? "",
+          host: normaliseHost(args.host) ?? canonicalHost,
+          skills: allInstalled(),
+          supportedVerbs,
+          limit: 3,
+        });
         return found.length
           ? { suggestions: found.map(({ name: n, description, reason }) => ({ name: n, description, reason })) }
           : { suggestions: [], note: "no installed skill fits this request; do it directly with the document's own tools" };
@@ -50,7 +72,7 @@ export function createSkillTools({ host = null, skills = () => [], load }) {
         const skill = resolve(args.name);
         if (!skill) {
           // The list is the repair: a model that guessed "model-audit" can pick the real name.
-          const names = installed().map((s) => s.name);
+          const names = prioritised().map((s) => s.name);
           throw new HostError(CODES.INVALID, `there is no skill “${args.name ?? ""}”; installed here: ${names.join(", ") || "none"}`);
         }
         return { name: skill.name, body: await load(skill.name) };

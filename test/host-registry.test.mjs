@@ -225,8 +225,8 @@ test("a quoted sheet name is unquoted, and its doubled apostrophes undone", () =
   assert.deepEqual(splitSheetRange("'It''s'!A1"), { sheet: "It's", range: "A1" });
 });
 
-test("an explicit sheet wins, and the range is taken as given", () => {
-  assert.deepEqual(splitSheetRange("Other!A1", "Sales"), { sheet: "Sales", range: "Other!A1" });
+test("an explicit sheet wins, and embedded sheet prefix is stripped from range", () => {
+  assert.deepEqual(splitSheetRange("Other!A1", "Sales"), { sheet: "Sales", range: "A1" });
 });
 
 test("a range with no sheet stays a range, with no sheet", () => {

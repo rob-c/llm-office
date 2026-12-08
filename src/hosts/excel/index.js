@@ -43,6 +43,8 @@ const CREATED = {
   "excel.create_table": { undo: "excel.delete_table", key: "table" },
   "excel.create_slicer": { undo: "excel.delete_slicer", key: "slicer" },
   "excel.add_image": { undo: "excel.delete_shape", key: "shape" },
+  "excel.add_sheet": { undo: "excel.delete_sheet", key: "sheet", argKey: "sheet" },
+  "excel.duplicate_sheet": { undo: "excel.delete_sheet", key: "to", argKey: "sheet" },
 };
 
 // The catalogue's summaries ↔ Excel.AggregationFunction.
@@ -93,14 +95,23 @@ export function chartType(name) {
 
 export const LIMITS = { readCells: 2000, writeCells: 5000, searchHits: 50, tableRows: 200 };
 
+function normaliseRows(values) {
+  if (!Array.isArray(values)) return [[values]];
+  if (values.length && !values.some(Array.isArray)) return [values];
+  return values.map((r) => (Array.isArray(r) ? r : [r]));
+}
+
 function toMatrix(values, rows, cols) {
-  const m = Array.isArray(values)
-    ? Array.isArray(values[0]) ? values : [values]
-    : [[values]];
+  const m = normaliseRows(values);
+  const rCount = rows ?? m.length;
+  const cCount = cols ?? widthOf(m);
   const out = [];
-  for (let r = 0; r < rows; r++) {
+  for (let r = 0; r < rCount; r++) {
     const row = [];
-    for (let c = 0; c < cols; c++) row.push(m[r]?.[c] ?? null);
+    for (let c = 0; c < cCount; c++) {
+      const v = m[r]?.[c];
+      row.push(v === null || v === undefined ? "" : v);
+    }
     out.push(row);
   }
   return out;
@@ -108,26 +119,90 @@ function toMatrix(values, rows, cols) {
 
 /** A value that must not be read as a formula: text starting with "=" gets Excel's text marker. */
 function asLiteral(value, { forceText = false } = {}) {
+  if (forceText) {
+    if (value === null || value === undefined || value === "") return value;
+    return `'${value}`;
+  }
   if (typeof value !== "string" || !value) return value;
-  if (forceText) return `'${value}`;
-  if (value.startsWith("=")) return `'${value}`;
+  if (value.startsWith("'") || value.startsWith("=")) return `'${value}`;
   // "+44 131 650 1000", "- not applicable", "@handle": Excel tries these as formulas
   // too. A signed number or signed currency value ("-$450.00") is still a number.
-  if (/^[+\-@]/.test(value) && !/^[+-]?(?:[£$€¥]\s*)?[\d.,\s]*\d[\d.,\s]*%?$/.test(value)) return `'${value}`;
+  if (/^[+\-@]/.test(value) && !/^[+-]?(?:[£$€¥]\s*)?[\d.,]*\d[\d.,]*%?$/.test(value)) return `'${value}`;
   return value;
+}
+
+const MONTH_NAME = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
+/** Strings Excel would silently coerce into numbers, booleans, dates, or times when written via formulas/values. */
+const NEEDS_TEXT_ESCAPE = new RegExp(
+  `^(?:0\\d+|[+-]?(?:[£$€¥]\\s*)?[\\d.,]*\\d[\\d.,]*(?:e[+-]?\\d+)?%?|[£$€¥]\\s*[+-]\\s*[\\d.,]*\\d[\\d.,]*%?|\\(\\s*(?:[£$€¥]\\s*)?[\\d.,]*\\d[\\d.,]*%?\\s*\\)|true|false|\\d{1,4}[/-]\\d{1,2}(?:[/-]\\d{1,4})?|${MONTH_NAME}[\\s/-]+\\d{1,4}(?:[\\s,/-]+\\d{1,4})?|\\d{1,4}[\\s/-]+${MONTH_NAME}(?:[\\s,/-]+\\d{1,4})?|\\d{1,2}:\\d{2}(?::\\d{2}(?:\\.\\d+)?)?(?:\\s*[ap]m)?)$`,
+  "i",
+);
+
+/** "'Q1 Sales'!B2:B9" → { sheet: "Q1 Sales", address: "B2:B9" }; "B2:B9" → { sheet: "", address: "B2:B9" } */
+export function splitAddress(text) {
+  const raw = String(text).trim();
+  const at = raw.lastIndexOf("!");
+  if (at === -1) return { sheet: "", address: raw.replace(/\$/g, "") };
+  const rawSheet = raw.slice(0, at).trim();
+  const sheet =
+    rawSheet.startsWith("'") && rawSheet.endsWith("'")
+      ? rawSheet.slice(1, -1).replace(/''/g, "'")
+      : rawSheet;
+  return { sheet, address: raw.slice(at + 1).trim().replace(/\$/g, "") };
+}
+
+/** Split an optional sheet-qualified address into { sheet, address } with a local range address. */
+export function resolveRef(sheet, address) {
+  if (!address) return { sheet: sheet ?? null, address };
+  const raw = String(address).trim();
+  if (!raw.includes("!")) return { sheet: sheet ?? null, address: raw };
+  const parsed = splitAddress(raw);
+  return { sheet: parsed.sheet || sheet || null, address: parsed.address };
+}
+
+/** Property name holding formulas on an Office.js Range (prefers ExcelApi 1.9 formulas2). */
+export function formulaProp(range) {
+  return "formulas2" in range ? "formulas2" : "formulas";
+}
+
+/** Read formulas from a loaded Range, falling back to `formulas` if `formulas2` is absent or not an array. */
+export function readFormulas(range) {
+  return "formulas2" in range && Array.isArray(range.formulas2) ? range.formulas2 : range.formulas;
+}
+
+/** Encode a captured (value, formula) cell pair so formulas and literal text survive write_formulas Undo. */
+export function restoreCell(v, f) {
+  if (typeof f === "string" && f.startsWith("=") && f !== v) return f;
+  if (f === v && typeof v === "string") {
+    return asLiteral(v, { forceText: NEEDS_TEXT_ESCAPE.test(v.trim()) });
+  }
+  return f !== undefined ? f : v;
 }
 
 /** Write formulas via ExcelApi 1.9 `formulas2` when available so dynamic arrays (FILTER/UNIQUE/SORT) do not get `@` implicit intersection. */
 function setFormulas(range, matrix) {
-  if ("formulas2" in range) range.formulas2 = matrix;
-  else range.formulas = matrix;
+  range[formulaProp(range)] = matrix;
 }
 
-/** Validate a number format string or 2D string[][] matrix (from read_format / Undo). */
+/** Validate a number format string or rectangular 2D (string|null)[][] matrix (from read_format / Undo). */
 function validateNumberFormat(value, label = "number_format") {
-  if (typeof value === "string") return value;
-  if (Array.isArray(value) && value.length > 0 && value.every((r) => Array.isArray(r) && r.length > 0 && r.every((c) => typeof c === "string"))) {
+  if (typeof value === "string") {
+    if (!value.trim()) throw new HostError(CODES.INVALID, `${label} cannot be empty; use a format string like "#,##0.00" or "General"`);
     return value;
+  }
+  if (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    Array.isArray(value[0]) &&
+    value[0].length > 0 &&
+    value.every(
+      (r) =>
+        Array.isArray(r) &&
+        r.length === value[0].length &&
+        r.every((c) => c === null || typeof c === "string"),
+    )
+  ) {
+    return value.map((r) => r.map((c) => (typeof c === "string" && !c.trim() ? "General" : c)));
   }
   throw new HostError(CODES.INVALID, `${label} must be a format string like "#,##0.00" or "0.0%", not ${typeof value}`);
 }
@@ -201,15 +276,15 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
   let locale;
 
   const run = async (fn) => {
-    let requestedSheet = null;
+    const requestedSheets = new Set();
     try {
       return await Excel.run(async (ctx) => {
-        ctx.__trackSheet = (name) => { requestedSheet = name; };
+        ctx.__trackSheet = (name) => { requestedSheets.add(name); };
         return await fn(ctx);
       });
     } catch (err) {
-      if (requestedSheet && (err?.code === "ItemNotFound" || /ItemNotFound/i.test(String(err?.message ?? "")))) {
-        let sheets = [];
+      if (requestedSheets.size && (err?.code === "ItemNotFound" || /ItemNotFound/i.test(String(err?.message ?? "")))) {
+        let sheets = null;
         try {
           sheets = await Excel.run(async (ctx) => {
             ctx.workbook.worksheets.load("items/name");
@@ -217,8 +292,17 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
             return (ctx.workbook.worksheets.items ?? []).map((s) => s.name);
           });
         } catch { /* best-effort sheet list */ }
-        const list = sheets.length ? `; this workbook has: ${sheets.join(", ")}` : "";
-        throw new HostError(CODES.INVALID, `there is no sheet “${requestedSheet}”${list}`);
+        if (sheets) {
+          const missing = [...requestedSheets].find(
+            (name) => !sheets.some((s) => s.toLowerCase() === String(name).toLowerCase()),
+          );
+          if (missing) {
+            const list = sheets.length ? `; this workbook has: ${sheets.join(", ")}` : "";
+            throw new HostError(CODES.INVALID, `there is no sheet “${missing}”${list}`);
+          }
+        } else {
+          throw new HostError(CODES.INVALID, `there is no sheet “${[...requestedSheets][0]}”`);
+        }
       }
       throw asHostError(err);
     }
@@ -306,7 +390,7 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
         const range = ws.getRange(address);
         range.load(["text", "values", "columnCount", "format/font/size"]);
         await ctx.sync();
-        const colCount = Math.min(Number(range.columnCount) || (range.text?.[0]?.length ?? 0), 26);
+        const colCount = Math.min(Number(range.columnCount) || (range.text?.[0]?.length ?? 0), 100);
         const colWidths = [];
         if (colCount > 0 && typeof range.getColumn === "function") {
           const cols = [];
@@ -332,7 +416,7 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
             if (!text) return;
             const col = start.col + c;
             if (columns.includes(col)) return;
-            if (ONLY_HASHES.test(text)) {
+            if (ONLY_HASHES.test(text) && typeof vals[r]?.[c] !== "string") {
               columns.push(col);
               return;
             }
@@ -373,9 +457,11 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     let timer;
     const work = Excel.run(async (ctx) => {
       const app = ctx.workbook.application;
-      app.load("calculationMode");
-      await ctx.sync();
-      manual = app.calculationMode === "Manual";
+      try {
+        app.load("calculationMode");
+        await ctx.sync();
+        manual = app.calculationMode === "Manual";
+      } catch { /* ExcelApi < 1.9 has no calculationMode */ }
       app.calculate("Recalculate");
       await ctx.sync();
     });
@@ -416,9 +502,10 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
   async function tableOf(ctx, args = {}) {
     const table = (args.sheet ? sheetOf(ctx, args.sheet).tables : ctx.workbook.tables).getItemOrNullObject(args.table);
     table.load("isNullObject");
-    table.rows.load("count");
     await ctx.sync();
     if (table.isNullObject) throw new HostError(CODES.INVALID, `there is no table “${args.table}”${args.sheet ? ` on ${args.sheet}` : ""}; see excel.list_tables`);
+    table.rows.load("count");
+    await ctx.sync();
     return { table, rows: table.rows.count };
   }
 
@@ -473,13 +560,13 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     return hit;
   };
 
-  const bareAddress = (address) => String(address ?? "").split("!").pop().replace(/\$/g, "");
+  const bareAddress = (address) => String(address).split("!").pop().replace(/\$/g, "");
 
   async function usedRangeOf(name) {
     return run(async (ctx) => {
       const ws = sheetOf(ctx, name);
       ws.load("name");
-      const used = ws.getUsedRangeOrNullObject();
+      const used = ws.getUsedRangeOrNullObject(true);
       used.load(["address", "isNullObject"]);
       await ctx.sync();
       return used.isNullObject ? null : bareAddress(used.address);
@@ -494,21 +581,34 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
       ws.load("name");
       await ctx.sync();
       let anchor;
+      let parsed = null;
       if (ref.address) {
-        const parsed = parseRange(ref.address);
+        parsed = parseRange(ref.address);
         anchor = parsed.start;
       } else {
-        const used = ws.getUsedRangeOrNullObject();
+        const used = ws.getUsedRangeOrNullObject(true);
         used.load(["address", "isNullObject"]);
         await ctx.sync();
         anchor = used.isNullObject ? { row: 1, col: 1 } : parseRange(used.address).start;
       }
       if (!resize) {
-        const target = ref.address ? parseRange(ref.address) : { start: anchor, end: anchor };
-        return { sheet: ws.name, address: formatRange(target), rows: 1, cols: 1 };
+        const target = parsed ?? { start: anchor, end: anchor };
+        const rows = target.end.row - target.start.row + 1;
+        const cols = target.end.col - target.start.col + 1;
+        return { sheet: ws.name, address: formatRange(target), rows, cols };
       }
       const rows = Math.max(matrix.length, 1);
       const cols = Math.max(widthOf(matrix), 1);
+      if (parsed && (parsed.end.row > parsed.start.row || parsed.end.col > parsed.start.col)) {
+        const addrRows = parsed.end.row - parsed.start.row + 1;
+        const addrCols = parsed.end.col - parsed.start.col + 1;
+        if (addrRows !== rows || addrCols !== cols) {
+          throw new HostError(
+            CODES.INVALID,
+            `address ${ref.address} is ${addrRows}×${addrCols}, which does not match the ${rows}×${cols} block; pass top-left cell ${formatCell(parsed.start)} or match the range shape`,
+          );
+        }
+      }
       const target = { start: anchor, end: { row: anchor.row + rows - 1, col: anchor.col + cols - 1 } };
       return { sheet: ws.name, address: formatRange(target), rows, cols };
     });
@@ -516,29 +616,14 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
 
   /** As wholeRows, for columns. */
   async function wholeColumns(ctx, ws, address, count) {
+    if (count !== undefined && count !== null && (!Number.isInteger(count) || count <= 0)) {
+      throw new HostError(CODES.INVALID, `count must be a positive integer, got ${count}`);
+    }
     const at = ws.getRange(address);
     at.load(["columnIndex", "columnCount"]);
     await ctx.sync();
-    const n = Number.isInteger(count) && count > 0 ? count : at.columnCount;
+    const n = count ?? at.columnCount;
     return { range: ws.getRangeByIndexes(0, at.columnIndex, 1, n).getEntireColumn(), count: n };
-  }
-
-  /** "'Q1 Sales'!B2:B9" → { sheet: "Q1 Sales", address: "B2:B9" }; "B2:B9" → { sheet: "", address: "B2:B9" } */
-  function splitAddress(text) {
-    const raw = String(text).trim();
-    const at = raw.lastIndexOf("!");
-    if (at === -1) return { sheet: "", address: raw.replace(/\$/g, "") };
-    const sheet = raw.slice(0, at).trim().replace(/^'|'$/g, "").replace(/''/g, "'");
-    return { sheet, address: raw.slice(at + 1).trim().replace(/\$/g, "") };
-  }
-
-  /** Split an optional sheet-qualified address into { sheet, address } with a local range address. */
-  function resolveRef(sheet, address) {
-    if (!address) return { sheet: sheet ?? null, address };
-    const raw = String(address).trim();
-    if (!raw.includes("!")) return { sheet: sheet ?? null, address: raw };
-    const parsed = splitAddress(raw);
-    return { sheet: parsed.sheet || sheet || null, address: parsed.address };
   }
 
   /**
@@ -591,10 +676,13 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
    * rows starting at its first row when a count is given.
    */
   async function wholeRows(ctx, ws, address, count) {
+    if (count !== undefined && count !== null && (!Number.isInteger(count) || count <= 0)) {
+      throw new HostError(CODES.INVALID, `count must be a positive integer, got ${count}`);
+    }
     const at = ws.getRange(address);
     at.load(["rowIndex", "rowCount"]);
     await ctx.sync();
-    const n = Number.isInteger(count) && count > 0 ? count : at.rowCount;
+    const n = count ?? at.rowCount;
     return { range: ws.getRangeByIndexes(at.rowIndex, 0, n, 1).getEntireRow(), count: n };
   }
 
@@ -612,17 +700,18 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     if (!Array.isArray(values) || !values.length) {
       throw new HostError(CODES.INVALID, `${name} must be a non-empty 2D array of rows, e.g. [["Region", "Sales"], ["North", 100]]`);
     }
-    const maxRowWidth = Math.max(...values.map((r) => (Array.isArray(r) ? r.length : r === undefined ? 0 : 1)), 0);
-    if (!maxRowWidth) {
+    const rows = normaliseRows(values);
+    const hasCell = rows.some((r) => r.length > 0 && r.some((c) => c !== undefined));
+    if (!hasCell) {
       throw new HostError(CODES.INVALID, `${name} must be a non-empty 2D array of rows, e.g. [["Region", "Sales"], ["North", 100]]`);
     }
   }
 
-  /** Excel sheet-name rules: 1–31 chars, none of : \ / ? * [ ], not starting/ending with ', not "History". */
+  /** Excel sheet-name rules: 1–31 chars, none of : \ / ? * [ ], not starting/ending with ', not "History". Returns trimmed name. */
   function guardSheetName(name, { required = false } = {}) {
     if (name === undefined || name === null) {
       if (required) throw new HostError(CODES.INVALID, "sheet name is required (1–31 characters, none of : \\ / ? * [ ])");
-      return;
+      return undefined;
     }
     const s = String(name).trim();
     if (!s) throw new HostError(CODES.INVALID, "sheet name cannot be empty (use 1–31 characters, none of : \\ / ? * [ ])");
@@ -630,6 +719,7 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     if (/[:\\/?*[\]]/.test(s)) throw new HostError(CODES.INVALID, `sheet name “${s}” contains a character Excel refuses (none of : \\ / ? * [ ] are allowed)`);
     if (s.startsWith("'") || s.endsWith("'")) throw new HostError(CODES.INVALID, `sheet name “${s}” cannot start or end with an apostrophe`);
     if (s.toLowerCase() === "history") throw new HostError(CODES.INVALID, 'sheet name “History” is reserved by Excel');
+    return s;
   }
 
   /** Excel defined-name rules: 1–255 chars, starts with letter/_/\\, no spaces or illegal chars, not A1/R1C1/TRUE/FALSE. */
@@ -662,35 +752,36 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
   const impl = {
     // ─────────────────────────────────────────────────────────────── reads
     async "excel.list_sheets"() {
-      const names = await run(async (ctx) => {
+      const list = await run(async (ctx) => {
         const sheets = ctx.workbook.worksheets;
-        sheets.load("items/name");
+        sheets.load("items/name,items/visibility");
         await ctx.sync();
-        return sheets.items.map((s) => s.name);
+        return sheets.items.map((s) => ({ name: s.name, visibility: s.visibility ?? "Visible" }));
       });
       const out = [];
-      for (const name of names) {
-        const used = await usedRangeOf(name);
+      for (const s of list) {
+        const used = await usedRangeOf(s.name);
         let rows = 0;
         let cols = 0;
         if (used) {
           const r = parseRange(used);
-          rows = r.end.row;
-          cols = r.end.col;
+          rows = r.end.row - r.start.row + 1;
+          cols = r.end.col - r.start.col + 1;
         }
-        out.push({ name, used_range: used, rows, cols });
+        out.push({ name: s.name, used_range: used, rows, cols, visibility: s.visibility });
       }
       return { sheets: out.slice(0, 50) };
     },
 
     async "excel.read_range"(args = {}) {
-      const { sheet, address, include_formulas = true } = args;
+      const { sheet, address } = args;
+      const includeFormulas = asBoolean(args.include_formulas, "include_formulas") ?? true;
       guardAddress(address);
       const ref = resolveRef(sheet, address);
       return run(async (ctx) => {
         const ws = sheetOf(ctx, ref.sheet);
         ws.load("name");
-        const range = ref.address ? ws.getRange(ref.address) : ws.getUsedRangeOrNullObject();
+        const range = ref.address ? ws.getRange(ref.address) : ws.getUsedRangeOrNullObject(true);
         range.load(["address", "rowCount", "columnCount", "rowIndex", "columnIndex", "isNullObject"]);
         await ctx.sync();
         if (range.isNullObject) return { sheet: ws.name, address: null, empty: true, values: [] };
@@ -702,20 +793,23 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
         let readCols = columnCount;
         if (truncated) {
           readCols = Math.min(columnCount, Math.max(1, Math.floor(Math.sqrt(LIMITS.readCells))));
-          readRows = Math.max(1, Math.floor(LIMITS.readCells / readCols));
+          readRows = Math.min(rowCount, Math.max(1, Math.floor(LIMITS.readCells / readCols)));
         }
         const target = truncated ? ws.getRangeByIndexes(range.rowIndex, range.columnIndex, readRows, readCols) : range;
-        target.load(["address", "values", "formulas"]);
+        const fProp = formulaProp(target);
+        target.load(includeFormulas ? ["address", "values", fProp] : ["address", "values"]);
         await ctx.sync();
 
         const values = target.values;
-        const formulas = target.formulas;
         const different = [];
-        for (let r = 0; r < values.length; r++) {
-          for (let c = 0; c < values[r].length; c++) {
-            const f = formulas?.[r]?.[c];
-            if (typeof f === "string" && f.startsWith("=") && f !== values[r][c]) {
-              different.push({ cell: formatCell({ row: range.rowIndex + r + 1, col: range.columnIndex + c + 1 }), formula: f });
+        if (includeFormulas) {
+          const formulas = readFormulas(target);
+          for (let r = 0; r < values.length; r++) {
+            for (let c = 0; c < values[r].length; c++) {
+              const f = formulas?.[r]?.[c];
+              if (typeof f === "string" && f.startsWith("=") && f !== values[r][c]) {
+                different.push({ cell: formatCell({ row: range.rowIndex + r + 1, col: range.columnIndex + c + 1 }), formula: f });
+              }
             }
           }
         }
@@ -725,7 +819,7 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
           values,
           anchor: excelAnchor(ws.name, bareAddress(target.address)),
         };
-        if (include_formulas && different.length) result.formulas = different;
+        if (includeFormulas && different.length) result.formulas = different;
         if (truncated) {
           result.truncated = true;
           // Where the rest is: to the right only if columns were left out, below only if
@@ -742,14 +836,31 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
 
     async "excel.get_selection"() {
       const where = await run(async (ctx) => {
-        const range = ctx.workbook.getSelectedRange();
         const ws = ctx.workbook.worksheets.getActiveWorksheet();
-        range.load(["address", "rowCount", "columnCount"]);
         ws.load("name");
-        await ctx.sync();
+        let range = null;
+        let areas = null;
+        try {
+          range = ctx.workbook.getSelectedRange();
+          range.load(["address", "rowCount", "columnCount"]);
+          await ctx.sync();
+        } catch (err) {
+          if (typeof ctx.workbook.getSelectedRanges !== "function") throw err;
+          const multi = ctx.workbook.getSelectedRanges();
+          ws.load("name");
+          multi.load("address");
+          await ctx.sync();
+          const parsedAreas = parseAreaAddresses([multi.address], ws.name);
+          if (!parsedAreas.length) return { sheet: ws.name, address: null };
+          areas = parsedAreas.map((a) => a.address);
+          range = ws.getRange(parsedAreas[0].address);
+          range.load(["address", "rowCount", "columnCount"]);
+          await ctx.sync();
+        }
         let addr = bareAddress(range.address);
         const parsed = parseRange(addr);
-        if (parsed.entireRow || parsed.entireColumn) {
+        const fullSheet = range.rowCount >= 1048576 || range.columnCount >= 16384;
+        if (parsed.entireRow || parsed.entireColumn || fullSheet) {
           const used = ws.getUsedRangeOrNullObject(true);
           used.load(["isNullObject", "address"]);
           await ctx.sync();
@@ -762,15 +873,28 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
           } else {
             const u = parseRange(bareAddress(used.address));
             addr = formatRange({
-              start: { row: parsed.entireColumn ? u.start.row : parsed.start.row, col: parsed.entireRow ? u.start.col : parsed.start.col },
-              end: { row: parsed.entireColumn ? u.end.row : parsed.end.row, col: parsed.entireRow ? u.end.col : parsed.end.col },
+              start: {
+                row: parsed.entireColumn || fullSheet ? u.start.row : parsed.start.row,
+                col: parsed.entireRow || fullSheet ? u.start.col : parsed.start.col,
+              },
+              end: {
+                row: parsed.entireColumn || fullSheet ? u.end.row : parsed.end.row,
+                col: parsed.entireRow || fullSheet ? u.end.col : parsed.end.col,
+              },
             });
           }
         }
-        return { sheet: ws.name, address: addr };
+        return { sheet: ws.name, address: addr, ...(areas ? { areas } : {}) };
       });
       if (!where.address) return { sheet: where.sheet, address: "", values: [], empty: true };
-      return impl["excel.read_range"]({ sheet: where.sheet, address: where.address });
+      const res = await impl["excel.read_range"]({ sheet: where.sheet, address: where.address, include_formulas: true });
+      const topLeft = res.address ? formatCell(parseRange(res.address).start) : null;
+      const topFormula = topLeft ? (res.formulas?.find((f) => f.cell === topLeft)?.formula ?? null) : null;
+      return {
+        ...res,
+        ...(topFormula ? { formula: topFormula } : {}),
+        ...(where.areas ? { areas: where.areas } : {}),
+      };
     },
 
     async "excel.list_tables"(args = {}) {
@@ -794,88 +918,179 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     async "excel.list_named_ranges"() {
       return run(async (ctx) => {
         const names = ctx.workbook.names;
-        names.load("items/name,items/formula,items/visible");
+        const own = (n) => n.visible === false || /^_xl(fn|pm|ws)\./i.test(n.name);
+        try {
+          names.load("items/name,items/formula,items/visible");
+          await ctx.sync();
+        } catch {
+          names.load("items/name,items/formula");
+          await ctx.sync();
+        }
+        const sheets = ctx.workbook.worksheets;
+        sheets.load("items/name");
         await ctx.sync();
         // Excel keeps hidden names of its own — _xlfn.SEQUENCE once a sheet has used
         // SEQUENCE (=#NAME?, seen live 2026-12-01). Nobody made them; nobody sees them.
-        const own = (n) => n.visible === false || /^_xl(fn|pm|ws)\./i.test(n.name);
-        return { names: names.items.filter((n) => !own(n)).map((n) => ({ name: n.name, refers_to: n.formula })) };
+        const out = names.items
+          .filter((n) => !own(n))
+          .map((n) => ({ name: n.name, refers_to: n.formula }));
+        const scoped = [];
+        for (const ws of sheets.items) {
+          if (ws.names?.load) {
+            scoped.push(ws);
+          }
+        }
+        if (scoped.length) {
+          try {
+            for (const ws of scoped) ws.names.load("items/name,items/formula,items/visible");
+            await ctx.sync();
+          } catch {
+            for (const ws of scoped) ws.names.load("items/name,items/formula");
+            await ctx.sync();
+          }
+          for (const ws of scoped) {
+            for (const n of ws.names.items) {
+              if (!own(n)) out.push({ name: n.name, refers_to: n.formula, scope: ws.name });
+            }
+          }
+        }
+        return { names: out };
       });
     },
 
     async "excel.search"(args = {}) {
-      const query = String(args.query ?? "").toLowerCase();
-      const max = Math.min(args.max ?? LIMITS.searchHits, LIMITS.searchHits);
+      if (typeof args.query !== "string" || !args.query.length) {
+        throw new HostError(CODES.INVALID, "search requires a non-empty query string");
+      }
+      const query = args.query.toLowerCase();
+      const rawMax = args.max === undefined ? LIMITS.searchHits : Number(args.max);
+      if (!Number.isFinite(rawMax) || rawMax < 1) {
+        throw new HostError(CODES.INVALID, "max must be a positive integer");
+      }
+      const max = Math.min(Math.floor(rawMax), LIMITS.searchHits);
       const used = await usedRangeOf(args.sheet);
       if (!used) return { query: args.query, hits: [] };
       const parsed = parseRange(used);
       const cols = Math.max(1, parsed.end.col - parsed.start.col + 1);
       const totalRows = parsed.end.row - parsed.start.row + 1;
-      const bandRows = Math.max(1, Math.floor(LIMITS.readCells / cols));
-      const maxScanRows = Math.min(totalRows, Math.max(bandRows, Math.floor(25000 / cols)));
-      const hits = [];
-      let sheetName = args.sheet ?? null;
-      let scannedRows = 0;
-      let scannedCols = 0;
-      for (let rowOff = 0; rowOff < maxScanRows && hits.length < max; rowOff += bandRows) {
-        const bandEndRow = parsed.start.row + Math.min(rowOff + bandRows, maxScanRows) - 1;
-        const bandAddr = formatRange({
-          start: { row: parsed.start.row + rowOff, col: parsed.start.col },
-          end: { row: bandEndRow, col: parsed.end.col },
-        });
-        const data = await impl["excel.read_range"]({ sheet: args.sheet, address: bandAddr, include_formulas: true });
-        sheetName = data.sheet;
-        const formulaAt = new Map((data.formulas ?? []).map((f) => [f.cell, f.formula]));
-        const bandStart = parseRange(bandAddr).start;
-        scannedRows += data.values.length;
-        scannedCols = Math.max(scannedCols, data.values[0]?.length ?? 0);
-        for (let r = 0; r < data.values.length && hits.length < max; r++) {
-          for (let c = 0; c < data.values[r].length && hits.length < max; c++) {
-            const v = data.values[r][c];
-            const cell = formatCell({ row: bandStart.row + r, col: bandStart.col + c });
-            const f = formulaAt.get(cell);
-            const matchVal = v != null && String(v).toLowerCase().includes(query);
-            const matchFormula = typeof f === "string" && f.toLowerCase().includes(query);
-            if (matchVal || matchFormula) {
-              hits.push({
-                cell,
-                value: v,
-                ...(f ? { formula: f } : {}),
-              });
+      const bandCols = Math.min(cols, 40);
+      const bandRows = Math.max(1, Math.floor(LIMITS.readCells / bandCols));
+      const maxCells = 25000;
+      return run(async (ctx) => {
+        const ws = sheetOf(ctx, args.sheet);
+        const hits = [];
+        let cellsScanned = 0;
+        let maxRowReached = 0;
+        let maxColReached = 0;
+        let truncated = false;
+        for (let rowOff = 0; rowOff < totalRows && hits.length < max; rowOff += bandRows) {
+          const rLen = Math.min(bandRows, totalRows - rowOff);
+          for (let colOff = 0; colOff < cols && hits.length < max; colOff += bandCols) {
+            if (cellsScanned >= maxCells) {
+              truncated = true;
+              break;
+            }
+            const cLen = Math.min(bandCols, cols - colOff);
+            const bandAddr = formatRange({
+              start: { row: parsed.start.row + rowOff, col: parsed.start.col + colOff },
+              end: { row: parsed.start.row + rowOff + rLen - 1, col: parsed.start.col + colOff + cLen - 1 },
+            });
+            const tile = ws.getRange(bandAddr);
+            const fProp = formulaProp(tile);
+            tile.load(["values", "text", fProp, "isNullObject"]);
+            await ctx.sync();
+            if (tile.isNullObject) continue;
+            const vals = tile.values;
+            const texts = tile.text;
+            const fmls = readFormulas(tile);
+            cellsScanned += rLen * cLen;
+            maxRowReached = Math.max(maxRowReached, rowOff + vals.length);
+            maxColReached = Math.max(maxColReached, colOff + (vals[0]?.length ?? 0));
+            for (let r = 0; r < vals.length && hits.length < max; r++) {
+              for (let c = 0; c < vals[r].length && hits.length < max; c++) {
+                const v = vals[r][c];
+                const t = texts?.[r]?.[c];
+                const f = fmls?.[r]?.[c];
+                const isFormula = typeof f === "string" && f.startsWith("=") && f !== v;
+                const matchVal = v != null && String(v).toLowerCase().includes(query);
+                const matchText = t != null && String(t).toLowerCase().includes(query);
+                const matchFormula = isFormula && f.toLowerCase().includes(query);
+                if (matchVal || matchText || matchFormula) {
+                  const cell = formatCell({ row: parsed.start.row + rowOff + r, col: parsed.start.col + colOff + c });
+                  hits.push({
+                    cell,
+                    value: v,
+                    ...(isFormula ? { formula: f } : {}),
+                  });
+                }
+              }
             }
           }
+          if (truncated) break;
         }
-      }
-      return {
-        query: args.query,
-        sheet: sheetName,
-        hits,
-        scanned: `${scannedRows}×${scannedCols}`,
-        ...(maxScanRows < totalRows ? { truncated: true } : {}),
-      };
+        return {
+          query: args.query,
+          sheet: ws.name,
+          hits,
+          scanned: `${maxRowReached}×${maxColReached}`,
+          ...(truncated ? { truncated: true } : {}),
+        };
+      });
     },
 
     async "excel.calculate"(args = {}) {
+      if (args.address) guardAddress(args.address);
+      const ref = resolveRef(args.sheet, args.address);
       return run(async (ctx) => {
         const app = ctx.workbook.application;
+        if (!ref.address) {
+          if (ref.sheet) {
+            const ws = sheetOf(ctx, ref.sheet);
+            if (typeof ws.calculate === "function") ws.calculate(true);
+            else if (app?.calculate) app.calculate("Full");
+            await ctx.sync();
+            return { recalculated: true, sheet: ws.name };
+          }
+          if (app?.calculate) app.calculate("Full");
+          await ctx.sync();
+          return { recalculated: true };
+        }
         if (app?.calculate) app.calculate("Full");
         await ctx.sync();
-        if (!args.address) return { recalculated: true };
-        const ws = sheetOf(ctx, args.sheet);
-        const range = ws.getRange(args.address);
-        range.load(["address", "values", "formulas"]);
+        const ws = sheetOf(ctx, ref.sheet);
+        const range = ws.getRange(ref.address);
+        range.load(["address", "rowCount", "columnCount", "rowIndex", "columnIndex"]);
         await ctx.sync();
-        return { recalculated: true, sheet: ws.name, address: bareAddress(range.address), values: range.values };
+        const truncated = range.rowCount * range.columnCount > LIMITS.readCells;
+        const target = truncated
+          ? (() => {
+              const readCols = Math.min(range.columnCount, Math.max(1, Math.floor(Math.sqrt(LIMITS.readCells))));
+              const readRows = Math.min(range.rowCount, Math.max(1, Math.floor(LIMITS.readCells / readCols)));
+              return ws.getRangeByIndexes(range.rowIndex, range.columnIndex, readRows, readCols);
+            })()
+          : range;
+        target.load(["address", "values"]);
+        await ctx.sync();
+        return {
+          recalculated: true,
+          sheet: ws.name,
+          address: bareAddress(target.address),
+          values: target.values,
+          ...(truncated ? { truncated: true } : {}),
+        };
       });
     },
 
     // ────────────────────────────────────────────────────────────── writes
     async "excel.write_range"(args = {}) {
+      if (!args.address || !String(args.address).trim()) {
+        throw new HostError(CODES.INVALID, "address is required (e.g. B2 or A1:C5)");
+      }
       guardAddress(args.address);
       guardValues(args.values, args._valuesLabel ?? "values");
       const asText = asBoolean(args.as_text, "as_text") === true;
       const asFormulas = asBoolean(args.as_formulas, "as_formulas") === true;
-      const matrix = toMatrix(args.values, args.values.length, widthOf(args.values));
+      const matrix = toMatrix(args.values);
       if (matrix.length * widthOf(matrix) > LIMITS.writeCells) {
         throw new HostError(CODES.TOO_LARGE, `that is ${matrix.length * widthOf(matrix)} cells; the limit for one write is ${LIMITS.writeCells}`);
       }
@@ -905,7 +1120,7 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
         const over = spill.extent ? `, which fills ${spill.extent}` : "";
         throw new HostError(CODES.INVALID, `${where.sheet}!${spill.cell} is filled by the array formula in ${spill.anchor}${over}. Writing there would break that formula (#SPILL!). Change the formula in ${spill.anchor} instead, or write outside ${spill.extent ?? "its results"}.`);
       }
-      return run(async (ctx) => {
+      await run(async (ctx) => {
         const ws = ctx.workbook.worksheets.getItem(where.sheet);
         const range = ws.getRange(where.address);
         if (asFormulas) {
@@ -920,19 +1135,19 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
           for (const f of formulas) setFormulas(range.getCell(f.r, f.c), [[f.formula]]);
         }
         await ctx.sync();
-        const tooNarrow = await narrowColumns(where.sheet, where.address);
-        return {
-          sheet: where.sheet,
-          address: where.address,
-          cells: matrix.length * widthOf(matrix),
-          anchor: excelAnchor(where.sheet, where.address),
-          // The cells that became formulas, named: the model cannot see the sheet, and a
-          // total that stayed text is the failure this answers (live, 2026-12-01).
-          ...(formulas.length ? { formula_cells: formulas.map((f) => formatCell({ row: start.row + f.r, col: start.col + f.c })) } : {}),
-          ...(textCells.length ? { text_cells: textCells.slice(0, 20), note: textNotFormulas(textCells.length, textCells) } : {}),
-          ...(tooNarrow ? { too_narrow: tooNarrow } : {}),
-        };
       });
+      const tooNarrow = await narrowColumns(where.sheet, where.address);
+      return {
+        sheet: where.sheet,
+        address: where.address,
+        cells: matrix.length * widthOf(matrix),
+        anchor: excelAnchor(where.sheet, where.address),
+        // The cells that became formulas, named: the model cannot see the sheet, and a
+        // total that stayed text is the failure this answers (live, 2026-12-01).
+        ...(formulas.length ? { formula_cells: formulas.map((f) => formatCell({ row: start.row + f.r, col: start.col + f.c })) } : {}),
+        ...(textCells.length ? { text_cells: textCells.slice(0, 20), note: textNotFormulas(textCells.length, textCells) } : {}),
+        ...(tooNarrow ? { too_narrow: tooNarrow } : {}),
+      };
     },
 
     async "excel.write_formulas"(args = {}) {
@@ -941,37 +1156,57 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
 
     async "excel.append_rows"(args = {}) {
       guardValues(args.values, "values");
-      const matrix = toMatrix(args.values, args.values.length, widthOf(args.values));
+      const matrix = toMatrix(args.values);
+      if (matrix.length * widthOf(matrix) > LIMITS.writeCells) {
+        throw new HostError(CODES.TOO_LARGE, `that is ${matrix.length * widthOf(matrix)} cells; the limit for one write is ${LIMITS.writeCells}`);
+      }
       if (args.table) {
-        return run(async (ctx) => {
-          const ws = sheetOf(ctx, args.sheet);
-          const table = ws.tables.getItem(args.table);
-          for (const row of matrix) table.rows.add(null, [row]);
+        const local = matrix.flat().find((v) => typeof v === "string" && looksLikeFormula(v) && localSeparatorIn(v));
+        if (local) {
+          throw new HostError(CODES.INVALID, `${clip(local, 80)} has ";" between arguments, which is how a non-English Excel displays a formula. Write formulas in English syntax — commas between arguments and English function names, e.g. =SUM(A1,B1) — and Excel shows them in the user's own language.`);
+        }
+        const safeMatrix = matrix.map((row) =>
+          row.map((v) => (typeof v === "string" && looksLikeFormula(v) ? v : asLiteral(v))),
+        );
+        const info = await run(async (ctx) => {
+          const { table } = await tableOf(ctx, args);
+          table.load(["name", "worksheet/name"]);
+          table.rows.add(null, safeMatrix);
           await ctx.sync();
           // The rows are in; a number too wide for its column shows as #### from here on.
           const body = table.getDataBodyRange();
           body.load("address");
           await ctx.sync();
-          const tooNarrow = await narrowColumns(ws.name, bareAddress(body.address));
-          return { table: args.table, appended: matrix.length, ...(tooNarrow ? { too_narrow: tooNarrow, address: bareAddress(body.address) } : {}) };
+          return { table: table.name, wsName: table.worksheet?.name ?? args.sheet, bodyAddr: bareAddress(body.address) };
         });
+        const tooNarrow = info.wsName ? await narrowColumns(info.wsName, info.bodyAddr) : null;
+        return { table: info.table, appended: matrix.length, ...(tooNarrow ? { too_narrow: tooNarrow, address: info.bodyAddr } : {}) };
       }
       const used = await usedRangeOf(args.sheet);
-      const startRow = used ? parseRange(used).end.row + 1 : 1;
-      const anchor = `A${startRow}`;
+      const parsed = used ? parseRange(used) : null;
+      const startRow = parsed ? parsed.end.row + 1 : 1;
+      const startCol = parsed ? parsed.start.col : 1;
+      const anchor = formatCell({ row: startRow, col: startCol });
       const res = await impl["excel.write_range"]({ sheet: args.sheet, address: anchor, values: matrix });
       return { ...res, appended: matrix.length, anchor_cell: anchor };
     },
 
     async "excel.clear_range"(args = {}) {
+      if (!args.address || !String(args.address).trim()) {
+        throw new HostError(CODES.INVALID, "address is required (e.g. A1:C10)");
+      }
       guardAddress(args.address);
+      const type = String(args.clear_type ?? "contents").toLowerCase();
+      const CLEAR_MAP = { contents: "Contents", formats: "Formats", all: "All" };
+      const applyTo = CLEAR_MAP[type];
+      if (!applyTo) {
+        throw new HostError(CODES.INVALID, `clear_type must be contents, formats, or all; got “${args.clear_type}”`);
+      }
       const ref = resolveRef(args.sheet, args.address);
       return run(async (ctx) => {
         const ws = sheetOf(ctx, ref.sheet);
         const range = ws.getRange(ref.address);
-        const type = args.clear_type ?? "contents";
-        if (type === "contents" || type === "all") range.clear("Contents");
-        if (type === "formats" || type === "all") range.clear("Formats");
+        range.clear(applyTo);
         range.load("address");
         await ctx.sync();
         return { sheet: ws.name, address: bareAddress(range.address), cleared: type };
@@ -979,6 +1214,9 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     },
 
     async "excel.format_range"(args = {}) {
+      if (!args.address || !String(args.address).trim()) {
+        throw new HostError(CODES.INVALID, "address is required (e.g. A1:D1)");
+      }
       guardAddress(args.address);
       const ref = resolveRef(args.sheet, args.address);
       // Every formatting argument is validated before anything is written so a refusal
@@ -986,17 +1224,17 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
       const bold = asBoolean(args.bold, "bold");
       const italic = asBoolean(args.italic, "italic");
       const wrapText = asBoolean(args.wrap_text, "wrap_text");
-      const fill = normaliseColour(args.fill, "fill");
+      const fill = normaliseColour(args.fill, "fill", { none: true });
       const fontColour = normaliseColour(args.font_color, "font_color");
       let fontSize;
       if (args.font_size !== undefined && args.font_size !== null && args.font_size !== "") {
         fontSize = typeof args.font_size === "string" ? Number(args.font_size.trim()) : args.font_size;
-        if (typeof fontSize !== "number" || !Number.isFinite(fontSize) || fontSize <= 0 || fontSize > 96) {
+        if (typeof fontSize !== "number" || !Number.isFinite(fontSize) || fontSize < 1 || fontSize > 96) {
           throw new HostError(CODES.INVALID, `font_size is a number of points between 1 and 96, and “${clip(args.font_size, 20)}” is not`);
         }
       }
       let numberFormat;
-      if (args.number_format !== undefined && args.number_format !== null && args.number_format !== "") {
+      if (args.number_format !== undefined && args.number_format !== null) {
         numberFormat = validateNumberFormat(args.number_format, "number_format");
       }
       let alignment;
@@ -1033,7 +1271,8 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
           range.numberFormat = toNumberFormatMatrix(numberFormat, range.rowCount, range.columnCount);
           changed.push("number format");
         }
-        if (fill) { range.format.fill.color = fill; changed.push("fill"); }
+        if (fill === "none") { range.format.fill.clear(); changed.push("fill"); }
+        else if (fill) { range.format.fill.color = fill; changed.push("fill"); }
         if (fontColour) { range.format.font.color = fontColour; changed.push("font colour"); }
         if (wrapText !== undefined) { range.format.wrapText = wrapText; changed.push("wrap"); }
         if (alignment) { range.format.horizontalAlignment = alignment; changed.push("alignment"); }
@@ -1044,28 +1283,32 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     },
 
     async "excel.set_number_format"(args = {}) {
+      if (!args.address || !String(args.address).trim()) {
+        throw new HostError(CODES.INVALID, "address is required (e.g. B2:B20)");
+      }
       guardAddress(args.address);
       const fmt = validateNumberFormat(args.format, "format");
       const ref = resolveRef(args.sheet, args.address);
-      return run(async (ctx) => {
+      const info = await run(async (ctx) => {
         const ws = sheetOf(ctx, ref.sheet);
         const range = ws.getRange(ref.address);
         range.load(["address", "rowCount", "columnCount"]);
         await ctx.sync();
         range.numberFormat = toNumberFormatMatrix(fmt, range.rowCount, range.columnCount);
         await ctx.sync();
-        // A format that needs more room than the column has shows ####, not a number.
-        const tooNarrow = await narrowColumns(ws.name, bareAddress(range.address));
-        return { sheet: ws.name, address: bareAddress(range.address), format: args.format, ...(tooNarrow ? { too_narrow: tooNarrow } : {}) };
+        return { sheet: ws.name, address: bareAddress(range.address) };
       });
+      // A format that needs more room than the column has shows ####, not a number.
+      const tooNarrow = await narrowColumns(info.sheet, info.address);
+      return { sheet: info.sheet, address: info.address, format: args.format, ...(tooNarrow ? { too_narrow: tooNarrow } : {}) };
     },
 
     // ─────────────────────────────────────────────────────────── structure
     async "excel.add_sheet"(args = {}) {
-      guardSheetName(args.name, { required: false });
+      const sheetName = guardSheetName(args.name, { required: false });
       const activate = asBoolean(args.activate, "activate") === true;
       return run(async (ctx) => {
-        const ws = ctx.workbook.worksheets.add(args.name);
+        const ws = ctx.workbook.worksheets.add(sheetName);
         ws.load("name");
         await ctx.sync();
         if (activate) { ws.activate(); await ctx.sync(); }
@@ -1074,28 +1317,39 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     },
 
     async "excel.read_cell"(args = {}) {
+      if (!args.cell || !String(args.cell).trim()) {
+        throw new HostError(CODES.INVALID, "cell is required (e.g. C7)");
+      }
       const ref = resolveRef(args.sheet, args.cell);
+      const parsed = parseRange(ref.address);
+      if (parsed.entireRow || parsed.entireColumn || parsed.start.row !== parsed.end.row || parsed.start.col !== parsed.end.col) {
+        throw new HostError(CODES.INVALID, `${args.cell} is not a single cell; use excel.read_range for multi-cell ranges`);
+      }
       return run(async (ctx) => {
         const ws = sheetOf(ctx, ref.sheet);
         const range = ws.getRange(ref.address);
-        range.load(["address", "values", "formulas", "text", "numberFormat"]);
+        const fProp = formulaProp(range);
+        range.load(["address", "values", fProp, "text", "numberFormat"]);
         await ctx.sync();
-        const formula = range.formulas?.[0]?.[0];
+        const value = range.values?.[0]?.[0] ?? null;
+        const formula = readFormulas(range)?.[0]?.[0];
         const format = range.numberFormat;
         return {
           sheet: ws.name,
           cell: bareAddress(range.address),
-          value: range.values?.[0]?.[0] ?? null,
+          value,
           text: range.text?.[0]?.[0] ?? "",
-          formula: typeof formula === "string" && formula.startsWith("=") ? formula : null,
+          formula: typeof formula === "string" && formula.startsWith("=") && formula !== value ? formula : null,
           number_format: Array.isArray(format) ? format[0]?.[0] : format,
         };
       });
     },
 
     async "excel.snapshot"(args = {}) {
-      const snap = await snapshot({ budgetTokens: Math.max(200, Math.min(Number(args.budget ?? 1200), 4000)) });
-      return { snapshot: snap.text, truncated: Boolean(snap.truncated) };
+      const rawBudget = args.budget === undefined ? 1200 : Number(args.budget);
+      const budgetTokens = Number.isFinite(rawBudget) ? Math.max(200, Math.min(rawBudget, 4000)) : 1200;
+      const snap = await snapshot({ budgetTokens });
+      return { snapshot: snap.text, truncated: Boolean(snap.data?.trimmed) };
     },
   };
 
@@ -1106,7 +1360,7 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
   // One verb calling another does not care which file it is in.
   const every = new Proxy(impl, { get: (base, name) => base[name] ?? extra?.[name] });
   const loadExtra = async () => (extra ??= (await import("./extra.js")).extraVerbs(helpers()));
-  const helpers = () => ({ Excel, run, sheetOf, tableOf, pivotOf, describePivot, fieldNamer, bareAddress, usedRangeOf, describeTarget, wholeColumns, splitAddress, resolveRef, parseAreaAddresses, commentOn, wholeRows, guardAddress, guardSheetName, guardDefinedName, impl: every, aggregation, summaryName, ERROR_VALUE, CHART_TYPES, chartType, LIMITS, toMatrix, widthOf, asLiteral, setFormulas });
+  const helpers = () => ({ Excel, run, sheetOf, tableOf, pivotOf, describePivot, fieldNamer, bareAddress, usedRangeOf, describeTarget, wholeColumns, splitAddress, resolveRef, parseAreaAddresses, commentOn, wholeRows, guardAddress, guardValues, guardSheetName, guardDefinedName, impl: every, aggregation, summaryName, ERROR_VALUE, CHART_TYPES, chartType, LIMITS, SPILL_CHECK_CELLS, normaliseRows, toMatrix, widthOf, asLiteral, NEEDS_TEXT_ESCAPE, formulaProp, readFormulas, restoreCell, setFormulas, localSeparatorIn, spillInTheWay });
 
   async function execute({ verb, args = {} }) {
     let fn = impl[verb];
@@ -1149,7 +1403,9 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     const made = CREATED[change.verb];
     if (!made) return undefined;
     const name = change.result?.[made.key];
-    return name ? { verb: made.undo, args: { sheet: change.result.sheet ?? change.args?.sheet, [made.key]: name } } : null;
+    if (!name) return null;
+    if (made.argKey) return { verb: made.undo, args: { [made.argKey]: name } };
+    return { verb: made.undo, args: { sheet: change.result.sheet ?? change.args?.sheet, [made.key]: name } };
   }
 
   // The before-state for undo is read by inverse.js, which arrives with the first change.
@@ -1175,10 +1431,12 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
       await ctx.sync();
       return sheets.items.map((s) => s.name);
     });
-    if (verb === "excel.add_sheet") return { empty: !existing.includes(args.name) };
-    if (verb === "excel.duplicate_sheet") return { empty: !existing.includes(args.new_name) };
+    const hasSheet = (n) => existing.some((s) => s.toLowerCase() === String(n ?? "").trim().toLowerCase());
+    if (verb === "excel.add_sheet") return { empty: !hasSheet(args.name) };
+    if (verb === "excel.duplicate_sheet") return { empty: !hasSheet(args.new_name) };
     if (verb === "excel.create_table") {
-      const tables = await impl["excel.list_tables"]({ sheet: args.sheet });
+      const ref = resolveRef(args.sheet, args.address);
+      const tables = await impl["excel.list_tables"]({ sheet: ref.sheet });
       return { empty: tables.tables.length === 0 };
     }
     return { empty: true };
@@ -1186,9 +1444,32 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
 
   async function navigate(anchor) {
     const parsed = parseAnchor(anchor);
-    if (!parsed || parsed.kind !== "excel" || !parsed.sheet) return;
+    if (!parsed || parsed.kind !== "excel" || (!parsed.sheet && !parsed.address)) return;
+    const rawRest = String(anchor).slice("excel:".length);
+    const rawBang = rawRest.lastIndexOf("!");
+    const rawSheet = (rawBang === -1 ? rawRest : rawRest.slice(0, rawBang)).replace(/^'(.*)'$/, "$1").replace(/''/g, "'");
     await run(async (ctx) => {
-      const ws = ctx.workbook.worksheets.getItem(parsed.sheet);
+      let ws;
+      if (!parsed.sheet) {
+        ws = ctx.workbook.worksheets.getActiveWorksheet();
+        ws.load("visibility");
+        await ctx.sync();
+      } else if (typeof ctx.workbook.worksheets.getItemOrNullObject === "function") {
+        ws = ctx.workbook.worksheets.getItemOrNullObject(parsed.sheet);
+        ws.load(["isNullObject", "visibility"]);
+        await ctx.sync();
+        if (ws.isNullObject && rawSheet !== parsed.sheet) {
+          ws = ctx.workbook.worksheets.getItemOrNullObject(rawSheet);
+          ws.load(["isNullObject", "visibility"]);
+          await ctx.sync();
+        }
+        if (ws.isNullObject) return;
+      } else {
+        ws = ctx.workbook.worksheets.getItem(parsed.sheet);
+        ws.load("visibility");
+        await ctx.sync();
+      }
+      if (ws.visibility && ws.visibility !== "Visible") return;
       ws.activate();
       if (parsed.address) ws.getRange(parsed.address).select(); // a citation of a whole sheet just goes there
       await ctx.sync();
@@ -1211,10 +1492,12 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
         const address = bareAddress(range.address);
         let formula = null;
         if (cells === 1) {
-          range.load("formulas");
+          const fProp = formulaProp(range);
+          range.load([fProp, "values"]);
           await ctx.sync();
-          const f = range.formulas?.[0]?.[0];
-          if (typeof f === "string" && f.startsWith("=")) formula = f;
+          const f = readFormulas(range)?.[0]?.[0];
+          const v = range.values?.[0]?.[0];
+          if (typeof f === "string" && f.startsWith("=") && f !== v) formula = f;
         }
         return { label: `${ws.name}!${address}`, sheet: ws.name, address, cells, formula, detail: cells === 1 ? (formula ? "formula" : "1 cell") : `${range.rowCount}×${range.columnCount}` };
       });
@@ -1268,10 +1551,15 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
     const active = await run(async (ctx) => {
       const ws = ctx.workbook.worksheets.getActiveWorksheet();
       ws.load("name");
-      const app = ctx.workbook.application;
-      app?.load?.("calculationMode");
       await ctx.sync();
-      manual = app?.calculationMode === "Manual";
+      const app = ctx.workbook.application;
+      if (app?.load) {
+        try {
+          app.load("calculationMode");
+          await ctx.sync();
+          manual = app.calculationMode === "Manual";
+        } catch { /* ExcelApi < 1.9 */ }
+      }
       return ws.name;
     });
     const culture = await localeOf();
@@ -1283,14 +1571,31 @@ export function createExcelAdapter({ Excel = globalThis.Excel, sheetUrl = null, 
       } catch { /* no selection */ }
     }
     const names = await impl["excel.list_named_ranges"]().catch(() => ({ names: [] }));
+    const allTables = await impl["excel.list_tables"]().then((r) => r.tables).catch(() => []);
+    const chartsBySheet = await run(async (ctx) => {
+      const wsList = ctx.workbook.worksheets;
+      wsList.load("items/name");
+      await ctx.sync();
+      const loaded = [];
+      for (const w of wsList.items) {
+        if (w.charts?.load) {
+          w.charts.load("items/name");
+          loaded.push(w);
+        }
+      }
+      if (loaded.length) await ctx.sync();
+      const map = new Map();
+      for (const w of loaded) map.set(w.name, w.charts.items.length);
+      return map;
+    }).catch(() => new Map());
     const data = {
       title: sheetUrl ? sheetUrl.split("/").pop() : "workbook",
       sheetNames: sheets.sheets.map((s) => s.name),
       outline: sheets.sheets.map((s) => ({
         name: s.name,
         used: s.used_range,
-        tables: [],
-        charts: 0,
+        tables: allTables.filter((t) => t.sheet === s.name).map((t) => t.name),
+        charts: chartsBySheet.get(s.name) ?? 0,
         active: s.name === active,
       })),
       namedRanges: names.names.map((n) => n.name),

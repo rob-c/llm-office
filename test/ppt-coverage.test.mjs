@@ -759,7 +759,7 @@ test("read_notes, set_notes, read_theme, and apply_layout cover all branches", a
   });
 
   assert.equal((await pt.execute({ verb: "ppt.read_notes", args: { index: 0 } })).notes, "Speaker text");
-  assert.equal((await pt.execute({ verb: "ppt.read_notes", args: { index: 1 } })).notes, "");
+  await assert.rejects(() => pt.execute({ verb: "ppt.read_notes", args: { index: 1 } }), /no speaker-notes API/);
 
   assert.equal((await pt.execute({ verb: "ppt.set_notes", args: { slide: 0, text: "Updated" } })).notes, "Updated");
   assert.equal((await pt.execute({ verb: "ppt.set_notes", args: { slide: 0 } })).notes, "");
@@ -796,10 +796,10 @@ test("add_chart covers bounds validation, custom rasterize, theme/asked/default 
   assert.ok(resTheme.covers);
   assert.ok(resTheme.hint);
 
-  // Explicit colours + background + text_color + non-overlapping position
+  // Explicit colours + background + text_color + non-overlapping position on slide 1
   const resAsked = await d1.pt.execute({
     verb: "ppt.add_chart",
-    args: { ...baseArgs, colors: ["#FF0000", "#00FF00"], background: "#111111", text_color: "#FFFFFF", left: 500, top: 350, width: 200, height: 150 },
+    args: { ...baseArgs, slide: 1, colors: ["#FF0000", "#00FF00"], background: "#111111", text_color: "#FFFFFF", left: 500, top: 350, width: 200, height: 150 },
   });
   assert.equal(resAsked.colours, "as asked");
   assert.equal(resAsked.covers, undefined);
@@ -908,20 +908,26 @@ test("duplicate_slide and move_slide cover full happy paths and validation", asy
   const { pt } = makeDeck({ slides: 3 });
 
   const dupDefault = await pt.execute({ verb: "ppt.duplicate_slide", args: { index: 0 } });
-  assert.deepEqual(dupDefault, { from: 0, index: 1 });
+  assert.equal(dupDefault.from, 0);
+  assert.equal(dupDefault.index, 1);
+  assert.equal(dupDefault.slideId, "copy-3");
 
   const dupMove = await pt.execute({ verb: "ppt.duplicate_slide", args: { index: 0, position: 3 } });
-  assert.deepEqual(dupMove, { from: 0, index: 3 });
+  assert.equal(dupMove.from, 0);
+  assert.equal(dupMove.index, 3);
 
-  // Without moveTo: position is ignored gracefully
+  // Without moveTo: position emits a helpful position_note instead of silently claiming moved
   const noMove = makeDeck({ slides: 2, noMoveTo: true });
   const dupNoMove = await noMove.pt.execute({ verb: "ppt.duplicate_slide", args: { index: 0, position: 0 } });
-  assert.deepEqual(dupNoMove, { from: 0, index: 1 });
+  assert.equal(dupNoMove.from, 0);
+  assert.equal(dupNoMove.index, 1);
+  assert.match(dupNoMove.position_note, /PowerPointApi 1\.8/);
 
-  // move_slide: string from, undefined to (defaults 0), invalid to
-  const moved = await pt.execute({ verb: "ppt.move_slide", args: { from: "2" } });
+  // move_slide: string from, explicit to, invalid/missing to rejected
+  const moved = await pt.execute({ verb: "ppt.move_slide", args: { from: "2", to: 0 } });
   assert.deepEqual(moved, { from: 2, to: 0 });
-  await assert.rejects(() => pt.execute({ verb: "ppt.move_slide", args: { from: 0, to: "nope" } }), /to must be a slide index/);
+  await assert.rejects(() => pt.execute({ verb: "ppt.move_slide", args: { from: 0 } }), /non-negative integer slide index/);
+  await assert.rejects(() => pt.execute({ verb: "ppt.move_slide", args: { from: 0, to: "nope" } }), /non-negative integer slide index/);
 });
 
 // ────────────────────────────────────────── set_shape_text & set_shape_bullets
@@ -1139,7 +1145,7 @@ test("arrange_shape and move_shape cover validation, unsupported, at-index resto
 test("add_image covers missing office/API, success with & without shape added, and failure callbacks", async () => {
   const noOffice = makeDeck({ noOffice: true });
   await assert.rejects(() => noOffice.pt.execute({ verb: "ppt.add_image", args: { slide: 0, base64: "AAAA" } }), /PowerPointApi 1\.5/);
-  await assert.rejects(() => noOffice.pt.execute({ verb: "ppt.add_image", args: { base64: "AAAA" } }), /there is no slide 1/);
+  await assert.rejects(() => noOffice.pt.execute({ verb: "ppt.add_image", args: { base64: "AAAA" } }), /non-negative integer slide index/);
 
   const noSel = makeDeck({ noSetSelectedSlides: true });
   await assert.rejects(() => noSel.pt.execute({ verb: "ppt.add_image", args: { slide: 0, base64: "AAAA" } }), /PowerPointApi 1\.5/);
@@ -1150,7 +1156,7 @@ test("add_image covers missing office/API, success with & without shape added, a
     verb: "ppt.add_image",
     args: { slide: 0, base64: "data:image/png;base64,QUFBQQ==", left: 40, top: 30, width: 400, height: 200 },
   });
-  assert.equal(r1.bytes, 8);
+  assert.equal(r1.bytes, 4);
   assert.ok(r1.covers);
 
   // Happy path with no new shape added (after.length === before -> name = null)
@@ -1266,7 +1272,8 @@ test("format_table_cell covers bounds, unsupported fill/font, and full formattin
   await assert.rejects(() => pt.execute({ verb: "ppt.format_table_cell", args: { slide: 0, shape: "Tbl", row: -1, col: 0 } }), /non-negative integers/);
   await assert.rejects(() => pt.execute({ verb: "ppt.format_table_cell", args: { slide: 0, shape: "Missing", row: 0, col: 0 } }), /has no shape/);
   await assert.rejects(() => pt.execute({ verb: "ppt.format_table_cell", args: { slide: 0, shape: "Title 1", row: 0, col: 0 } }), /is not a table/);
-  await assert.rejects(() => pt.execute({ verb: "ppt.format_table_cell", args: { slide: 0, shape: "Tbl", row: 0, col: 1 } }), /no table cell/);
+  await assert.rejects(() => pt.execute({ verb: "ppt.format_table_cell", args: { slide: 0, shape: "Tbl", row: 0, col: 1 } }), /merged cell/);
+  await assert.rejects(() => pt.execute({ verb: "ppt.format_table_cell", args: { slide: 0, shape: "Tbl", row: 5, col: 5 } }), /no table cell/);
   await assert.rejects(
     () => pt.execute({ verb: "ppt.format_table_cell", args: { slide: 0, shape: "TblNoFill", row: 0, col: 0, fill: "#112233" } }),
     /PowerPointApi 1\.9/,
@@ -1292,13 +1299,13 @@ test("add_callout_card covers missing label, covers warning, and stat/cap contra
   const { pt } = makeDeck();
   await assert.rejects(() => pt.execute({ verb: "ppt.add_callout_card", args: { slide: 0, metric: "10%", label: "  ", left: 40, top: 40 } }), /label is required/);
 
-  // Stat contrast warning (accent #FFFFEE on fill #FFFFFF) + covers Title 1
+  // Explicit low-contrast accent (#FFFFEE on #FFFFFF) is auto-corrected to readable contrast + covers Title 1
   const wStat = await pt.execute({
     verb: "ppt.add_callout_card",
     args: { slide: 0, metric: "99%", label: "Uptime", left: 40, top: 30, width: 300, fill: "#FFFFFF", accent: "#FFFFEE", text_color: "#000000" },
   });
   assert.ok(wStat.covers);
-  assert.ok(wStat.contrast);
+  assert.equal(wStat.contrast, undefined);
 
   // Cap contrast warning (accent readable, text_color #FFFFEE on fill #FFFFFF)
   const wCap = await pt.execute({
@@ -1383,7 +1390,7 @@ test("deck_audit covers tables, placeholders, dense slides, overlaps, untitled, 
   assert.equal(audit.dense_slides.length, 1);
   assert.ok(audit.overlaps.length >= 1);
   assert.equal(audit.placeholders.length, 1);
-  assert.deepEqual(audit.missing_notes, [0, 3]);
+  assert.deepEqual(audit.missing_notes, [0]);
 });
 
 test("read_slide_geometry covers image (null text), empty text, solid fill, and missing box", async () => {
@@ -1414,25 +1421,28 @@ test("read_slide_geometry covers image (null text), empty text, solid fill, and 
 test("add_card_grid, add_process_flow, and add_timeline cover bounds, null entries, custom colours, and details", async () => {
   const { pt } = makeDeck();
 
-  await assert.rejects(() => pt.execute({ verb: "ppt.add_card_grid", args: { slide: 0, items: [{}, {}], top: 450, height: 120 } }), /fit inside/);
+  await assert.rejects(() => pt.execute({ verb: "ppt.add_card_grid", args: { slide: 0, items: [{ title: "A", body: "a" }, { title: "B", body: "b" }], top: 450, height: 120 } }), /fit inside/);
+  await assert.rejects(() => pt.execute({ verb: "ppt.add_card_grid", args: { slide: 0, items: [null, { title: "B", body: "Text" }] } }), /must be an object/);
   const cg = await pt.execute({
     verb: "ppt.add_card_grid",
-    args: { slide: 0, items: [null, { title: "B", body: "Text", accent: "#123456" }] },
+    args: { slide: 0, items: [{ title: "A", body: "First" }, { title: "B", body: "Text", accent: "#123456" }] },
   });
   assert.equal(cg.cards, 2);
 
-  await assert.rejects(() => pt.execute({ verb: "ppt.add_process_flow", args: { slide: 0, steps: [{}, {}], top: 10 } }), /between 40 and 360/);
+  await assert.rejects(() => pt.execute({ verb: "ppt.add_process_flow", args: { slide: 0, steps: [{ label: "A" }, { label: "B" }], top: 10 } }), /between 40 and/);
+  await assert.rejects(() => pt.execute({ verb: "ppt.add_process_flow", args: { slide: 0, steps: [null, { label: "Execute" }] } }), /non-empty string/);
   const pf = await pt.execute({
     verb: "ppt.add_process_flow",
-    args: { slide: 0, steps: [null, { label: "Execute", detail: "Run the plan" }], colors: ["#112233", undefined] },
+    args: { slide: 0, steps: ["Plan", { label: "Execute", detail: "Run the plan" }], colors: ["#112233", "#445566"] },
   });
   assert.equal(pf.steps, 2);
   assert.equal(pf.shapes.length, 3);
 
-  await assert.rejects(() => pt.execute({ verb: "ppt.add_timeline", args: { slide: 0, milestones: [{}, {}], top: 50 } }), /between 110 and 380/);
+  await assert.rejects(() => pt.execute({ verb: "ppt.add_timeline", args: { slide: 0, milestones: [{ date: "Q1", title: "A" }, { date: "Q2", title: "B" }], top: 50 } }), /between 110 and/);
+  await assert.rejects(() => pt.execute({ verb: "ppt.add_timeline", args: { slide: 0, milestones: [null, { date: "Q2", title: "Ship" }] } }), /must be an object/);
   const tl = await pt.execute({
     verb: "ppt.add_timeline",
-    args: { slide: 0, milestones: [null, { date: "Q2", title: "Ship", detail: "Release v2" }] },
+    args: { slide: 0, milestones: [{ date: "Q1", title: "Kickoff" }, { date: "Q2", title: "Ship", detail: "Release v2" }] },
   });
   assert.equal(tl.milestones, 2);
 });
@@ -1477,8 +1487,8 @@ test("match_size, normalize_typography, and export_rehearsal_script cover all re
   }
 
   // normalize_typography
-  await assert.rejects(() => pt.execute({ verb: "ppt.normalize_typography", args: { title_size: 0 } }), /positive numbers/);
-  await assert.rejects(() => pt.execute({ verb: "ppt.normalize_typography", args: { body_size: -2 } }), /positive numbers/);
+  await assert.rejects(() => pt.execute({ verb: "ppt.normalize_typography", args: { title_size: 0 } }), /positive number/);
+  await assert.rejects(() => pt.execute({ verb: "ppt.normalize_typography", args: { body_size: -2 } }), /positive number/);
   const ntBody = await pt.execute({ verb: "ppt.normalize_typography", args: { body_size: 16, body_color: "#222222" } });
   assert.ok(ntBody.shapes_updated >= 1);
   const ntTitle = await pt.execute({ verb: "ppt.normalize_typography", args: { title_size: 28, title_color: "#111111" } });
@@ -1578,7 +1588,11 @@ test("completeInverse and captureInverse cover every verb and error/null fallbac
     pt.completeInverse({ verb: "ppt.replace_text_everywhere", result: { before: [{ slide: 0, shape: "Title 1", text: "old" }] } }),
     { verb: "ppt.replace_text_everywhere", args: { _restore: [{ slide: 0, shape: "Title 1", text: "old" }] } },
   );
-  assert.equal(pt.completeInverse({ verb: "ppt.replace_text_everywhere", result: { before: [] } }), null);
+  assert.deepEqual(pt.completeInverse({ verb: "ppt.replace_text_everywhere", result: { before: [] } }), {
+    verb: "ppt.replace_text_everywhere",
+    args: { _restore: [] },
+  });
+  assert.equal(pt.completeInverse({ verb: "ppt.replace_text_everywhere", result: {} }), null);
 
   // captureInverse: format_shape (all fields present + falsy size/color/align + catch)
   const ciFmt = await pt.captureInverse({
@@ -1597,9 +1611,15 @@ test("completeInverse and captureInverse cover every verb and error/null fallbac
     verb: "ppt.format_shape",
     args: { slide: 0, shape: "Title 1", size: 24, color: "#FF0000", align: "Center" },
   });
-  assert.equal(ciFmtEmpty.args.size, undefined);
-  assert.equal(ciFmtEmpty.args.color, undefined);
-  assert.equal(ciFmtEmpty.args.align, undefined);
+  assert.equal(ciFmtEmpty, null);
+  const ciFmtPartial = await pt.captureInverse({
+    verb: "ppt.format_shape",
+    args: { slide: 0, shape: "Title 1", bold: true, size: 24, color: "#FF0000", align: "Center" },
+  });
+  assert.equal(ciFmtPartial.args.bold, false);
+  assert.equal(ciFmtPartial.args.size, undefined);
+  assert.equal(ciFmtPartial.args.color, undefined);
+  assert.equal(ciFmtPartial.args.align, undefined);
   assert.equal(await pt.captureInverse({ verb: "ppt.format_shape", args: { slide: 99, shape: "Title 1", bold: true } }), null);
 });
 
@@ -1612,7 +1632,9 @@ test("selection, navigate, preview, and withLock cover every branch", async () =
   assert.equal((await oneSel.pt.selection()).label, "slide 1");
 
   const multiSel = makeDeck({ slides: 3, selectedSlideIds: ["slide-0", "slide-2"] });
-  assert.equal((await multiSel.pt.selection()).label, "slides 1–3");
+  assert.equal((await multiSel.pt.selection()).label, "slides 1, 3");
+  const contigSel = makeDeck({ slides: 3, selectedSlideIds: ["slide-0", "slide-1", "slide-2"] });
+  assert.equal((await contigSel.pt.selection()).label, "slides 1–3");
 
   const emptySel = makeDeck({ slides: 2, selectedSlideIds: ["unknown-id"] });
   assert.equal(await emptySel.pt.selection(), null);
@@ -1696,7 +1718,8 @@ test("ppt.set_slide_background warns on dark background behind existing text and
     slideConfigs: [
       {
         shapes: [
-          makeShape("Title 1", "Executive Overview", { left: 40, top: 40, width: 600, height: 60 }),
+          makeShape("Title 1", "Executive Overview", { left: 40, top: 40, width: 600, height: 60, fill: { type: "NoFill", foregroundColor: null } }),
+          makeShape("WhiteCard", "Readable on white card", { left: 40, top: 120, width: 300, height: 60, fill: { type: "Solid", foregroundColor: "#FFFFFF" } }),
           makeShape("Pic 1", "", { type: "Image", left: 40, top: 200, width: 100, height: 100, textFrame: null }),
         ],
       },

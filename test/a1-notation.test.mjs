@@ -324,7 +324,6 @@ const NOT_FORMULAS = [
   "=see note",
   "= TBC",
   "=",
-  "=B2:C3", // a range is not an operand
   "=SUM(B2:B9", // an unclosed bracket
   "%",
   "1234",

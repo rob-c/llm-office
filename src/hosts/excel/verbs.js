@@ -5,7 +5,20 @@
 // relay, the scripts, the tests — imports core/catalogue.js.
 
 import { def, RISK, S, clip, grid } from "../../core/verbs.js";
-import { looksLikeFormula } from "../../core/a1.js";
+import { looksLikeFormula, parseRange } from "../../core/a1.js";
+
+const isFalse = (v) => v === false || v === 0 || (typeof v === "string" && /^(?:false|no|0)$/i.test(v.trim()));
+const isTrue = (v) => v === true || v === 1 || (typeof v === "string" && /^(?:true|yes|1)$/i.test(v.trim()));
+const safeGrid = (values) => (Array.isArray(values) && values.length === 0 ? "0×0" : grid(values));
+const spanCount = (address, axis) => {
+  if (!address) return 1;
+  try {
+    const p = parseRange(address);
+    return axis === "rows" ? p.end.row - p.start.row + 1 : p.end.col - p.start.col + 1;
+  } catch {
+    return 1;
+  }
+};
 
 // ─────────────────────────────────────────────────────────────── Excel · reads
 
@@ -73,7 +86,7 @@ def("excel", "list_charts", {
 
 def("excel", "list_named_ranges", {
   risk: RISK.READ,
-  requires: { set: "ExcelApi", version: "1.3" },
+  requires: { set: "ExcelApi", version: "1.4" },
   description: "List defined names and the ranges they point at.",
   parameters: {},
   preview: () => "List named ranges",
@@ -148,11 +161,13 @@ def("excel", "write_range", {
   },
   required: ["address", "values"],
   preview: (a) => {
-    const cells = a.as_formulas ? [] : (Array.isArray(a.values) ? a.values : []).flat();
+    const asFormulas = isTrue(a.as_formulas);
+    const asText = isTrue(a.as_text);
+    const cells = asFormulas ? [] : (Array.isArray(a.values) ? a.values : []).flat();
     const equal = cells.filter((v) => typeof v === "string" && v.startsWith("=")).length;
-    const formulas = a.as_text ? 0 : cells.filter((v) => looksLikeFormula(v)).length;
+    const formulas = asText ? 0 : cells.filter((v) => looksLikeFormula(v)).length;
     const text = equal - formulas;
-    return `Write ${grid(a.values)} to ${a.sheet ? `${a.sheet}!` : ""}${a.address}${a.as_formulas ? " as formulas" : ""}${formulas ? ` (${formulas} of them as formulas)` : ""}${text ? ` (${text} starting with “=” kept as text, not formulas)` : ""}`;
+    return `Write ${safeGrid(a.values)} to ${a.sheet ? `${a.sheet}!` : ""}${a.address}${asFormulas ? " as formulas" : ""}${formulas ? ` (${formulas} of them as formulas)` : ""}${text ? ` (${text} starting with “=” kept as text, not formulas)` : ""}`;
   },
 });
 
@@ -170,7 +185,7 @@ def("excel", "write_formulas", {
     },
   },
   required: ["address", "formulas"],
-  preview: (a) => `Write ${grid(a.formulas)} formula block to ${a.sheet ? `${a.sheet}!` : ""}${a.address}`,
+  preview: (a) => `Write ${safeGrid(a.formulas)} formula block to ${a.sheet ? `${a.sheet}!` : ""}${a.address}`,
 });
 
 def("excel", "append_rows", {
@@ -183,7 +198,7 @@ def("excel", "append_rows", {
     table: { type: "string", description: "Append inside this table instead of the sheet." },
   },
   required: ["sheet", "values"],
-  preview: (a) => `Append ${grid(a.values)} to ${a.table ? `table ${a.table}` : a.sheet}`,
+  preview: (a) => `Append ${safeGrid(a.values)} to ${a.table ? `table ${a.table}` : a.sheet}`,
 });
 
 def("excel", "fill_down", {
@@ -213,7 +228,7 @@ def("excel", "append_columns", {
     headers: { type: "array", items: { type: "string" }, description: "Optional header row." },
   },
   required: ["sheet", "values"],
-  preview: (a) => `Append ${grid(a.values)} to the right of ${a.sheet}`,
+  preview: (a) => `Append ${safeGrid(a.values)} to the right of ${a.sheet}`,
 });
 
 def("excel", "move_range", {
@@ -270,21 +285,22 @@ def("excel", "format_range", {
     italic: { type: "boolean" },
     font_size: { type: "number", description: "Font size in points (1–96)." },
     number_format: { type: "string", description: "e.g. '#,##0.00' or '0.0%'." },
-    fill: { type: "string", description: "Hex colour, e.g. '#FFF2CC'." },
+    fill: { type: "string", description: "Hex colour, e.g. '#FFF2CC', or 'none' to clear fill." },
     font_color: { type: "string", description: "Hex colour." },
     wrap_text: { type: "boolean" },
-    horizontal_alignment: { type: "string", enum: ["Left", "Center", "Right"] },
+    horizontal_alignment: { type: "string", enum: ["General", "Left", "Center", "Right", "Fill", "Justify", "CenterAcrossSelection", "Distributed"] },
   },
   required: ["address"],
   preview: (a) => {
     const bits = [
-      a.bold !== undefined && (a.bold ? "bold" : "not bold"),
-      a.italic && "italic",
+      a.bold !== undefined && (isFalse(a.bold) ? "not bold" : "bold"),
+      a.italic !== undefined && (isFalse(a.italic) ? "not italic" : "italic"),
+      a.font_size && `${a.font_size}pt`,
       a.number_format && `format ${a.number_format}`,
       a.fill && `fill ${a.fill}`,
       a.font_color && `font ${a.font_color}`,
-      a.wrap_text !== undefined && (a.wrap_text ? "wrap" : "no wrap"),
-      a.horizontal_alignment && a.horizontal_alignment.toLowerCase(),
+      a.wrap_text !== undefined && (isFalse(a.wrap_text) ? "no wrap" : "wrap"),
+      a.horizontal_alignment && String(a.horizontal_alignment).toLowerCase(),
     ].filter(Boolean);
     return `Format ${a.sheet ? `${a.sheet}!` : ""}${a.address}: ${bits.join(", ") || "no change"}`;
   },
@@ -308,7 +324,7 @@ def("excel", "hide_rows", {
   description: "Hide or show whole rows. Hiding is presentational: the data stays.",
   parameters: { sheet: S.sheet, address: { ...S.address, description: "Rows covered by this range." }, hidden: { type: "boolean", description: "Default true." } },
   required: ["address"],
-  preview: (a) => `${a.hidden === false ? "Show" : "Hide"} rows at ${a.sheet ? `${a.sheet}!` : ""}${a.address}`,
+  preview: (a) => `${isFalse(a.hidden) ? "Show" : "Hide"} rows at ${a.sheet ? `${a.sheet}!` : ""}${a.address}`,
 });
 
 def("excel", "hide_columns", {
@@ -318,7 +334,7 @@ def("excel", "hide_columns", {
   description: "Hide or show whole columns. Hiding is presentational: the data stays.",
   parameters: { sheet: S.sheet, address: { ...S.address, description: "Columns covered by this range." }, hidden: { type: "boolean", description: "Default true." } },
   required: ["address"],
-  preview: (a) => `${a.hidden === false ? "Show" : "Hide"} columns at ${a.sheet ? `${a.sheet}!` : ""}${a.address}`,
+  preview: (a) => `${isFalse(a.hidden) ? "Show" : "Hide"} columns at ${a.sheet ? `${a.sheet}!` : ""}${a.address}`,
 });
 
 def("excel", "merge_cells", {
@@ -349,7 +365,7 @@ def("excel", "autofit", {
   parameters: {
     sheet: S.sheet,
     address: S.address,
-    dimension: { type: "string", enum: ["columns", "rows"] },
+    dimension: { type: "string", enum: ["columns", "rows", "both"] },
   },
   preview: (a) => `Auto-fit ${a.dimension ?? "columns"} in ${a.address ?? "the used range"}`,
 });
@@ -357,12 +373,12 @@ def("excel", "autofit", {
 def("excel", "resize", {
   risk: RISK.OVERWRITE,
   reversible: true,
-  description: "Set column widths or row heights.",
+  description: "Set column widths or row heights in points.",
   parameters: {
     sheet: S.sheet,
     address: { ...S.address, description: "Required." },
-    column_width: { type: "number" },
-    row_height: { type: "number" },
+    column_width: { type: "number", description: "Column width in points (1–1500)." },
+    row_height: { type: "number", description: "Row height in points (1–409)." },
   },
   required: ["address"],
   preview: (a) => `Resize ${a.address}${a.column_width ? ` to ${a.column_width} wide` : ""}${a.row_height ? ` ${a.row_height} high` : ""}`,
@@ -416,7 +432,7 @@ def("excel", "insert_rows", {
   description: "Insert rows above a cell or range.",
   parameters: { sheet: S.sheet, address: S.address, count: { type: "integer" } },
   required: ["address"],
-  preview: (a) => `Insert ${a.count ?? 1} row(s) at ${a.address}`,
+  preview: (a) => `Insert ${a.count ?? spanCount(a.address, "rows")} row(s) at ${a.address}`,
 });
 
 def("excel", "delete_rows", {
@@ -425,7 +441,7 @@ def("excel", "delete_rows", {
   description: "Delete rows. Cannot be undone.",
   parameters: { sheet: S.sheet, address: S.address, count: { type: "integer" } },
   required: ["address"],
-  preview: (a) => `Delete ${a.count ?? 1} row(s) at ${a.address}`,
+  preview: (a) => `Delete ${a.count ?? spanCount(a.address, "rows")} row(s) at ${a.address}`,
 });
 
 def("excel", "create_table", {
@@ -485,7 +501,7 @@ def("excel", "delete_comment", {
 def("excel", "delete_named_range", {
   risk: RISK.DESTRUCTIVE,
   reversible: false,
-  requires: { set: "ExcelApi", version: "1.3" },
+  requires: { set: "ExcelApi", version: "1.4" },
   description: "Remove a workbook defined name. Cannot be undone.",
   parameters: { name: { type: "string" } },
   required: ["name"],
@@ -511,7 +527,7 @@ def("excel", "sort_range", {
     has_header: { type: "boolean", description: "Default true." },
   },
   required: ["address", "keys"],
-  preview: (a) => `Sort ${a.sheet ? `${a.sheet}!` : ""}${a.address} by ${a.keys?.length ?? 0} column(s)`,
+  preview: (a) => `Sort ${a.sheet ? `${a.sheet}!` : ""}${a.address} by ${Array.isArray(a.keys) ? a.keys.length : 0} column(s)`,
 });
 
 def("excel", "freeze_panes", {
@@ -520,13 +536,13 @@ def("excel", "freeze_panes", {
   requires: { set: "ExcelApi", version: "1.7" },
   description: "Freeze rows/columns at a cell, or unfreeze the sheet.",
   parameters: { sheet: S.sheet, address: S.address, freeze: { type: "boolean" } },
-  preview: (a) => (a.freeze !== false ? `Freeze panes at ${a.address ?? "A2"}` : "Unfreeze panes"),
+  preview: (a) => (isFalse(a.freeze) ? "Unfreeze panes" : `Freeze panes at ${a.address ?? "A2"}`),
 });
 
 def("excel", "set_named_range", {
   risk: RISK.STRUCTURAL,
   reversible: true,
-  requires: { set: "ExcelApi", version: "1.3" },
+  requires: { set: "ExcelApi", version: "1.4" },
   description: "Define (or redefine) a workbook-level name pointing at a range.",
   parameters: { name: { type: "string" }, sheet: S.sheet, address: S.address },
   required: ["name", "address"],
@@ -539,7 +555,7 @@ def("excel", "protect_sheet", {
   requires: { set: "ExcelApi", version: "1.2" },
   description: "Protect or unprotect a sheet.",
   parameters: { sheet: S.sheet, protect: { type: "boolean" } },
-  preview: (a) => (a.protect === false ? "Unprotect sheet" : "Protect sheet"),
+  preview: (a) => (isFalse(a.protect) ? "Unprotect sheet" : "Protect sheet"),
 });
 
 // ───────────────────────────────────────────────────────────── Excel · objects
@@ -625,7 +641,7 @@ def("excel", "add_table_row", {
     index: { type: "integer", description: "Zero-based position among the data rows. Omit to add at the end." },
   },
   required: ["table", "values"],
-  preview: (a) => `Add a row to table ${a.table}: ${clip((a.values ?? []).join(" | "), 40)}`,
+  preview: (a) => `Add a row to table ${a.table}: ${clip(Array.isArray(a.values) ? a.values.join(" | ") : a.values ?? "", 40)}`,
 });
 
 def("excel", "delete_table_row", {
@@ -737,7 +753,7 @@ def("excel", "update_pivot", {
   preview: (a) => {
     const parts = ["rows", "columns", "filters"].filter((k) => Array.isArray(a[k])).map((k) => `${k}: ${a[k].join(", ") || "none"}`);
     if (Array.isArray(a.values)) parts.push(`values: ${a.values.map((v) => (typeof v === "string" ? `sum of ${v}` : `${v?.summarize_by ?? "sum"} of ${v?.field}`)).join(", ") || "none"}`);
-    if (a.refresh) parts.push("refresh");
+    if (isTrue(a.refresh)) parts.push("refresh");
     return `Reshape pivot ${a.pivot}${parts.length ? ` (${clip(parts.join("; "), 70)})` : ""}`;
   },
 });
@@ -771,7 +787,7 @@ def("excel", "filter_pivot", {
     items: { type: "array", items: { type: "string" }, description: "The items to keep. Empty to show everything again." },
   },
   required: ["pivot", "field", "items"],
-  preview: (a) => (a.items?.length ? `Show only ${clip(a.items.join(", "), 40)} in ${a.field} of pivot ${a.pivot}` : `Show every ${a.field} in pivot ${a.pivot}`),
+  preview: (a) => (Array.isArray(a.items) && a.items.length ? `Show only ${clip(a.items.join(", "), 40)} in ${a.field} of pivot ${a.pivot}` : `Show every ${a.field} in pivot ${a.pivot}`),
 });
 
 def("excel", "create_pivot", {
@@ -790,7 +806,7 @@ def("excel", "create_pivot", {
     values: PIVOT_VALUES,
   },
   required: ["name", "source", "dest_sheet", "dest", "rows"],
-  preview: (a) => `Create pivot ${a.name} at ${a.dest_sheet}!${a.dest} (${(a.rows ?? []).length} row field(s))`,
+  preview: (a) => `Create pivot ${a.name} at ${a.dest_sheet}!${a.dest} (${Array.isArray(a.rows) ? a.rows.length : 0} row field(s))`,
 });
 
 def("excel", "add_comment", {
@@ -842,7 +858,7 @@ def("excel", "insert_columns", {
   description: "Insert columns to the left of a cell or range.",
   parameters: { sheet: S.sheet, address: S.address, count: { type: "integer", description: "How many columns. Default: as many as the address spans." } },
   required: ["address"],
-  preview: (a) => `Insert ${a.count ?? 1} column(s) at ${a.address}`,
+  preview: (a) => `Insert ${a.count ?? spanCount(a.address, "cols")} column(s) at ${a.address}`,
 });
 
 def("excel", "delete_columns", {
@@ -851,7 +867,7 @@ def("excel", "delete_columns", {
   description: "Delete columns. Cannot be undone.",
   parameters: { sheet: S.sheet, address: S.address, count: { type: "integer" } },
   required: ["address"],
-  preview: (a) => `Delete ${a.count ?? 1} column(s) at ${a.address}`,
+  preview: (a) => `Delete ${a.count ?? spanCount(a.address, "cols")} column(s) at ${a.address}`,
 });
 
 const CF_RULES = ["greater_than", "less_than", "between", "equal_to", "contains_text", "top", "bottom", "duplicates", "above_average", "below_average", "custom_formula", "color_scale", "data_bar"];
@@ -923,6 +939,7 @@ def("excel", "data_validation", {
     address: S.address,
     type: { type: "string", enum: ["list", "whole_number", "decimal", "text_length", "clear"] },
     values: { type: "array", description: "The choices, for a list.", items: { type: "string" } },
+    source: { type: "string", description: "Optional range reference for a drop-down list, e.g. 'Lists!A1:A20'." },
     min: { type: "number" },
     max: { type: "number" },
     error_message: { type: "string", description: "Shown when someone types something that is not allowed." },
@@ -931,7 +948,7 @@ def("excel", "data_validation", {
   preview: (a) => {
     const where = `${a.sheet ? `${a.sheet}!` : ""}${a.address}`;
     if (a.type === "clear") return `Remove data validation from ${where}`;
-    if (a.type === "list") return `Drop-down list on ${where}: ${clip((a.values ?? []).join(", "), 40)}`;
+    if (a.type === "list") return `Drop-down list on ${where}: ${clip(Array.isArray(a.values) ? a.values.join(", ") : a.source ?? a.values ?? "", 40)}`;
     const bounds = a.min !== undefined && a.max !== undefined ? `${a.min}–${a.max}` : a.max !== undefined ? `at most ${a.max}` : `at least ${a.min ?? 0}`;
     return `Only allow ${String(a.type).replace("_", " ")} ${bounds} in ${where}`;
   },
@@ -952,7 +969,7 @@ def("excel", "filter", {
     clear: { type: "boolean", description: "Remove the filter from the sheet." },
   },
   preview: (a) => {
-    if (a.clear) return `Clear the filter${a.sheet ? ` on ${a.sheet}` : ""}`;
+    if (isTrue(a.clear)) return `Clear the filter${a.sheet ? ` on ${a.sheet}` : ""}`;
     const what = Array.isArray(a.values) && a.values.length ? clip(a.values.join(", "), 30) : a.criterion ?? "…";
     return `Filter ${a.sheet ? `${a.sheet}!` : ""}${a.address ?? "the range"} where column ${a.column ?? 1} is ${what}`;
   },
@@ -983,7 +1000,7 @@ def("excel", "calculate", {
   risk: RISK.READ,
   description: "Force a recalculation, then return the values of a range (read-after-write).",
   parameters: { sheet: S.sheet, address: S.address },
-  preview: (a) => `Recalculate and read ${a.address ?? "the used range"}`,
+  preview: (a) => (a.address ? `Recalculate and read ${a.sheet ? `${a.sheet}!` : ""}${a.address}` : `Recalculate ${a.sheet ? `sheet ${a.sheet}` : "the workbook"}`),
 });
 
 // ───────────────────────────────────────────── Excel · power-user & audit verbs
@@ -1093,7 +1110,7 @@ def("excel", "group_rows", {
     ungroup: { type: "boolean", description: "True to ungroup instead of grouping." },
   },
   required: ["address"],
-  preview: (a) => `${a.ungroup ? "Ungroup" : "Group"} rows ${a.address}`,
+  preview: (a) => `${isTrue(a.ungroup) ? "Ungroup" : "Group"} rows ${a.address}`,
 });
 
 def("excel", "group_columns", {
@@ -1107,14 +1124,14 @@ def("excel", "group_columns", {
     ungroup: { type: "boolean", description: "True to ungroup instead of grouping." },
   },
   required: ["address"],
-  preview: (a) => `${a.ungroup ? "Ungroup" : "Group"} columns ${a.address}`,
+  preview: (a) => `${isTrue(a.ungroup) ? "Ungroup" : "Group"} columns ${a.address}`,
 });
 
 def("excel", "inspect_formulas", {
   risk: RISK.READ,
   requires: { set: "ExcelApi", version: "1.4" },
   description:
-    "One-shot formula audit of a sheet or range: reports formula errors (#REF!, #DIV/0!, etc.), hardcoded numeric constants embedded inside formula columns, volatile functions (INDIRECT, OFFSET, NOW, TODAY, RAND), external references, and inconsistent formula patterns in one call.",
+    "One-shot formula audit of a sheet or range: reports formula errors (#REF!, #DIV/0!, etc.), hardcoded numeric constants embedded inside formula columns, volatile functions (INDIRECT, OFFSET, NOW, TODAY, RAND), and external workbook references in one call.",
   parameters: {
     sheet: S.sheet,
     address: S.address,
@@ -1164,7 +1181,7 @@ def("excel", "toggle_table_totals", {
     totals: { type: "object", description: "Map of column header name → 'sum'|'average'|'count'|'min'|'max' or label string." },
   },
   required: ["table"],
-  preview: (a) => `${a.show === false ? "Hide" : "Show"} totals row on table ${a.table}`,
+  preview: (a) => `${isFalse(a.show) ? "Hide" : "Show"} totals row on table ${a.table}`,
 });
 
 def("excel", "set_table_style", {
@@ -1201,7 +1218,7 @@ def("excel", "compare_ranges", {
   parameters: {
     sheet_a: { type: "string", description: "First worksheet name (baseline). Omit for active sheet." },
     address_a: { type: "string", description: "First range, e.g. 'A1:F20'." },
-    sheet_b: { type: "string", description: "Second worksheet name (comparison). Omit for active sheet." },
+    sheet_b: { type: "string", description: "Second worksheet name (comparison). Defaults to sheet_a (or active sheet)." },
     address_b: { type: "string", description: "Second range. Defaults to address_a." },
     tolerance: { type: "number", description: "Ignore numeric differences smaller than this threshold. Default 1e-9." },
   },
@@ -1263,7 +1280,7 @@ def("excel", "set_sheet_visibility", {
 def("excel", "configure_chart_series", {
   risk: RISK.OVERWRITE,
   reversible: false,
-  requires: { set: "ExcelApi", version: "1.7" },
+  requires: { set: "ExcelApi", version: "1.8" },
   description:
     "Fine-tune a single series on an existing Excel chart: fill/line colour, data labels (value/percentage/category/number format), trendline (Linear, Exponential, Polynomial, MovingAverage, or 'none'), and primary/secondary axis.",
   parameters: {

@@ -100,7 +100,7 @@ test("replacing the selection reports both sides, so the card can show a diff", 
   const replaced = await run(word, "word.replace_selection", { text: "hello" });
   assert.equal(replaced.before, "selected text");
   assert.equal(replaced.after, "hello");
-  assert.match(replaced.anchor, /^word:¶\d+#[0-9a-f]{4}$/);
+  assert.equal(replaced.anchor, null);
 });
 
 test("a search and replace reports how many places it changed", async () => {
@@ -254,5 +254,7 @@ test("a heading says which heading it is, by name", async () => {
     ok: true,
     heading: "Heading 2",
     text: "Head",
+    paragraph: 3,
+    where: "at paragraph 4",
   });
 });

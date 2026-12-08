@@ -76,12 +76,14 @@ const RULES = [
   {
     id: "INCLUDEPICTURE",
     hosts: ["word", "powerpoint"],
+    wordVerbs: WORD_FIELD_VERBS,
     pattern: /\bINCLUDEPICTURE\b/i,
     what: "INCLUDEPICTURE loads a picture from a file or an address when the field updates",
   },
   {
     id: "INCLUDETEXT",
     hosts: ["word", "powerpoint"],
+    wordVerbs: WORD_FIELD_VERBS,
     pattern: /\bINCLUDETEXT\b/i,
     what: "INCLUDETEXT loads another document into this one when the field updates",
   },
@@ -95,29 +97,34 @@ const RULES = [
   {
     id: "external-workbook",
     hosts: ["excel"],
-    pattern: /\[[^\]\n]{1,120}\.(?:xlsx|xlsm|xlsb|xls|csv|txt|ods|ods|mdb|accdb)\]/i,
+    formulaOnly: true,
+    pattern: /\[[^\]\n]{1,120}\.(?:xlsx|xlsm|xlsb|xls|csv|txt|ods|mdb|accdb)\]/i,
     what: "a reference to another workbook makes Excel read a file from somewhere else",
   },
   {
     id: "external-sheet",
     hosts: ["excel"],
+    formulaOnly: true,
     pattern: /'(?:https?|ftp|file):\/\/[^'\n]*'!/i,
     what: "a reference to a web page's data makes Excel fetch that page",
   },
   {
     id: "file-path",
     hosts: ["excel"],
+    formulaOnly: true,
     pattern: /\bfile:\/\//i,
     what: "a file: address reads a file from this computer",
   },
   {
     id: "unc-path",
     hosts: ["excel"],
+    formulaOnly: true,
     pattern: /\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9._$-]+/,
     what: "a \\\\server\\share path reads a file over the network",
   },
   {
     id: "ooxml-external-relationship",
+    hosts: ["word", "powerpoint"],
     wordVerbs: WORD_OOXML_VERBS,
     stripHyperlinkRels: true,
     pattern: /TargetMode\s*=\s*["']External["']/i,
@@ -125,6 +132,7 @@ const RULES = [
   },
   {
     id: "ooxml-linked-image",
+    hosts: ["word", "powerpoint"],
     wordVerbs: WORD_OOXML_VERBS,
     stripHyperlinkRels: true,
     pattern: /<a:blip\b[^>]*\br:link\s*=|<\w*:?imagedata\b[^>]*\bsrc\s*=/i,
@@ -132,6 +140,7 @@ const RULES = [
   },
   {
     id: "ooxml-remote-target",
+    hosts: ["word", "powerpoint"],
     wordVerbs: WORD_OOXML_VERBS,
     stripHyperlinkRels: true,
     pattern: /\b(?:src|href|target)\s*=\s*["'](?:https?:|\/\/)/i,
@@ -139,6 +148,7 @@ const RULES = [
   },
   {
     id: "ooxml-attached-template",
+    hosts: ["word", "powerpoint"],
     wordVerbs: WORD_OOXML_VERBS,
     stripHyperlinkRels: true,
     pattern: /<(?:w:)?attachedTemplate\b/i,
@@ -146,6 +156,7 @@ const RULES = [
   },
   {
     id: "ooxml-altchunk",
+    hosts: ["word", "powerpoint"],
     wordVerbs: WORD_OOXML_VERBS,
     stripHyperlinkRels: true,
     pattern: /<(?:w:)?altChunk\b/i,
@@ -173,13 +184,16 @@ const RULES_FOR = {
 };
 
 /** The first thing in this text that would reach the network, or null. */
-export function externalReferenceIn(text, host = "excel", { verb = null } = {}) {
+export function externalReferenceIn(text, host = "excel", { verb = null, forceFormula = false } = {}) {
   const value = String(text ?? "");
   if (!value) return null;
   let stripped = null;
   for (const rule of RULES_FOR[host] ?? RULES) {
-    if (rule.formulaOnly && !LEADING_EQUALS.test(value)) continue;
-    if (host === "word" && verb && rule.wordVerbs && !rule.wordVerbs.has(verb)) continue;
+    if (rule.formulaOnly && !forceFormula && !LEADING_EQUALS.test(value)) continue;
+    if (verb && rule.wordVerbs) {
+      if (host === "powerpoint") continue;
+      if (host === "word" && !rule.wordVerbs.has(verb)) continue;
+    }
     const candidate = rule.stripHyperlinkRels ? (stripped ??= value.replace(HYPERLINK_REL, "")) : value;
     if (rule.pattern.test(candidate)) return { id: rule.id, what: rule.what };
   }
@@ -187,14 +201,22 @@ export function externalReferenceIn(text, host = "excel", { verb = null } = {}) 
 }
 
 /** Every offending leaf of an argument tree, as {path, value, id, what}. */
-export function externalReferencesIn(args, { host = "excel", verb = null, path = "args", out = [] } = {}) {
+export function externalReferencesIn(args, { host = "excel", verb = null, path = "args", out = [], forceFormula = false } = {}) {
   if (typeof args === "string") {
-    const hit = externalReferenceIn(args, host, { verb });
+    const hit = externalReferenceIn(args, host, { verb, forceFormula });
     if (hit) out.push({ path, value: args, ...hit });
   } else if (Array.isArray(args)) {
-    args.forEach((item, index) => externalReferencesIn(item, { host, verb, path: `${path}[${index}]`, out }));
+    args.forEach((item, index) => externalReferencesIn(item, { host, verb, path: `${path}[${index}]`, out, forceFormula }));
   } else if (args && typeof args === "object") {
-    for (const [key, value] of Object.entries(args)) externalReferencesIn(value, { host, verb, path: `${path}.${key}`, out });
+    for (const [key, value] of Object.entries(args)) {
+      if (key === "why") continue;
+      const nextFormula =
+        forceFormula ||
+        (verb === "excel.conditional_format" && key === "formula") ||
+        (verb === "excel.write_formulas" && key === "formulas") ||
+        (args.as_formulas === true && key === "values");
+      externalReferencesIn(value, { host, verb, path: `${path}.${key}`, out, forceFormula: nextFormula });
+    }
   }
   return out;
 }

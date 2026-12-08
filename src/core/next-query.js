@@ -6,8 +6,14 @@
 // markdown and merge those domain-specific follow-ups ahead of deterministic workflow
 // transitions derived from the tools just executed on this document.
 
-const NEXT_STEPS_BLOCK = /<next_steps>\s*([\s\S]*?)\s*<\/next_steps>\s*$/i;
+const NEXT_STEPS_BLOCK = /<next_steps>\s*([\s\S]*?)\s*<\/next_steps>/i;
 const NEXT_STEPS_OPEN = /<next_steps>[\s\S]*$/i;
+
+function normaliseHost(host) {
+  if (!host) return null;
+  const h = String(host).toLowerCase();
+  return h === "ppt" ? "powerpoint" : h;
+}
 
 function clip(text, max = 140) {
   const clean = String(text ?? "").replace(/\s+/g, " ").trim();
@@ -57,8 +63,12 @@ function cleanStep(text) {
 }
 
 function shortLabel(prompt) {
-  const clean = String(prompt).replace(/^[/•\-*\d.)\s]+/, "").trim();
-  const firstClause = clean.split(/(?:[.;:–—]\s+|,\s+|\s+[–—]\s+)/)[0].trim();
+  const clean = String(prompt)
+    .trim()
+    .replace(/^\/+/, "")
+    .replace(/^(?:(?:[-*•]|\d+[.)])\s*)+/, "")
+    .trim();
+  const firstClause = clean.split(/(?:[.;:–—]\s+|\s+[–—]\s+)/)[0].trim();
   const words = firstClause.split(/\s+/);
   if (words.length <= 5 && firstClause.length <= 32) return firstClause;
   const picked = [];
@@ -103,7 +113,9 @@ export function parseNextSteps(text) {
   if (!match) {
     return { cleanText: raw.replace(NEXT_STEPS_OPEN, "").trimEnd(), suggestions: [] };
   }
-  const cleanText = raw.slice(0, match.index).trimEnd();
+  const before = raw.slice(0, match.index).trimEnd();
+  const after = raw.slice(match.index + match[0].length).trimStart();
+  const cleanText = before && after ? `${before}\n\n${after}` : before || after;
   const inner = match[1].trim().replace(/^```[a-z0-9_-]*\s*/i, "").replace(/\s*```$/, "").trim();
   let items = [];
   if (inner.startsWith("[")) {
@@ -111,11 +123,17 @@ export function parseNextSteps(text) {
       const parsed = JSON.parse(inner);
       if (Array.isArray(parsed)) items = parsed.map((x) => (typeof x === "string" ? x : x?.prompt ?? x?.text ?? ""));
     } catch {
-      /* fall back to line parsing */
+      /* fall back to quoted / line parsing */
     }
   }
   if (!items.length) {
-    const quoted = inner.startsWith("[") ? [...inner.matchAll(/"((?:[^"\\]|\\.)+)"/g)].map((m) => m[1]) : [];
+    const quoted = [];
+    if (inner.startsWith("[")) {
+      for (const m of inner.matchAll(/"((?:[^"\\]|\\.)+)"(\s*:)?/g)) {
+        if (m[2]) continue;
+        quoted.push(m[1].replace(/\\(["\\/])/g, "$1"));
+      }
+    }
     items = quoted.length ? quoted : inner.split(/\r?\n/).filter(Boolean);
   }
   const suggestions = [];
@@ -143,16 +161,18 @@ function targetRef(action) {
   const a = action?.args ?? {};
   const sheet = a.sheet ? String(a.sheet) : "";
   const addr = a.address ? String(a.address) : a.source ? String(a.source) : "";
-  if (sheet && addr) return `${sheet}!${addr}`;
+  if (sheet && addr) return addr.includes("!") ? addr : `${sheet}!${addr}`;
   return addr || sheet || "";
 }
 
 function workflowSuggestions({ host, actions = [], selection = null, turnCount = 0, supportedVerbs = null }) {
+  const h = normaliseHost(host);
   const names = new Set(actions.map((a) => a?.name).filter(Boolean));
   const out = [];
   const add = (label, prompt, source = "workflow") => out.push({ label, prompt, source });
+  const supports = (verb) => !Array.isArray(supportedVerbs) || supportedVerbs.length === 0 || supportedVerbs.includes(verb);
 
-  if (host === "excel") {
+  if (h === "excel") {
     const wrote = lastActionOf(actions, ["excel.write_range", "excel.write_formulas", "excel.append_rows"]);
     const profiled = lastActionOf(actions, ["excel.summarize_column"]);
     const audited = lastActionOf(actions, ["excel.inspect_formulas", "excel.find_errors", "excel.trace"]);
@@ -167,47 +187,49 @@ function workflowSuggestions({ host, actions = [], selection = null, turnCount =
       add("Color-code inputs", `Apply blue font to hardcoded inputs and black to formulas${ref ? ` in ${ref}` : ""}`);
       add("Profile data", `Summarize and profile every column${audited.args?.sheet ? ` on ${audited.args.sheet}` : ""}`);
     } else if (wrote) {
+      const hasRange = Boolean(wrote.args?.address || wrote.args?.source);
       const ref = targetRef(wrote);
       const sheet = wrote.args?.sheet ? ` on ${wrote.args.sheet}` : "";
-      if (!charted) add("Add chart", `Create a clean chart visualizing ${ref || "this table"}${sheet}`);
+      const target = hasRange ? ref : `this table${sheet}`;
+      if (!charted && supports("excel.create_chart")) add("Add chart", `Create a clean chart visualizing ${target}`);
       if (!names.has("excel.set_borders") && !names.has("excel.format_range")) {
-        add("Format & borders", `Style ${ref || "this range"} with bold headers, number formats, autofit columns, and accounting borders`);
+        add("Format & borders", `Style ${hasRange ? ref : `this range${sheet}`} with bold headers, number formats, autofit columns, and accounting borders`);
       }
       add("Audit formulas", `Inspect formulas and check for errors${sheet}`);
       add("Profile columns", `Summarize column statistics (min, median, mean, stdev, missing)${sheet}`);
     } else if (profiled) {
       const sheet = profiled.args?.sheet ? ` on ${profiled.args.sheet}` : "";
-      add("Flag outliers", `Highlight outliers and top/bottom 10% values with conditional formatting${sheet}`);
+      if (supports("excel.conditional_format")) add("Flag outliers", `Highlight outliers and top/bottom 10% values with conditional formatting${sheet}`);
       add("Build KPI summary", `Create a clean KPI summary table and chart${sheet}`);
       add("Audit formulas", `Check formulas and hardcoded overrides${sheet}`);
     } else if (tabled) {
       const tbl = tabled.args?.table ? ` ${tabled.args.table}` : "";
       add("Add totals row", `Turn on the totals row and apply clean banded styling to table${tbl}`);
-      add("Create pivot table", `Build a pivot table summarizing table${tbl}`);
-      add("Add chart", `Create a chart from table${tbl}`);
+      if (supports("excel.create_pivot")) add("Create pivot table", `Build a pivot table summarizing table${tbl}`);
+      if (supports("excel.create_chart")) add("Add chart", `Create a chart from table${tbl}`);
     } else if (pivoted) {
-      add("Add slicer", "Add an interactive slicer for this pivot table");
-      add("Chart pivot", "Create a chart visualizing the pivot summary");
-      add("Prep for print", "Configure landscape fit-to-1-page print layout for this sheet");
+      if (supports("excel.create_slicer")) add("Add slicer", "Add an interactive slicer for this pivot table");
+      if (supports("excel.create_chart")) add("Chart pivot", "Create a chart visualizing the pivot summary");
+      if (supports("excel.set_page_setup")) add("Prep for print", "Configure landscape fit-to-1-page print layout for this sheet");
     } else if (charted) {
       const sheet = charted.args?.sheet ? ` on ${charted.args.sheet}` : "";
       add("Expand dashboard", `Add KPI callouts and arrange a polished executive dashboard${sheet}`);
-      add("Prep for print", `Set landscape fit-to-1-page print layout with gridlines off${sheet}`);
+      if (supports("excel.set_page_setup")) add("Prep for print", `Set landscape fit-to-1-page print layout with gridlines off${sheet}`);
       add("Audit formulas", `Run a formula audit to verify every number behind the chart`);
     } else if (read || turnCount > 0) {
       const ref = selection?.label || targetRef(read);
       add("Profile data", `Profile every column${ref ? ` in ${ref}` : ""} with min, median, mean, stdev, and missing counts`);
       add("Audit formulas", `Inspect formulas${ref ? ` in ${ref}` : ""} for errors, volatile functions, and hardcoded numbers`);
-      add("Summarize & chart", `Build a summary table with live formulas and a chart${ref ? ` from ${ref}` : ""}`);
+      if (supports("excel.create_chart")) add("Summarize & chart", `Build a summary table with live formulas and a chart${ref ? ` from ${ref}` : ""}`);
     } else {
       const sel = selection?.label;
       add("Profile sheet", sel ? `Profile the selected range ${sel} and highlight anomalies` : "Profile every column on the active sheet with key statistics", "starter");
       add("Audit formulas", "Inspect formulas on this sheet for errors, volatile functions, and hardcoded values", "starter");
       add("Build summary", sel ? `Summarize ${sel} with live formulas, formatting, and a chart` : "Summarize the active sheet into a formatted KPI table and chart", "starter");
     }
-  } else if (host === "word") {
+  } else if (h === "word") {
     const audited = lastActionOf(actions, ["word.document_audit"]);
-    const edited = lastActionOf(actions, ["word.insert_paragraph", "word.replace_paragraph", "word.insert_heading", "word.insert_ooxml"]);
+    const edited = lastActionOf(actions, ["word.insert_text", "word.append_paragraphs", "word.apply_redline_diff", "word.replace_paragraph", "word.insert_heading", "word.insert_ooxml"]);
     const tabled = lastActionOf(actions, ["word.insert_table", "word.style_table"]);
     const reviewed = lastActionOf(actions, ["word.list_tracked_changes", "word.list_comments"]);
 
@@ -218,41 +240,43 @@ function workflowSuggestions({ host, actions = [], selection = null, turnCount =
     } else if (tabled) {
       add("Style table", "Apply header shading, clean borders, and readable column widths to the table");
       add("Add takeaways", "Add a brief key-takeaways paragraph right below the table");
-      add("Audit document", "Run a full document audit for structure, long sentences, and placeholders");
+      if (supports("word.document_audit")) add("Audit document", "Run a full document audit for structure, long sentences, and placeholders");
     } else if (reviewed) {
       add("Summarize review", "Summarize all open comments and tracked changes grouped by section");
       add("Draft replies", "Draft concise responses for each open comment");
     } else if (edited || turnCount > 0) {
-      add("Audit document", "Run a document audit to check heading hierarchy, long sentences, and placeholders");
+      if (supports("word.document_audit")) add("Audit document", "Run a document audit to check heading hierarchy, long sentences, and placeholders");
       add("Redline copy-edit", "Turn on Track Changes and copy-edit for clarity and conciseness");
       add("Add summary", "Add an executive summary section at the top of the document");
     } else {
       const sel = selection?.label;
-      add("Audit document", "Run a full document audit for structure, long sentences, and TODO placeholders", "starter");
+      if (supports("word.document_audit")) add("Audit document", "Run a full document audit for structure, long sentences, and TODO placeholders", "starter");
       add("Polish prose", sel ? `Copy-edit the selected text (${sel}) for clarity and flow` : "Improve clarity and conciseness while preserving my tone", "starter");
-      add("Review redlines", "Summarize all open comments and tracked changes in this document", "starter");
+      if (supports("word.list_comments") || supports("word.list_tracked_changes")) {
+        add("Review redlines", "Summarize all open comments and tracked changes in this document", "starter");
+      }
     }
-  } else if (host === "powerpoint") {
+  } else if (h === "powerpoint") {
     const audited = lastActionOf(actions, ["ppt.deck_audit"]);
     const built = lastActionOf(actions, ["ppt.add_slide", "ppt.add_callout_card", "ppt.add_chart", "ppt.add_shape", "ppt.add_table"]);
-    const canNotes = !Array.isArray(supportedVerbs) || supportedVerbs.length === 0 || supportedVerbs.includes("ppt.set_notes");
+    const canNotes = supports("ppt.set_notes");
 
     if (audited) {
       add("Fix layout issues", "Fix overlapping shapes, align elements cleanly, and trim overly dense slides");
       if (canNotes) add("Add speaker notes", "Write concise 3-bullet presenter speaker notes for every slide missing them");
       add("Polish typography", "Standardize fonts, visual hierarchy, and callout card styling across the deck");
     } else if (built || turnCount > 0) {
-      add("Audit deck", "Run a deck audit to check for overlapping shapes, dense slides, and layout issues");
-      add("Align shapes", "Align and evenly distribute shapes on the current slide");
+      if (supports("ppt.deck_audit")) add("Audit deck", "Run a deck audit to check for overlapping shapes, dense slides, and layout issues");
+      if (supports("ppt.align_shapes")) add("Align shapes", "Align and evenly distribute shapes on the current slide");
       if (canNotes) add("Add speaker notes", "Add concise presenter speaker notes to the slides we just updated");
       else add("Polish typography", "Standardize title and body typography across the deck");
     } else {
-      add("Audit deck", "Run a full deck audit for layout overlaps, text density, and untitled slides", "starter");
-      add("Add KPI slide", "Add an executive KPI summary slide with 3 styled callout cards", "starter");
+      if (supports("ppt.deck_audit")) add("Audit deck", "Run a full deck audit for layout overlaps, text density, and untitled slides", "starter");
+      if (supports("ppt.add_callout_card") || supports("ppt.add_card_grid")) add("Add KPI slide", "Add an executive KPI summary slide with 3 styled callout cards", "starter");
       if (canNotes) add("Speaker notes", "Write crisp 3-bullet speaker notes for slides that currently have none", "starter");
       else add("Check theme", "Inspect the deck theme and summarize slide layouts and colors", "starter");
     }
-  } else if (host === "outlook") {
+  } else if (h === "outlook") {
     const readMsg = lastActionOf(actions, ["outlook.read_message", "outlook.read_appointment", "outlook.read_draft"]);
     const audited = lastActionOf(actions, ["outlook.draft_audit"]);
     if (audited) {
@@ -306,7 +330,8 @@ export function suggestNextQueries({
     });
   };
 
-  const hideNotes = host === "powerpoint" && Array.isArray(supportedVerbs) && supportedVerbs.length > 0 && !supportedVerbs.includes("ppt.set_notes");
+  const h = normaliseHost(host);
+  const hideNotes = h === "powerpoint" && Array.isArray(supportedVerbs) && supportedVerbs.length > 0 && !supportedVerbs.includes("ppt.set_notes");
   for (const s of modelSuggestions ?? []) {
     const text = `${s?.label ?? ""} ${s?.prompt ?? ""}`;
     if (hideNotes && /\bspeaker\s+notes\b/i.test(text)) continue;
@@ -362,12 +387,13 @@ const SHORT_CMD = {
 };
 
 /** Build the `/` command palette entries from user custom skills, bundled host skills, and quick built-ins. */
-export function slashCommandsFor(host, skills = [], customSkills = []) {
+export function slashCommandsFor(host, skills = [], customSkills = [], options = {}) {
+  const h = normaliseHost(host);
   const out = [];
   const seen = new Set();
   for (const custom of customSkills ?? []) {
     if (!custom?.command || !custom?.prompt) continue;
-    if (Array.isArray(custom.hosts) && custom.hosts.length && host && !custom.hosts.includes(host)) continue;
+    if (Array.isArray(custom.hosts) && custom.hosts.length && h && !custom.hosts.some((x) => normaliseHost(x) === h)) continue;
     const slug = String(custom.command).replace(/^\/+/, "").toLowerCase();
     if (!slug || seen.has(slug)) continue;
     seen.add(slug);
@@ -392,7 +418,7 @@ export function slashCommandsFor(host, skills = [], customSkills = []) {
       prompt: `Load and follow the ${skill.name} skill for this document.`,
     });
   }
-  if (host === "word" && !seen.has("doc-audit")) {
+  if (h === "word" && !seen.has("doc-audit")) {
     out.unshift({
       command: "/doc-audit",
       skill: null,
@@ -401,16 +427,24 @@ export function slashCommandsFor(host, skills = [], customSkills = []) {
       prompt: "Run a full word.document_audit and list the highest-impact improvements.",
     });
   }
-  if (host === "powerpoint" && !seen.has("deck-audit")) {
+  if (h === "powerpoint" && !seen.has("deck-audit")) {
+    const supported = options?.supportedVerbs;
+    const canNotes = Array.isArray(supported) && supported.length > 0
+      ? supported.includes("ppt.get_notes") || supported.includes("ppt.set_notes")
+      : !(Array.isArray(skills) && skills.length > 0) || skills.some((s) => s?.name === "ppt-speaker-notes");
     out.unshift({
       command: "/deck-audit",
       skill: null,
       title: "Deck audit",
-      description: "Check overlapping shapes, dense slides, and missing speaker notes",
-      prompt: "Run ppt.deck_audit across the presentation and prioritize layout and notes fixes.",
+      description: canNotes
+        ? "Check overlapping shapes, dense slides, and missing speaker notes"
+        : "Check overlapping shapes, dense slides, untitled slides, and placeholder text",
+      prompt: canNotes
+        ? "Run ppt.deck_audit across the presentation and prioritize layout and notes fixes."
+        : "Run ppt.deck_audit across the presentation and prioritize layout and content fixes.",
     });
   }
-  if (host === "outlook") {
+  if (h === "outlook") {
     for (const builtin of [
       { slug: "triage", title: "Triage & action items", description: "Summarize this email/meeting, decisions, and deadlines", prompt: "Read the open email or appointment and summarize the key points, decisions, and action items with deadlines." },
       { slug: "reply", title: "Draft reply", description: "Open a concise pre-filled reply draft for review", prompt: "Read this email and open a concise, polite reply draft addressing every question." },

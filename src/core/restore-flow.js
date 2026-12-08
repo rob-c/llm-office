@@ -34,8 +34,8 @@ export async function restoreToPoint({ adapter, journal = [], messages = [], poi
 
   // A version difference alone is *not* a reason to refuse: our own later turns move it
   // too, and the journal is exactly the record of those. Only a change that did not come
-  // from us makes the inverses unsafe.
-  if (plan.stale && externalChange) {
+  // from us makes pending inverses unsafe.
+  if (externalChange && plan.undo.length) {
     return {
       ok: false,
       message: `the document changed outside this session since that point (${plan.undo.length} change(s) would have been rewound); nothing was touched — ask again so the inverses can be re-planned`,
@@ -60,7 +60,7 @@ export async function restoreToPoint({ adapter, journal = [], messages = [], poi
   const failed = result.failed.length;
   const applied = result.applied.length;
   const irreversible = plan.irreversible.length;
-  const revertedIds = plan.undo.slice(0, applied).map((c) => c.id).filter(Boolean);
+  const revertedIds = result.applied.map((c) => c.id).filter(Boolean);
   const message = failed
     ? `Rewound ${applied} change(s); ${failed} could not be reversed.`
     : `Rewound ${applied} change(s)${irreversible ? `; ${irreversible} could not be undone` : ""}.`;

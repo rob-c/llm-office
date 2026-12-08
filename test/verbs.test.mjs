@@ -99,8 +99,10 @@ test("a supported list limits the host verbs, and never the meta-tools", () => {
   assert.ok(names.includes("meta.skills_list"));
 });
 
-test("an empty supported list means 'everything this build can run'", () => {
-  assert.equal(toolDefinitions({ supported: [] }).length, VERB_NAMES.length - 1); // minus the gated verb
+test("default supported (null) offers every non-gated verb, while explicit supported: [] offers only meta tools", () => {
+  assert.equal(toolDefinitions({}).length, VERB_NAMES.length - 1); // minus the gated verb
+  const none = toolDefinitions({ supported: [] });
+  assert.ok(none.length > 0 && none.every((d) => d.function.name.startsWith("meta.")));
 });
 
 test("anything that changes the document is asked to say why", () => {

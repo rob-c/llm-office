@@ -13,8 +13,8 @@ const messages = [{ role: "user", content: "one" }, { role: "assistant", content
 const point = { id: "rp_1", turnIndex: 1, messageCount: 2, changeIds: ["c1"], documentVersion: 3 };
 const applied = [
   { id: "c1", verb: "excel.write_range", preview: "Write B2", inverse: { verb: "excel.write_range", args: { restore: 1 } } },
-  { id: "c2", verb: "excel.write_range", preview: "Write C2", inverse: { verb: "excel.write_range", args: { restore: 2 } } },
-  { id: "c3", verb: "excel.clear_range", preview: "Clear D2", risk: "destructive" },
+  { id: "c2", verb: "excel.clear_range", preview: "Clear D2", risk: "destructive" },
+  { id: "c3", verb: "excel.write_range", preview: "Write C2", inverse: { verb: "excel.write_range", args: { restore: 2 } } },
 ];
 
 test("a rewind needs a restore point, and says so", () => {
@@ -39,7 +39,7 @@ test("changes applied after the point are reversed, newest first", () => {
 
 test("a change with no inverse is reported as irreversible, not skipped silently", () => {
   const plan = planRestore({ messages, restorePoint: point, applied });
-  assert.deepEqual(plan.irreversible.map((c) => c.id), ["c3"]);
+  assert.deepEqual(plan.irreversible.map((c) => c.id), ["c2"]);
 });
 
 test("an irreversible change keeps its preview and its risk for the sentence", () => {
@@ -87,7 +87,10 @@ test("a point taken now can be planned against later without contradiction", () 
 });
 
 test("the sentence counts the changes that will be undone", () => {
-  assert.equal(describeRestore(planRestore({ messages, restorePoint: point, applied: applied.slice(0, 2) })), "This will undo 1 change.");
+  assert.equal(
+    describeRestore(planRestore({ messages, restorePoint: point, applied: [applied[0], applied[2]] })),
+    "This will undo 1 change.",
+  );
 });
 
 test("the sentence names what cannot be undone, because silence there is a lie", () => {
@@ -100,7 +103,7 @@ test("both halves are joined into one sentence", () => {
     planRestore({
       messages,
       restorePoint: point,
-      applied: [...applied.slice(0, 2), { id: "c4", verb: "excel.clear_range", preview: "Clear E2" }],
+      applied: [applied[0], { id: "c4", verb: "excel.clear_range", preview: "Clear E2" }, applied[2]],
     }),
   );
   assert.match(sentence, /^This will undo 1 change and leave 1 that cannot be undone \(Clear E2\)\.$/);

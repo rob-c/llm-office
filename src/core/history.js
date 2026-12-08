@@ -21,6 +21,8 @@ export const IDB_VERSION = 1;
 
 const OPAQUE_DOMAIN = "llm-office::history::opaque-v1";
 const PBKDF2_ITERATIONS = 150_000;
+const MIN_PBKDF2_ITERATIONS = 1_000;
+const MAX_PBKDF2_ITERATIONS = 1_000_000;
 const MAX_DOC_METADATA_BYTES = 180_000;
 const MAX_IDB_RECORD_BYTES = 800_000;
 
@@ -36,7 +38,7 @@ function bytesToBase64(arr) {
 }
 
 function base64ToBytes(b64) {
-  const bin = atob(String(b64 ?? ""));
+  const bin = atob(String(b64));
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
   return out;
@@ -153,34 +155,56 @@ export async function decryptEnvelope(envelope, { passphrase = "", localKey = nu
   }
 
   let key;
-  if (envelope.kdf === "pbkdf2-sha256") {
-    if (!passphrase) {
-      const err = new Error("This conversation archive is locked with a passphrase.");
-      err.code = "PASSPHRASE_REQUIRED";
+  let ivBytes;
+  let ctBytes;
+  try {
+    if (envelope.kdf === "pbkdf2-sha256") {
+      if (!passphrase) {
+        const err = new Error("This conversation archive is locked with a passphrase.");
+        err.code = "PASSPHRASE_REQUIRED";
+        throw err;
+      }
+      if (typeof envelope.salt !== "string" || !envelope.salt) {
+        throw new Error("Missing salt in encrypted archive.");
+      }
+      const iters = envelope.iterations == null ? PBKDF2_ITERATIONS : Number(envelope.iterations);
+      if (!Number.isInteger(iters) || iters < MIN_PBKDF2_ITERATIONS || iters > MAX_PBKDF2_ITERATIONS) {
+        throw new Error("Invalid PBKDF2 iteration count.");
+      }
+      key = await derivePassphraseKey(passphrase, base64ToBytes(envelope.salt), iters);
+    } else if (envelope.kdf === "local-key") {
+      if (!localKey) {
+        const err = new Error("Local encryption key is required to read this record.");
+        err.code = "LOCAL_KEY_REQUIRED";
+        throw err;
+      }
+      key = localKey instanceof Uint8Array ? await importRawAesKey(localKey) : localKey;
+    } else if (envelope.kdf === "opaque-v1") {
+      if (typeof envelope.salt !== "string" || !envelope.salt) {
+        throw new Error("Missing salt in encrypted archive.");
+      }
+      key = await deriveOpaqueKey(base64ToBytes(envelope.salt));
+    } else {
+      throw new Error(`Unsupported encryption mode “${envelope.kdf}”.`);
+    }
+    ivBytes = base64ToBytes(envelope.iv);
+    ctBytes = base64ToBytes(envelope.ct);
+  } catch (err) {
+    if (err?.code === "PASSPHRASE_REQUIRED" || err?.code === "LOCAL_KEY_REQUIRED" || /Unsupported encryption mode/.test(err?.message)) {
       throw err;
     }
-    const iters = Number(envelope.iterations) || PBKDF2_ITERATIONS;
-    key = await derivePassphraseKey(passphrase, base64ToBytes(envelope.salt), iters);
-  } else if (envelope.kdf === "local-key") {
-    if (!localKey) {
-      const err = new Error("Local encryption key is required to read this record.");
-      err.code = "LOCAL_KEY_REQUIRED";
-      throw err;
-    }
-    key = localKey instanceof Uint8Array ? await importRawAesKey(localKey) : localKey;
-  } else if (envelope.kdf === "opaque-v1") {
-    key = await deriveOpaqueKey(base64ToBytes(envelope.salt));
-  } else {
-    throw new Error(`Unsupported encryption mode “${envelope.kdf}”.`);
+    const wrapped = new Error(
+      envelope.kdf === "pbkdf2-sha256"
+        ? "Incorrect passphrase or corrupted archive."
+        : "History archive could not be decrypted (corrupted or wrong key).",
+    );
+    wrapped.code = "DECRYPT_FAILED";
+    throw wrapped;
   }
 
   let plainBuf;
   try {
-    plainBuf = await getCrypto().subtle.decrypt(
-      { name: "AES-GCM", iv: base64ToBytes(envelope.iv) },
-      key,
-      base64ToBytes(envelope.ct),
-    );
+    plainBuf = await getCrypto().subtle.decrypt({ name: "AES-GCM", iv: ivBytes }, key, ctBytes);
   } catch {
     const err = new Error(envelope.kdf === "pbkdf2-sha256" ? "Incorrect passphrase or corrupted archive." : "History archive could not be decrypted (corrupted or wrong key).");
     err.code = "DECRYPT_FAILED";
@@ -207,6 +231,15 @@ export function makeConversationId() {
 function stripLargeImages(value) {
   if (!value || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map(stripLargeImages);
+  if (
+    value.type === "image_url" &&
+    value.image_url &&
+    typeof value.image_url === "object" &&
+    typeof value.image_url.url === "string" &&
+    value.image_url.url.startsWith("data:")
+  ) {
+    return { type: "text", text: "[image omitted in saved history]" };
+  }
   const out = {};
   for (const [k, v] of Object.entries(value)) {
     if (k === "image_url" && v && typeof v === "object" && typeof v.url === "string" && v.url.startsWith("data:")) {
@@ -218,6 +251,20 @@ function stripLargeImages(value) {
       continue;
     }
     out[k] = stripLargeImages(v);
+  }
+  return out;
+}
+
+const STEP_CONTENT_KEYS = new Set([
+  "values", "formulas", "cells", "code", "text", "paragraphs", "items", "bullets", "ooxml", "xml", "base64", "notes",
+]);
+
+function compactStepArgs(args) {
+  const out = {};
+  for (const [k, v] of Object.entries(args)) {
+    if (STEP_CONTENT_KEYS.has(k)) continue;
+    if (typeof v === "string") out[k] = clipText(v, 120);
+    else if (typeof v === "number" || typeof v === "boolean") out[k] = v;
   }
   return out;
 }
@@ -246,6 +293,7 @@ export function normaliseRecord(raw = {}) {
           ...(e.thinking ? { thinking: String(e.thinking) } : {}),
           ...(typeof e.thinkingMs === "number" ? { thinkingMs: e.thinkingMs } : {}),
           ...(typeof e.durationMs === "number" ? { durationMs: e.durationMs } : {}),
+          ...(e.system ? { system: true } : {}),
           ...(Array.isArray(e.steps) && e.steps.length
             ? {
                 steps: e.steps.map((s) => ({
@@ -254,6 +302,9 @@ export function normaliseRecord(raw = {}) {
                   status: String(s.status ?? "done"),
                   ms: typeof s.ms === "number" ? s.ms : null,
                   preview: s.preview ? clipText(s.preview, 180) : "",
+                  ...(typeof s.ok === "boolean" ? { ok: s.ok } : {}),
+                  ...(s.error ? { error: clipText(s.error, 240) } : {}),
+                  ...(s.args && typeof s.args === "object" && !Array.isArray(s.args) ? { args: compactStepArgs(s.args) } : {}),
                 })),
               }
             : {}),
@@ -308,6 +359,30 @@ export function normaliseRecord(raw = {}) {
   };
 }
 
+function truncateToolContent(content, max = 560) {
+  const open = "<document_content>\n";
+  const close = "\n</document_content>";
+  const wrapped = content.startsWith(open) && content.endsWith(close);
+  const inner = wrapped ? content.slice(open.length, content.length - close.length) : content;
+  const summary = JSON.stringify({
+    truncated: true,
+    note: "truncated in saved history",
+    preview: clipText(inner, Math.max(40, max - 80)),
+  });
+  return wrapped ? `${open}${summary}${close}` : summary;
+}
+
+function dropOldestMessageGroup(messages) {
+  let cut = 1;
+  if (messages[0]?.role === "assistant" && Array.isArray(messages[0].tool_calls)) {
+    while (cut < messages.length && messages[cut]?.role === "tool") cut += 1;
+  }
+  messages.splice(0, cut);
+  while (messages.length && messages[0]?.role === "tool" && messages.some((m) => m?.role !== "tool")) {
+    messages.shift();
+  }
+}
+
 /**
  * Trim oversized tool results or oldest message payloads so a record fits cleanly within
  * `maxBytes` (critical for Office.context.document.settings' ~2 MB ceiling).
@@ -321,7 +396,7 @@ export function compactRecord(record, { maxBytes = MAX_IDB_RECORD_BYTES } = {}) 
   // 1. Trim verbose tool-role responses in LLM `messages` first (largest consumer of bytes).
   copy.messages = copy.messages.map((m) => {
     if (m?.role === "tool" && typeof m.content === "string" && m.content.length > 600) {
-      return { ...m, content: `${m.content.slice(0, 560)}… [truncated in saved history]` };
+      return { ...m, content: truncateToolContent(m.content, 560) };
     }
     return m;
   });
@@ -335,9 +410,10 @@ export function compactRecord(record, { maxBytes = MAX_IDB_RECORD_BYTES } = {}) 
   copy.journal = copy.journal.map((j) => ({ ...j, inverse: null }));
   if (sizeOf(copy) <= maxBytes) return copy;
 
-  // 4. Keep the most recent LLM message rounds if still over budget.
+  // 4. Keep the most recent LLM message rounds if still over budget, dropping complete
+  //    assistant+tool groups so no leading role:"tool" message is ever stranded.
   while (copy.messages.length > 4 && sizeOf(copy) > maxBytes) {
-    copy.messages.splice(0, 2);
+    dropOldestMessageGroup(copy.messages);
   }
   // 5. Keep the most recent transcript entries.
   while (copy.transcript.length > 2 && sizeOf(copy) > maxBytes) {
@@ -346,7 +422,7 @@ export function compactRecord(record, { maxBytes = MAX_IDB_RECORD_BYTES } = {}) 
   // 6. Past the soft floor: drop down to the single newest message / transcript entry
   // and clip oversized text payloads so one giant exchange cannot blow a store's quota.
   while (copy.messages.length > 1 && sizeOf(copy) > maxBytes) {
-    copy.messages.shift();
+    dropOldestMessageGroup(copy.messages);
   }
   while (copy.transcript.length > 1 && sizeOf(copy) > maxBytes) {
     copy.transcript.shift();
@@ -481,15 +557,29 @@ export function createLocalHistoryStore({ indexedDB = globalThis.indexedDB } = {
         if (!memKeyBytes) memKeyBytes = generateLocalKeyBytes();
         return memKeyBytes;
       }
-      const txRead = db.transaction("meta", "readonly");
-      const existing = await idbRequest(txRead.objectStore("meta").get("aes-key"));
+      const tx = db.transaction("meta", "readwrite");
+      const meta = tx.objectStore("meta");
+      const existing = await idbRequest(meta.get("aes-key"));
       if (existing?.b64) return base64ToBytes(existing.b64);
       const fresh = generateLocalKeyBytes();
-      const txWrite = db.transaction("meta", "readwrite");
-      txWrite.objectStore("meta").put({ key: "aes-key", b64: bytesToBase64(fresh) });
-      await idbTxDone(txWrite);
+      const entry = { key: "aes-key", b64: bytesToBase64(fresh) };
+      if (typeof meta.add === "function") {
+        try {
+          await idbRequest(meta.add(entry));
+        } catch (err) {
+          if (err?.name !== "ConstraintError") throw err;
+          const winner = await idbRequest(db.transaction("meta", "readonly").objectStore("meta").get("aes-key"));
+          return base64ToBytes(winner.b64);
+        }
+      } else {
+        meta.put(entry);
+      }
+      await idbTxDone(tx);
       return fresh;
-    })();
+    })().catch((err) => {
+      localKeyPromise = null;
+      throw err;
+    });
     return localKeyPromise;
   }
 
@@ -509,9 +599,24 @@ export function createLocalHistoryStore({ indexedDB = globalThis.indexedDB } = {
       memEnvelopes.set(row.id, row);
       return { id: row.id, persistent: false };
     }
-    const tx = db.transaction("conversations", "readwrite");
-    tx.objectStore("conversations").put(row);
-    await idbTxDone(tx);
+    try {
+      const tx = db.transaction("conversations", "readwrite");
+      tx.objectStore("conversations").put(row);
+      await idbTxDone(tx);
+    } catch (err) {
+      if (err?.name !== "QuotaExceededError") throw err;
+      const existing = await idbRequest(db.transaction("conversations", "readonly").objectStore("conversations").getAll());
+      const victims = existing
+        .filter((r) => r.id !== row.id)
+        .sort((a, b) => String(a.updatedAt || "").localeCompare(String(b.updatedAt || "")));
+      if (!victims.length) throw err;
+      const evictCount = Math.max(1, Math.ceil(victims.length / 2));
+      const retryTx = db.transaction("conversations", "readwrite");
+      const convStore = retryTx.objectStore("conversations");
+      for (const v of victims.slice(0, evictCount)) convStore.delete(v.id);
+      convStore.put(row);
+      await idbTxDone(retryTx);
+    }
     return { id: row.id, persistent: true };
   }
 

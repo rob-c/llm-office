@@ -29,16 +29,25 @@ const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
  */
 export function mentionTargets(host, parts = {}) {
   const out = [];
+  const seenTokens = new Set();
   const add = (name, kind, detail, means) => {
-    if (!String(name ?? "").trim()) return;
-    out.push({ token: mentionToken(name), name: String(name), kind, detail, means });
+    const trimmed = String(name ?? "").trim();
+    if (!trimmed) return;
+    let token = mentionToken(trimmed);
+    if (seenTokens.has(token.toLowerCase())) {
+      const withKind = mentionToken(`${trimmed} (${kind})`);
+      token = seenTokens.has(withKind.toLowerCase()) ? mentionToken(`${trimmed} (${detail})`) : withKind;
+    }
+    seenTokens.add(token.toLowerCase());
+    out.push({ token, name: String(name), kind, detail, means });
   };
   if (host === "excel") {
     for (const s of parts.sheets ?? []) {
       add(s.name, "sheet", s.used_range ? `used ${s.used_range}` : "empty", `the sheet “${s.name}”${s.used_range ? `, whose used range is ${s.name}!${s.used_range}` : ", which is empty"}`);
     }
     for (const t of parts.tables ?? []) {
-      add(t.name, "table", `${t.sheet}${t.address ? `!${t.address}` : ""}`, `the table “${t.name}” on sheet “${t.sheet}”${t.address ? ` at ${t.address}` : ""} (read it with excel.read_table)`);
+      const loc = t.sheet ? `${t.sheet}${t.address ? `!${t.address}` : ""}` : t.address || "";
+      add(t.name, "table", loc, `the table “${t.name}”${t.sheet ? ` on sheet “${t.sheet}”` : ""}${t.address ? ` at ${t.address}` : ""} (read it with excel.read_table)`);
     }
     for (const n of parts.names ?? []) {
       add(n.name, "name", String(n.refers_to ?? "").replace(/^=/, ""), `the named range “${n.name}”, which refers to ${String(n.refers_to ?? "").replace(/^=/, "")}`);
@@ -68,7 +77,7 @@ export function filterTargets(targets = [], query = "", limit = 8) {
 /** The mention being typed at the caret, if any: text from the last "@" with no space before the caret. */
 export function mentionAtCaret(text, caret) {
   const before = String(text ?? "").slice(0, caret);
-  const m = /(^|[\s(])@(\[[^\]\n]*|[\p{L}\p{N}_.]*)$/u.exec(before);
+  const m = /(^|[\s(])@(\[[^\]\n]*|[\p{L}\p{N}_.-]*)$/u.exec(before);
   if (!m) return null;
   const raw = m[2];
   return { start: before.length - raw.length - 1, query: raw.startsWith("[") ? raw.slice(1) : raw };
@@ -78,9 +87,10 @@ export function mentionAtCaret(text, caret) {
 export function findMentions(text, targets = []) {
   const byToken = new Map(targets.map((t) => [t.token.toLowerCase(), t]));
   const found = [];
-  for (const m of String(text ?? "").matchAll(/@\[[^\]\n]+\]|@[\p{L}\p{N}_.]+/gu)) {
+  for (const m of String(text ?? "").matchAll(/(^|[\s(])(@\[[^\]\n]+\]|@[\p{L}\p{N}_.-]+)/gu)) {
+    const token = m[2];
     // "@Sales." at the end of a sentence still means Sales.
-    const target = byToken.get(m[0].toLowerCase()) ?? byToken.get(m[0].toLowerCase().replace(/[.]+$/, ""));
+    const target = byToken.get(token.toLowerCase()) ?? byToken.get(token.toLowerCase().replace(/[.]+$/, ""));
     if (target && !found.includes(target)) found.push(target);
   }
   return found;
@@ -107,21 +117,23 @@ export function insightsFor(host, facts = {}, { limit = 2 } = {}) {
   if (host === "excel") {
     const errors = facts.errors ?? [];
     if (errors.length) {
-      const sheets = [...new Set(errors.map((e) => e.sheet))];
-      const where = sheets.length === 1 ? ` on ${sheets[0]}` : ` across ${plural(sheets.length, "sheet")}`;
+      const sheets = [...new Set(errors.map((e) => e.sheet).filter(Boolean))];
+      const where = sheets.length === 1 ? ` on ${sheets[0]}` : sheets.length > 1 ? ` across ${plural(sheets.length, "sheet")}` : "";
       const first = errors[0];
+      const firstRef = first.sheet ? `${first.sheet}!${first.cell}` : first.cell;
       out.push({
         tone: "warn",
         text: `${plural(errors.length, "cell")} show${errors.length === 1 ? "s" : ""} an error${where}`,
         prompt:
           errors.length === 1
-            ? `Why does ${first.sheet}!${first.cell} show ${first.error}? Trace it to its cause and propose a fix.`
+            ? `Why does ${firstRef} show ${first.error}? Trace it to its cause and propose a fix.`
             : `Find the cells showing errors${where}, trace each to its cause, and propose fixes.`,
       });
     }
     const sel = facts.selection;
     if (sel?.formula) {
-      out.push({ tone: "info", text: `Explain the formula in ${sel.address}`, prompt: `Explain what the formula in ${sel.sheet}!${sel.address} does, step by step, and say what it depends on.` });
+      const selRef = sel.sheet && sel.address && !String(sel.address).includes("!") ? `${sel.sheet}!${sel.address}` : sel.address || sel.sheet || "the selection";
+      out.push({ tone: "info", text: `Explain the formula in ${sel.address}`, prompt: `Explain what the formula in ${selRef} does, step by step, and say what it depends on.` });
     }
   } else if (host === "word") {
     const open = (facts.comments ?? []).filter((c) => !c.resolved).length;
@@ -140,10 +152,11 @@ export function insightsFor(host, facts = {}, { limit = 2 } = {}) {
     const untitled = (facts.slides ?? []).filter((s) => !s.title || s.title === "(untitled)");
     if (untitled.length) {
       const list = untitled.slice(0, 6).map((s) => s.index + 1).join(", ");
+      const extra = untitled.length > 6 ? ` (and ${untitled.length - 6} more)` : "";
       out.push({
         tone: "warn",
         text: `${plural(untitled.length, "slide")} ha${untitled.length === 1 ? "s" : "ve"} no title`,
-        prompt: `Slide${untitled.length === 1 ? "" : "s"} ${list} ha${untitled.length === 1 ? "s" : "ve"} no title. Read each and propose a title that says what it shows.`,
+        prompt: `Slide${untitled.length === 1 ? "" : "s"} ${list}${extra} ha${untitled.length === 1 ? "s" : "ve"} no title. Read each and propose a title that says what it shows.`,
       });
     }
   }

@@ -30,7 +30,8 @@ test("a data URL's bytes are counted from its base64, padding and all", () => {
 test("an image is a data URL of the mime type it says it is", () => {
   assert.equal(dataUrl({ base64: b64(2) }), `data:image/png;base64,${b64(2)}`);
   assert.equal(dataUrl({ mime: "image/jpeg", base64: b64(2) }), `data:image/jpeg;base64,${b64(2)}`);
-  assert.equal(dataUrl({ base64: `data:image/webp;base64,${b64(2)}` }), `data:image/png;base64,${b64(2)}`, "an existing header is replaced, not doubled");
+  assert.equal(dataUrl({ base64: `data:image/webp;base64,${b64(2)}` }), `data:image/webp;base64,${b64(2)}`, "an existing header mime is preserved, not doubled");
+  assert.equal(dataUrl({ mime: "image/png", base64: `data:image/webp;base64,${b64(2)}` }), `data:image/png;base64,${b64(2)}`, "an explicit mime overrides the existing header");
 });
 
 test("a capture is accepted with its size, or refused with a code the model can act on", () => {

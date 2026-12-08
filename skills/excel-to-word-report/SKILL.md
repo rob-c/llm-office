@@ -1,6 +1,6 @@
 ---
 name: excel-to-word-report
-description: Turn the open workbook into a traced Word report, executive memo, or PowerPoint deck (or prepare a cross-app handoff brief with exact cell provenance).
+description: Build a traced Word report, executive memo, or PowerPoint deck from verified spreadsheet figures — or prepare a cross-app handoff brief with exact cell provenance.
 hosts: [excel, word, powerpoint]
 keywords: ["report", "word report", "into word", "export to word", "handoff", "board pack", "write up", "word document", "memo", "committee", "from the workbook", "from the spreadsheet", "figures from", "from the figures", "figures in the workbook", "numbers from the workbook", "into a document"]
 version: 2

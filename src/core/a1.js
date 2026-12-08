@@ -20,11 +20,38 @@ export function numberToColumn(n) {
   return s;
 }
 
-/** "B2" → { row: 2, col: 2 }. Throws on nonsense. */
+const MAX_ROW = 1048576;
+const MAX_COL = 16384;
+
+function isValidA1Ref(ref) {
+  for (const part of ref.split(":")) {
+    const clean = part.replace(/\$/g, "");
+    const cell = /^([A-Za-z]{1,3})(\d{1,7})$/.exec(clean);
+    if (cell) {
+      const col = columnToNumber(cell[1]);
+      const row = Number(cell[2]);
+      if (col < 1 || col > MAX_COL || row < 1 || row > MAX_ROW) return false;
+    } else if (/^[A-Za-z]{1,3}$/.test(clean)) {
+      const col = columnToNumber(clean);
+      if (col < 1 || col > MAX_COL) return false;
+    } else {
+      const row = Number(clean);
+      if (row < 1 || row > MAX_ROW) return false;
+    }
+  }
+  return true;
+}
+
+/** "B2" → { row: 2, col: 2 }. Throws on nonsense or out-of-bounds coordinates. */
 export function parseCell(text) {
   const m = /^\$?([A-Za-z]{1,3})\$?(\d{1,7})$/.exec(String(text).trim());
   if (!m) throw new Error(`${text} is not a cell address like B2`);
-  return { row: Number(m[2]), col: columnToNumber(m[1]) };
+  const row = Number(m[2]);
+  const col = columnToNumber(m[1]);
+  if (row < 1 || row > MAX_ROW || col < 1 || col > MAX_COL) {
+    throw new Error(`${text} is outside Excel bounds (A1:XFD1048576)`);
+  }
+  return { row, col };
 }
 
 export function formatCell({ row, col }) {
@@ -56,6 +83,9 @@ export function parseRange(text) {
   if (wholeColumn) {
     const a = columnToNumber(parts[0].replace(/\$/g, ""));
     const b = columnToNumber((parts[1] ?? parts[0]).replace(/\$/g, ""));
+    if (a < 1 || a > MAX_COL || b < 1 || b > MAX_COL) {
+      throw new Error(`${text} is outside Excel column bounds (A:XFD)`);
+    }
     const out = {
       entireColumn: true,
       start: { row: 1, col: Math.min(a, b) },
@@ -67,6 +97,9 @@ export function parseRange(text) {
   if (wholeRow) {
     const a = Number(parts[0].replace(/\$/g, ""));
     const b = Number((parts[1] ?? parts[0]).replace(/\$/g, ""));
+    if (a < 1 || a > MAX_ROW || b < 1 || b > MAX_ROW) {
+      throw new Error(`${text} is outside Excel row bounds (1:1048576)`);
+    }
     const out = {
       entireRow: true,
       start: { row: Math.min(a, b), col: 1 },
@@ -147,13 +180,16 @@ export function qualifyFormula(formula, sheet) {
   if (!sheet) return text;
   const prefix = `${quoteSheet(sheet)}!`;
   return text
-    .split(/("(?:[^"]|"")*"|'(?:[^']|'')*'![$A-Za-z0-9:]*|\[(?:[^\[\]]|\[[^\[\]]*\])*\])/)
-    .map((part, i) => (i % 2 ? part : part.replace(BARE_REF, (m, before, ref) => `${before}${prefix}${ref}`)))
+    .split(/("(?:[^"]|"")*"|'(?:[^']|'')*'![$A-Za-z0-9:]*|[A-Za-z_][A-Za-z0-9_.]*(?::[A-Za-z_][A-Za-z0-9_.]*)?![$A-Za-z0-9:]*|\[(?:[^\[\]]|\[[^\[\]]*\])*\])/)
+    .map((part, i) => (i % 2 ? part : part.replace(BARE_REF, (m, before, ref) => (isValidA1Ref(ref) ? `${before}${prefix}${ref}` : m))))
     .join("");
 }
 
 const A1_REF = String.raw`\$?[A-Za-z]{1,3}\$?\d{1,7}(?::\$?[A-Za-z]{1,3}\$?\d{1,7})?|\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3}|\$?\d{1,7}:\$?\d{1,7}`;
-const ANY_REF = new RegExp(String.raw`(?:('(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!)?(${A1_REF})(?![A-Za-z0-9_(.!])`, "g");
+const ANY_REF = new RegExp(
+  String.raw`(?:('(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*(?::[A-Za-z_][A-Za-z0-9_.]*)?)!)?(${A1_REF})(?![A-Za-z0-9_(.!])`,
+  "g",
+);
 
 /**
  * The cells a formula reads, in the order it names them: its direct precedents, from
@@ -172,6 +208,7 @@ export function formulaReferences(formula, sheet = null) {
   for (const m of text.matchAll(ANY_REF)) {
     // A bare reference must not be the tail of a name (Rate2024) or of another reference.
     if (!m[1] && m.index > 0 && /[A-Za-z0-9_.$:!']/.test(text[m.index - 1])) continue;
+    if (!isValidA1Ref(m[2])) continue;
     const on = m[1] ? m[1].replace(/^'|'$/g, "").replace(/''/g, "'") : sheet;
     const address = m[2].replace(/\$/g, "").toUpperCase();
     const key = `${on}!${address}`;
@@ -188,12 +225,13 @@ export function formulaReferences(formula, sheet = null) {
 // and no thousands separators (those make "1,200" two arguments).
 const LITERAL_NUMBER = /^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?%?$/;
 const SCI_PREFIX = /^\s*(?:\d+(?:\.\d+)?|\.\d+)[eE]$/;
-const CELL_REF = /^\$?[A-Za-z]{1,3}\$?\d{1,7}#?$/;
+const CELL_REF = /^\$?[A-Za-z]{1,3}\$?\d{1,7}(?::\$?[A-Za-z]{1,3}\$?\d{1,7})?#?$/;
 // SUM(, AVERAGE(, IFERROR(: a call. What is inside the brackets is Excel's business —
 // "B3:B10", ">1", a quoted string, an array constant — so only the shape is checked.
 const FORMULA_CALL = /^[A-Za-z_][A-Za-z0-9_.]*\(/;
-// 'My Sheet'!B4 and Sales!B4#: a reference that names its sheet (with optional spill "#").
-const SHEET_REF = /^(?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*)!\$?[A-Za-z]{1,3}\$?\d{1,7}#?$/;
+// 'My Sheet'!B4, 'P&L'!B4:C10, and Sales!B4#: a reference that names its sheet (with optional range or spill "#").
+const SHEET_REF =
+  /^(?:'(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_.]*(?::[A-Za-z_][A-Za-z0-9_.]*)?)!\$?[A-Za-z]{1,3}\$?\d{1,7}(?::\$?[A-Za-z]{1,3}\$?\d{1,7})?#?$/;
 const STRING_LITERAL = /^"(?:[^"]|"")*"$/;
 const BOOL_LITERAL = /^(?:TRUE|FALSE)$/i;
 const NAMED_REF = /^[A-Za-z_][A-Za-z0-9_.]*$/;
@@ -202,11 +240,11 @@ const TABLE_REF = /^(?:[A-Za-z_][A-Za-z0-9_.]*\[(?:[^\[\]]|\[[^\[\]]+\])+\]|\[(?
 const OPERATORS = "+-*/^&=<>";
 const TWO_CHAR_OPS = new Set([">=", "<=", "<>"]);
 
-/** Find the closing double quote for a string literal starting at `start`, skipping Excel `""` escapes. */
-function skipString(text, start) {
+/** Find the closing quote for a string literal or quoted sheet name starting at `start`, skipping doubled escapes. */
+function skipQuoted(text, start, quote) {
   for (let i = start + 1; i < text.length; i++) {
-    if (text[i] === '"') {
-      if (text[i + 1] === '"') i += 1;
+    if (text[i] === quote) {
+      if (text[i + 1] === quote) i += 1;
       else return i;
     }
   }
@@ -214,14 +252,14 @@ function skipString(text, start) {
 }
 
 /**
- * Where the bracket opened at `open` closes, or -1. Text between double quotes is skipped.
- * isExpression() refuses a half-written string before this is called, so every quote here has
- * its pair and the search always finds it.
+ * Where the bracket opened at `open` closes, or -1. Text between quotes is skipped.
+ * isExpression() refuses a half-written string or quoted sheet name before this is called,
+ * so every quote here has its pair and the search always finds it.
  */
 function closing(text, open) {
   let depth = 0;
   for (let i = open; i < text.length; i++) {
-    if (text[i] === '"') i = skipString(text, i);
+    if (text[i] === '"' || text[i] === "'") i = skipQuoted(text, i, text[i]);
     else if (text[i] === "(") depth += 1;
     else if (text[i] === ")" && --depth === 0) return i;
   }
@@ -256,8 +294,8 @@ function isExpression(text, { allowBareName = false } = {}) {
   let hasOp = false;
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
-    if (ch === '"') {
-      i = skipString(text, i);
+    if (ch === '"' || ch === "'") {
+      i = skipQuoted(text, i, ch);
       if (i < 0) return false;
     } else if (ch === "(") depth += 1;
     else if (ch === ")") {

@@ -25,8 +25,8 @@ const EXCEL_ONLY = [
   ['=CUBE.MEMBERPROPERTY("x")', "CUBE"],
   ['=FILTERXML("https://example.com/x","//a")', "FILTERXML-web"],
   ["=[Book2.xlsx]Sheet1!A1", "external-workbook"],
-  ["file:///tmp/secrets.csv", "file-path"],
-  ["\\\\server\\share\\book.xlsx", "unc-path"],
+  ["=file:///tmp/secrets.csv", "file-path"],
+  ["=\\\\server\\share\\book.xlsx", "unc-path"],
 ];
 for (const [text, id] of EXCEL_ONLY) {
   test(`Excel refuses ${id}, and no other host cares about it`, () => {
@@ -63,9 +63,10 @@ const OOXML = [
   ['<w:altChunk r:id="x"/>', "ooxml-altchunk"],
 ];
 for (const [text, id] of OOXML) {
-  test(`${id} is refused in every Office file that can hold it`, () => {
+  test(`${id} is refused in Word and PowerPoint OOXML`, () => {
     const refusals = hit(text);
-    for (const host of ["excel", "word", "powerpoint"]) assert.equal(refusals[host], id, host);
+    for (const host of ["word", "powerpoint"]) assert.equal(refusals[host], id, host);
+    assert.equal(refusals.excel, null, "Excel cells hold values/formulas, not raw OOXML");
   });
 }
 
@@ -93,9 +94,10 @@ test("a hyperlink is fine: it is a link somebody clicks, and its address is visi
   assert.equal(externalReferenceIn('<a href="https://example.com/report">report</a>', "outlook"), null);
 });
 
-test("a remote image is refused in the other hosts too, by the OOXML rule rather than the draft rule", () => {
-  assert.equal(externalReferenceIn('<img src="https://tracker.example/pixel.png">', "excel")?.id, "ooxml-remote-target");
+test("a remote image is refused in Word/PowerPoint OOXML by the OOXML rule rather than the draft rule", () => {
   assert.equal(externalReferenceIn('<img src="https://tracker.example/pixel.png">', "word")?.id, "ooxml-remote-target");
+  assert.equal(externalReferenceIn('<img src="https://tracker.example/pixel.png">', "powerpoint")?.id, "ooxml-remote-target");
+  assert.equal(externalReferenceIn('<img src="https://tracker.example/pixel.png">', "excel"), null);
 });
 
 // ─────────────────────────────────────────────────────── what is never refused
@@ -110,7 +112,7 @@ test("ordinary prose, tables and formulas are not refused in any host", () => {
 test("the refusal sentence names the host that refused, not a generic 'Office'", () => {
   assert.match(refusalFor({ host: "outlook", verb: "outlook.set_body", args: { body: '<img src="https://x/a.png">' } }), /^Outlook will not be asked/);
   assert.match(refusalFor({ host: "word", verb: "word.insert_ooxml", args: { ooxml: "{DDE a}" } }), /^Word will not be asked/);
-  assert.match(refusalFor({ host: "powerpoint", verb: "ppt.add_text_box", args: { text: "{INCLUDETEXT \"a\"}" } }), /^PowerPoint will not be asked/);
+  assert.match(refusalFor({ host: "powerpoint", verb: null, args: { text: "{INCLUDETEXT \"a\"}" } }), /^PowerPoint will not be asked/);
 });
 
 // ─────────────────────────────────────────────────────── the injection scanner

@@ -4,6 +4,7 @@
 // malformed plans with a coded HostError so the model can repair cleanly.
 
 import { CODES, HostError } from "./errors.js";
+import { RISK, VERBS } from "./verbs.js";
 
 /**
  * Validate and normalise arguments passed to `meta.plan`.
@@ -27,12 +28,22 @@ export function normalisePlan(args = {}) {
       what,
       verb: typeof raw.verb === "string" ? raw.verb.trim() : "",
       where: typeof raw.where === "string" ? raw.where.trim() : "",
-      estimate: typeof raw.estimate === "string" ? raw.estimate.trim() : "",
+      estimate:
+        typeof raw.estimate === "string"
+          ? raw.estimate.trim()
+          : typeof raw.estimate === "number" && Number.isFinite(raw.estimate)
+            ? String(raw.estimate)
+            : "",
     };
   });
 
   const cleanList = (list) =>
-    Array.isArray(list) ? list.map((item) => String(item ?? "").trim()).filter(Boolean) : [];
+    Array.isArray(list)
+      ? list
+          .filter((item) => typeof item === "string" || typeof item === "number")
+          .map((item) => String(item).trim())
+          .filter(Boolean)
+      : [];
 
   return {
     steps,
@@ -49,19 +60,35 @@ export function normalisePlan(args = {}) {
  * @returns {{ wait: boolean, graceMs: number, note: string }}
  */
 export function planGate({ plan, mode = "review" } = {}) {
-  const count = Array.isArray(plan?.steps) ? plan.steps.length : 0;
+  const steps = Array.isArray(plan?.steps) ? plan.steps : [];
+  const count = steps.length;
   if (mode === "read-only") {
     return {
       wait: false,
       graceMs: 0,
-      note: "Read-only mode makes no document edits, so no plan approval is required.",
+      note: "Read-only mode only reads the document; any edits in this plan will be refused unless you switch modes.",
     };
   }
   if (mode === "yolo") {
+    const hasDestructive = steps.some((s) => VERBS[s?.verb]?.risk === RISK.DESTRUCTIVE);
+    if (hasDestructive) {
+      return {
+        wait: true,
+        graceMs: 0,
+        note: `Review the ${count}-step plan: it includes destructive actions that require confirmation even in auto mode.`,
+      };
+    }
     return {
       wait: false,
       graceMs: 2000,
       note: `Auto mode will run ${count} planned step${count === 1 ? "" : "s"} after a 2-second grace to cancel.`,
+    };
+  }
+  if (mode === "append") {
+    return {
+      wait: true,
+      graceMs: 0,
+      note: `Review the ${count}-step plan: new additions will apply automatically, while overwrites and deletions will still ask.`,
     };
   }
   return {

@@ -53,5 +53,11 @@ export function normaliseColours(values, name = "colours") {
   if (values === undefined || values === null) return undefined;
   if (!Array.isArray(values)) throw new HostError(CODES.INVALID, `${name} is a list of colours, e.g. ["#1B5E20", "#C0CA33"]`);
   if (!values.length) return undefined;
-  return values.map((value, i) => normaliseColour(value, `${name}[${i}]`));
+  return values.map((value, i) => {
+    const c = normaliseColour(value, `${name}[${i}]`);
+    if (c === undefined) {
+      throw new HostError(CODES.INVALID, `${name}[${i}] must be a colour like #1B5E20, not empty or missing`);
+    }
+    return c;
+  });
 }

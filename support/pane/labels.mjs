@@ -81,7 +81,11 @@ assert.ok(chip, "#label-chip rendered");
 assert.equal(chip.textContent, "Highly Confidential");
 assert.equal(document.getElementById("label-status"), null, "unavailable status hidden when labels are available");
 
-// 2. Write in Auto mode is held in Review card, not auto-applied, and Apply is disabled with explanation.
+// 2. Auto & Append modes are disabled in mode bar on Highly Confidential document;
+//    if a user was already in Auto mode when the label took effect, writes are still held in Review card.
+assert.equal(seg("Auto").disabled, true, "Auto mode disabled on Highly Confidential document");
+assert.equal(seg("Append").disabled, true, "Append mode disabled on Highly Confidential document");
+seg("Auto").disabled = false;
 seg("Auto").click();
 const writeCount = () => excel.calls.filter((c) => c.path.includes("values") && c.write).length;
 typeInto(document.getElementById("input"), "Set B2 to 550");

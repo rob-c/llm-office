@@ -417,7 +417,16 @@ export function inspectExcel(windowName = "", options = {}) {
         return grid;
       }
 
-      const win = wb.windows.length > 0 ? wb.windows[0] : null;
+      let win = null;
+      try {
+        const wbName = String(wb.name()).toLowerCase();
+        const wins = app.windows();
+        for (let i = 0; i < wins.length; i++) {
+          const wName = String(wins[i].name()).toLowerCase();
+          if (wName === wbName || wName.startsWith(wbName)) { win = wins[i]; break; }
+        }
+        if (!win) win = app.activeWindow;
+      } catch (e) {}
       const allSheets = wb.worksheets();
       const sheetNames = [];
       const sheets = [];
@@ -1017,10 +1026,8 @@ export function inspectWord(windowName = "", options = {}) {
   return data;
 }
 
-export function inspectPowerPoint(windowName = "", options = {}) {
-  const maxSlides = Number(options.maxSlides) || PPT_MAX_SLIDES;
-  const overlapThreshold = options.overlapThreshold ?? 0.05;
-  const script = `
+export function buildPowerPointInspectScript() {
+  return `
     function run(argv) {
       const target = argv[0] || "";
       const MAX_SLIDES = Number(argv[1]) || 150;
@@ -1031,6 +1038,36 @@ export function inspectPowerPoint(windowName = "", options = {}) {
         for (let i = 0; i < list.length; i++) {
           if (String(list[i].name()) === target) { pres = list[i]; break; }
         }
+      }
+      function tryNum(targets, getters, fallback) {
+        for (let t = 0; t < targets.length; t++) {
+          const obj = targets[t];
+          if (!obj) continue;
+          for (let g = 0; g < getters.length; g++) {
+            try {
+              const raw = getters[g](obj);
+              const n = Number(raw);
+              if (Number.isFinite(n)) return Math.round(n);
+            } catch (e) {}
+          }
+        }
+        return fallback;
+      }
+      function tryStr(targets, getters) {
+        for (let t = 0; t < targets.length; t++) {
+          const obj = targets[t];
+          if (!obj) continue;
+          for (let g = 0; g < getters.length; g++) {
+            try {
+              const raw = getters[g](obj);
+              if (raw !== undefined && raw !== null) {
+                const s = String(raw);
+                if (s) return s;
+              }
+            } catch (e) {}
+          }
+        }
+        return "";
       }
       const slidesOut = [];
       const slides = pres.slides();
@@ -1046,18 +1083,19 @@ export function inspectPowerPoint(windowName = "", options = {}) {
           const npShapes = sl.notesPage.shapes();
           for (let n = 0; n < npShapes.length; n++) {
             const ns = npShapes[n];
+            let nsRef = null;
+            try { nsRef = sl.notesPage.shapes[n]; } catch (e) {}
+            const nTargets = nsRef ? [ns, nsRef] : [ns];
             let isNotesBody = false;
-            try {
-              const pType = String(ns.placeholderFormat.placeholderType());
-              if (/body/i.test(pType)) isNotesBody = true;
-            } catch (e) {}
+            const pType = tryStr(nTargets, [(o) => o.placeholderFormat.placeholderType()]);
+            if (/body/i.test(pType)) isNotesBody = true;
             if (isNotesBody || (npShapes.length >= 2 && n === 1)) {
-              try {
-                if (ns.hasTextFrame()) {
-                  const nt = String(ns.textFrame.textRange.content()).trim();
-                  if (nt) { notesText = nt; break; }
-                }
-              } catch (e) {}
+              const nt = tryStr(nTargets, [
+                (o) => (o.hasTextFrame() ? o.textFrame.textRange.content() : ""),
+                (o) => o.textFrame.textRange.content(),
+                (o) => o.textFrame.textRange.text(),
+              ]).trim();
+              if (nt) { notesText = nt; break; }
             }
           }
         } catch (e) {}
@@ -1067,52 +1105,60 @@ export function inspectPowerPoint(windowName = "", options = {}) {
         let titleText = "";
         for (let j = 0; j < rawShapes.length; j++) {
           const sh = rawShapes[j];
+          let shRef = null;
+          try { shRef = sl.shapes[j]; } catch (e) {}
+          const targets = shRef ? [sh, shRef] : [sh];
           let name = "", type = "", placeholderType = "", isPlaceholder = false;
           let left = 0, top = 0, width = 0, height = 0, zOrder = j + 1;
           let isPicture = false, isChart = false, isTable = false;
           const paragraphs = [];
           let text = "";
 
-          try { name = String(sh.name()); } catch (e) {}
-          try { type = String(sh.shapeType()); } catch (e) {}
-          try { left = Math.round(Number(sh.leftPosition())); } catch (e) {}
-          try { top = Math.round(Number(sh.top())); } catch (e) {}
-          try { width = Math.round(Number(sh.width())); } catch (e) {}
-          try { height = Math.round(Number(sh.height())); } catch (e) {}
-          try { zOrder = Number(sh.zOrderPosition()); } catch (e) {}
+          name = tryStr(targets, [(o) => o.name()]);
+          type = tryStr(targets, [(o) => o.shapeType()]);
+          left = tryNum(targets, [(o) => o.leftPosition(), (o) => o.left()], 0);
+          top = tryNum(targets, [(o) => o.topPosition(), (o) => o.top()], 0);
+          width = tryNum(targets, [(o) => o.width()], 0);
+          height = tryNum(targets, [(o) => o.height()], 0);
+          zOrder = tryNum(targets, [(o) => o.zOrderPosition()], j + 1);
           try { isChart = Boolean(sh.hasChart()) || /chart/i.test(type); } catch (e) { isChart = /chart/i.test(type); }
           try { isTable = Boolean(sh.hasTable()) || /table/i.test(type); } catch (e) { isTable = /table/i.test(type); }
           isPicture = /picture|linkedPicture/i.test(type);
 
           try {
             if (/placeholder/i.test(type)) isPlaceholder = true;
-            placeholderType = String(sh.placeholderFormat.placeholderType());
+            placeholderType = tryStr(targets, [(o) => o.placeholderFormat.placeholderType()]);
             if (placeholderType) isPlaceholder = true;
           } catch (e) {}
 
           // Read paragraphs individually so bullets are NOT merged into a single string (§10.2)
-          try {
-            if (sh.hasTextFrame()) {
-              const tr = sh.textFrame.textRange;
-              let paraList = null;
-              try { paraList = tr.paragraphs(); } catch (e) {}
-              if (paraList && paraList.length > 0) {
-                for (let p = 0; p < paraList.length; p++) {
-                  try {
-                    const pt = String(paraList[p].content()).replace(/[\\r\\n]+$/, "");
+          for (let t = 0; t < targets.length; t++) {
+            const cur = targets[t];
+            if (!cur) continue;
+            try {
+              let hasTf = true;
+              try { hasTf = Boolean(cur.hasTextFrame()); } catch (e) {}
+              if (hasTf) {
+                const tr = cur.textFrame.textRange;
+                let paraList = null;
+                try { paraList = tr.paragraphs(); } catch (e) {}
+                if (paraList && paraList.length > 0) {
+                  for (let p = 0; p < paraList.length; p++) {
+                    const pt = tryStr([paraList[p]], [(o) => o.content(), (o) => o.text()]).replace(/[\\r\\n]+$/, "");
                     paragraphs.push(pt);
-                  } catch (e) {}
+                  }
+                  text = paragraphs.join("\\n").trim();
+                } else {
+                  const rawText = tryStr([tr], [(o) => o.content(), (o) => o.text()]).trim();
+                  text = rawText;
+                  if (rawText) {
+                    for (const line of rawText.split(/[\\r\\n]+/)) paragraphs.push(line);
+                  }
                 }
-                text = paragraphs.join("\\n").trim();
-              } else {
-                const rawText = String(tr.content()).trim();
-                text = rawText;
-                if (rawText) {
-                  for (const line of rawText.split(/[\\r\\n]+/)) paragraphs.push(line);
-                }
+                if (text || paragraphs.length) break;
               }
-            }
-          } catch (e) {}
+            } catch (e) {}
+          }
 
           if (!titleText && text && (/title/i.test(placeholderType) || /^title\\b/i.test(name))) {
             titleText = text;
@@ -1154,7 +1200,14 @@ export function inspectPowerPoint(windowName = "", options = {}) {
       });
     }
   `;
-  const data = jxa(script, [windowName, String(maxSlides)]);
+}
+
+export function inspectPowerPoint(windowName = "", options = {}) {
+  const maxSlides = Number(options.maxSlides) || PPT_MAX_SLIDES;
+  const overlapThreshold = options.overlapThreshold ?? 0.05;
+  const runner = options.runJxa ?? jxa;
+  const script = buildPowerPointInspectScript();
+  const data = runner(script, [windowName, String(maxSlides)]);
   const analysis = analyzePowerPointSlides(data.slides, { overlapThreshold });
   data.overlaps = analysis.overlaps;
   data.overlapMatrix = analysis.overlapMatrix;

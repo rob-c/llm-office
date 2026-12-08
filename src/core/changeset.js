@@ -12,6 +12,7 @@ import { parseRange, bounds } from "./a1.js";
 import { WORD_NON_PARAGRAPH_INDEX_VERBS } from "./citations.js";
 
 let seq = 0;
+let appliedCounter = 0;
 const nextId = (prefix) => `${prefix}_${Date.now().toString(36)}_${(seq++).toString(36)}`;
 
 /** Structural changes first, deletions last, dependencies respected. */
@@ -44,10 +45,11 @@ const AFTER_OBJECTS = new Set([
 // Word verbs that insert/delete paragraphs or resolve revisions shift subsequent indices,
 // so they act as document-wide ordering barriers.
 const WORD_BARRIER_VERBS = new Set([
-  "word.insert_heading", "word.insert_text", "word.insert_paragraph", "word.append_paragraphs",
+  "word.insert_heading", "word.insert_text", "word.append_paragraphs",
   "word.insert_list", "word.insert_table", "word.insert_ooxml", "word.insert_page_break",
   "word.insert_section_break", "word.insert_toc", "word.insert_hyperlink", "word.insert_image",
   "word.insert_field", "word.insert_content_control", "word.delete_range",
+  "word.add_table_row", "word.delete_table_row", "word.add_table_column", "word.merge_table_cells",
   "word.accept_tracked_changes", "word.reject_tracked_changes",
 ]);
 
@@ -61,23 +63,36 @@ const EXCEL_OBJECT_VERBS = new Set([
   "excel.protect_sheet", "excel.configure_chart", "excel.configure_chart_series", "excel.delete_chart",
 ]);
 
+const EXCEL_TABLE_VERBS = new Set([
+  "excel.delete_table", "excel.add_table_row", "excel.delete_table_row",
+  "excel.insert_table_column", "excel.toggle_table_totals", "excel.set_table_style",
+]);
+
+const NON_IDEMPOTENT_VERBS = new Set([
+  "ppt.add_slide", "ppt.duplicate_slide",
+  "word.insert_page_break", "word.append_paragraphs", "word.add_table_row",
+  "excel.append_rows", "excel.add_table_row",
+]);
+
 const WHOLE_SHEET = { r1: 0, c1: 0, r2: Infinity, c2: Infinity };
 const sheetKey = (name) => String(name ?? "").toLowerCase();
 
-function rangeBox(address, matrix) {
-  if (!address) return WHOLE_SHEET;
+function parseSheetAndBox(address, fallbackSheet, matrix) {
+  let sheet = sheetKey(fallbackSheet);
+  if (!address) return { sheet, box: WHOLE_SHEET };
   try {
     const parsed = parseRange(address);
-    if (parsed.entireColumn) return { r1: 0, c1: parsed.start.col - 1, r2: Infinity, c2: parsed.end.col - 1 };
-    if (parsed.entireRow) return { r1: parsed.start.row - 1, c1: 0, r2: parsed.end.row - 1, c2: Infinity };
+    if (parsed.sheet) sheet = sheetKey(parsed.sheet);
+    if (parsed.entireColumn) return { sheet, box: { r1: 0, c1: parsed.start.col - 1, r2: Infinity, c2: parsed.end.col - 1 } };
+    if (parsed.entireRow) return { sheet, box: { r1: parsed.start.row - 1, c1: 0, r2: parsed.end.row - 1, c2: Infinity } };
     const b = bounds(parsed);
     if (b.rows === 1 && b.cols === 1 && Array.isArray(matrix) && matrix.length) {
       const cols = Math.max(1, ...matrix.map((r) => (Array.isArray(r) ? r.length : 1)));
-      return { r1: b.r1, c1: b.c1, r2: b.r1 + matrix.length - 1, c2: b.c1 + cols - 1 };
+      return { sheet, box: { r1: b.r1, c1: b.c1, r2: b.r1 + matrix.length - 1, c2: b.c1 + cols - 1 } };
     }
-    return { r1: b.r1, c1: b.c1, r2: b.r2, c2: b.c2 };
+    return { sheet, box: { r1: b.r1, c1: b.c1, r2: b.r2, c2: b.c2 } };
   } catch {
-    return WHOLE_SHEET;
+    return { sheet, box: WHOLE_SHEET };
   }
 }
 
@@ -91,14 +106,28 @@ function excelFootprints(c) {
     return [{ sheet: sheetKey(args.sheet), box: WHOLE_SHEET }, { sheet: sheetKey(args.new_name), box: WHOLE_SHEET }];
   }
   if (c.verb === "excel.delete_sheet") return [{ sheet: sheetKey(args.sheet), box: WHOLE_SHEET }];
+  if (c.verb === "excel.insert_rows" || c.verb === "excel.delete_rows") {
+    const fp = parseSheetAndBox(args.address, args.sheet);
+    return [{ sheet: fp.sheet, box: { r1: fp.box.r1, c1: 0, r2: Infinity, c2: Infinity } }];
+  }
+  if (c.verb === "excel.insert_columns" || c.verb === "excel.delete_columns") {
+    const fp = parseSheetAndBox(args.address, args.sheet);
+    return [{ sheet: fp.sheet, box: { r1: 0, c1: fp.box.c1, r2: Infinity, c2: Infinity } }];
+  }
   if (c.verb === "excel.copy_range" || c.verb === "excel.move_range") {
     return [
-      { sheet: sheetKey(args.sheet), box: rangeBox(args.source) },
-      { sheet: sheetKey(args.dest_sheet ?? args.sheet), box: rangeBox(args.dest) },
+      parseSheetAndBox(args.source, args.sheet),
+      parseSheetAndBox(args.dest, args.dest_sheet ?? args.sheet),
+    ];
+  }
+  if (c.verb === "excel.create_pivot" || c.verb === "excel.create_chart") {
+    return [
+      parseSheetAndBox(args.source, args.sheet),
+      parseSheetAndBox(args.dest ?? args.cell ?? args.address, args.dest_sheet ?? args.sheet),
     ];
   }
   const addr = args.address ?? args.cell ?? args.dest ?? args.source;
-  return [{ sheet: sheetKey(args.sheet ?? args.dest_sheet), box: rangeBox(addr, args.values ?? args.formulas) }];
+  return [parseSheetAndBox(addr, args.sheet ?? args.dest_sheet, args.values ?? args.formulas)];
 }
 
 function shrinkGroup(c) {
@@ -112,9 +141,35 @@ function shrinkGroup(c) {
   if (c.verb === "word.delete_table_row" && Number.isInteger(args.index)) {
     return { key: `word:table:${args.table ?? 0}`, index: args.index };
   }
+  if (c.verb === "excel.delete_table_row" && Number.isInteger(args.index)) {
+    return { key: `excel:table:${sheetKey(args.table ?? args.name)}`, index: args.index };
+  }
   const slideIdx = Number.isInteger(args.index) ? args.index : Number.isInteger(args.slide) ? args.slide : null;
   if (c.verb === "ppt.delete_slide" && slideIdx !== null) {
     return { key: "ppt:slide", index: slideIdx };
+  }
+  return null;
+}
+
+function wordParagraphShift(change, origIndex) {
+  const args = change.args ?? {};
+  const verb = change.verb;
+  if (verb === "word.delete_range" && args.target === "paragraph" && Number.isInteger(origIndex)) {
+    const count = Math.max(1, Number.isInteger(args.count) ? args.count : 1);
+    return { at: origIndex, delta: -count };
+  }
+  if (
+    verb === "word.insert_heading" ||
+    verb === "word.insert_text" ||
+    verb === "word.insert_list" ||
+    verb === "word.insert_page_break" ||
+    verb === "word.insert_section_break"
+  ) {
+    const delta = verb === "word.insert_list" ? (Array.isArray(args.items) ? args.items.length : 0) : 1;
+    if (delta <= 0) return null;
+    if (args.location === "start") return { at: 0, delta };
+    if (args.location === "before_paragraph" && Number.isInteger(origIndex)) return { at: origIndex, delta };
+    if (args.location === "after_paragraph" && Number.isInteger(origIndex)) return { at: origIndex + 1, delta };
   }
   return null;
 }
@@ -246,7 +301,12 @@ export class Changeset {
       const host = String(c.verb ?? "").split(".")[0];
       if (c.verb === "excel.protect_sheet") return `excel-protect:${sheetKey(args.sheet)}`;
       if (host === "excel") return `excel-chart:${sheetKey(args.sheet)}:${args.chart ?? ""}`;
-      if (host === "word") return `word:${args.index ?? args.target ?? "doc"}`;
+      if (host === "word") {
+        if (WORD_NON_PARAGRAPH_INDEX_VERBS.has(c.verb)) {
+          return `word-obj:${c.verb}:${args.table ?? args.index ?? args.id ?? "doc"}`;
+        }
+        return `word:${args.index ?? args.target ?? "doc"}`;
+      }
       if (host === "ppt") return `ppt:${args.slide ?? args.index ?? ""}`;
       return c.id;
     };
@@ -254,6 +314,7 @@ export class Changeset {
     const effective = new Map(); // anchor -> phase floor
     const sheetHistory = new Map(); // lower(sheet) -> Array<{ box, phase }>
     const chartFloor = new Map(); // lower(sheet) -> phase floor from create_chart
+    const tableFloor = new Map(); // lower(tableName) -> phase floor across workbook
     let wordMax = 0;
     let wordBarrier = 0;
     let pptMax = 0;
@@ -271,6 +332,13 @@ export class Changeset {
               if (boxesOverlap(prior.box, fp.box)) phase = Math.max(phase, prior.phase);
             }
           }
+          if (EXCEL_TABLE_VERBS.has(change.verb)) {
+            const tKey = sheetKey(change.args?.table ?? change.args?.name);
+            if (tKey && tableFloor.has(tKey)) phase = Math.max(phase, tableFloor.get(tKey));
+          } else if (change.verb === "excel.create_pivot" || change.verb === "excel.create_chart") {
+            const sKey = sheetKey(change.args?.source);
+            if (sKey && tableFloor.has(sKey)) phase = Math.max(phase, tableFloor.get(sKey));
+          }
           for (const fp of footprints) {
             if (change.verb === "excel.create_chart") {
               chartFloor.set(fp.sheet, Math.max(chartFloor.get(fp.sheet) ?? 0, phase));
@@ -279,6 +347,10 @@ export class Changeset {
               entries.push({ box: fp.box, phase });
               sheetHistory.set(fp.sheet, entries);
             }
+          }
+          if (change.verb === "excel.create_table" || EXCEL_TABLE_VERBS.has(change.verb)) {
+            const tKey = sheetKey(change.args?.name ?? change.args?.table);
+            if (tKey) tableFloor.set(tKey, Math.max(tableFloor.get(tKey) ?? 0, phase));
           }
         } else {
           const anchor = anchorOf(change);
@@ -360,6 +432,14 @@ export class Changeset {
   }
 }
 
+function safeEvent(onEvent, payload) {
+  try {
+    onEvent(payload);
+  } catch {
+    /* listener errors must not corrupt execution state */
+  }
+}
+
 /**
  * Execute one action, capturing its inverse first.
  * `onEvent` receives {type:"applied"|"failed", change, error?} for the UI.
@@ -368,20 +448,25 @@ export async function executeOne(adapter, change, { onEvent = () => {} } = {}) {
   try {
     change.inverse = change.reversible ? await adapter.captureInverse(change) : null;
     change.result = await adapter.execute({ verb: change.verb, args: change.args });
+    change.state = "applied";
+    change.appliedSeq = ++appliedCounter;
     // What undoes a *creation* is only known once the thing exists: Excel names the new
     // chart, not us. The adapter finishes the inverse from the result.
     if (change.reversible && typeof adapter.completeInverse === "function") {
-      const finished = adapter.completeInverse(change);
-      if (finished !== undefined) change.inverse = finished;
+      try {
+        const finished = await adapter.completeInverse(change);
+        if (finished !== undefined) change.inverse = finished;
+      } catch {
+        change.inverse = null;
+      }
     }
-    change.state = "applied";
-    onEvent({ type: "applied", change });
+    safeEvent(onEvent, { type: "applied", change });
     return change;
   } catch (err) {
     const e = asHostError(err);
     change.state = "failed";
     change.error = { code: e.code, message: e.message, retryable: e.retryable };
-    onEvent({ type: "failed", change, error: change.error });
+    safeEvent(onEvent, { type: "failed", change, error: change.error });
     return change;
   }
 }
@@ -393,13 +478,14 @@ export async function executeOne(adapter, change, { onEvent = () => {} } = {}) {
 export async function applyChangeset(adapter, changeset, { onEvent = () => {}, preserveOrder = false } = {}) {
   const version = adapter.version?.() ?? 0;
   if (changeset.documentVersion && version && changeset.documentVersion !== version) {
-    return { applied: [], failed: [], skipped: changeset.pending, stale: true };
+    return { applied: [], failed: [], skipped: changeset.approved, stale: true };
   }
 
   const applied = [];
   const failed = [];
   const skipped = [];
   const queue = preserveOrder ? changeset.approved : changeset.ordered();
+  const wordShifts = [];
 
   await adapter.withLock(async () => {
     let halted = false;
@@ -415,9 +501,29 @@ export async function applyChangeset(adapter, changeset, { onEvent = () => {}, p
         skipped.push(change);
         continue;
       }
+      const isWordParagraphIndexed =
+        !preserveOrder &&
+        String(change.verb ?? "").startsWith("word.") &&
+        !WORD_NON_PARAGRAPH_INDEX_VERBS.has(change.verb) &&
+        Number.isInteger(change.args?.index);
+      const origIndex = isWordParagraphIndexed ? change.args.index : null;
+      if (isWordParagraphIndexed && wordShifts.length) {
+        let delta = 0;
+        for (const shift of wordShifts) {
+          if (origIndex >= shift.at) delta += shift.delta;
+        }
+        if (delta !== 0) {
+          change.args = { ...change.args, index: Math.max(0, origIndex + delta) };
+        }
+      }
       const done = await executeOne(adapter, change, { onEvent });
-      if (done.state === "applied") applied.push(done);
-      else {
+      if (done.state === "applied") {
+        applied.push(done);
+        if (!preserveOrder) {
+          const shift = wordParagraphShift(done, origIndex);
+          if (shift) wordShifts.push(shift);
+        }
+      } else {
         failed.push(done);
         // A wrong document or a read-only document stops the whole set;
         // a single bad address does not.
@@ -461,6 +567,9 @@ export function createActionRunner({
   let slidesAdded = 0;
 
   async function run(verb, args = {}) {
+    if (!args || typeof args !== "object" || Array.isArray(args)) {
+      throw new HostError(CODES.INVALID, `${verb} expects an object of arguments`);
+    }
     const def = VERBS[verb];
     if (!def) {
       // A pane carries its own host's verbs only, so another host's verb is unknown
@@ -523,28 +632,27 @@ export function createActionRunner({
     // Fifty changes waiting is more than anyone reviews (docs/01 §7.1): past that the
     // model is told to stop and let the user catch up, not allowed to keep piling on.
     if (decision === "ask") {
-      const sig = JSON.stringify(args);
-      const dup = changeset.pending.find((c) => c.verb === verb && JSON.stringify(c.args) === sig);
-      if (dup) {
-        return {
-          queued: true,
-          duplicate: true,
-          changeId: dup.id,
-          preview: dup.preview,
-          risk: dup.risk,
-          note: "already queued for the user to review and apply — do not call it again",
-        };
+      if (!NON_IDEMPOTENT_VERBS.has(verb)) {
+        const sig = JSON.stringify(args);
+        const dup = changeset.pending.find((c) => c.verb === verb && JSON.stringify(c.args) === sig);
+        if (dup) {
+          return {
+            queued: true,
+            duplicate: true,
+            changeId: dup.id,
+            preview: dup.preview,
+            risk: dup.risk,
+            note: "already queued for the user to review and apply — do not call it again",
+          };
+        }
       }
       if (changeset.pending.length >= MAX_PENDING_CHANGES) {
         throw new HostError(CODES.POLICY, `${MAX_PENDING_CHANGES} changes are already waiting for the user to review. Stop proposing more: say what is waiting and ask them to apply or discard it first.`);
       }
     }
 
-    if (NEW_SLIDE.has(verb)) {
-      if (slidesAdded >= MAX_SLIDES_PER_TURN) {
-        throw new HostError(CODES.POLICY, `${MAX_SLIDES_PER_TURN} slides have been added in this turn, which is the most one turn may add. Stop here: tell the user what is built and what is still to come, and carry on when they say so.`);
-      }
-      slidesAdded += 1;
+    if (NEW_SLIDE.has(verb) && slidesAdded >= MAX_SLIDES_PER_TURN) {
+      throw new HostError(CODES.POLICY, `${MAX_SLIDES_PER_TURN} slides have been added in this turn, which is the most one turn may add. Stop here: tell the user what is built and what is still to come, and carry on when they say so.`);
     }
 
     const preview = def.preview ? def.preview(args) : verb;
@@ -560,6 +668,7 @@ export function createActionRunner({
     });
 
     if (decision === "ask") {
+      if (NEW_SLIDE.has(verb)) slidesAdded += 1;
       onEvent({ type: "proposed", change });
       return {
         queued: true,
@@ -576,6 +685,7 @@ export function createActionRunner({
     if (done.state === "failed") {
       throw new HostError(done.error.code, done.error.message, { retryable: done.error.retryable });
     }
+    if (NEW_SLIDE.has(verb)) slidesAdded += 1;
     return { applied: true, changeId: change.id, preview, result: done.result };
   }
 

@@ -35,6 +35,7 @@ export function atLeast(mode, minimum) {
  */
 export function decide({ mode = DEFAULT_MODE, risk, gated = false, allowExecuteJs = false }) {
   if (gated && !allowExecuteJs) return "refuse";
+  if (!isMode(mode)) return risk === RISK.READ ? "apply" : "refuse";
   // The escape hatch can do anything, so it exists only where everything is reviewed
   // (or everything is allowed): never in read-only, never in append (docs/12 §3).
   if (gated && (mode === "read-only" || mode === "append")) return "refuse";
@@ -84,6 +85,15 @@ export function validatePolicy(raw) {
   if (raw.allowedModels !== undefined && !Array.isArray(raw.allowedModels)) {
     throw new Error("policy.allowedModels must be an array of substrings");
   }
+  if (raw.hosts !== undefined && (!Array.isArray(raw.hosts) || !raw.hosts.every((h) => typeof h === "string" && h.trim()))) {
+    throw new Error("policy.hosts must be an array of host names");
+  }
+  if (raw.maxCellsPerWrite !== undefined && (typeof raw.maxCellsPerWrite !== "number" || !Number.isFinite(raw.maxCellsPerWrite) || raw.maxCellsPerWrite < 0)) {
+    throw new Error("policy.maxCellsPerWrite must be a non-negative number");
+  }
+  if (raw.sessionRetentionDays !== undefined && (typeof raw.sessionRetentionDays !== "number" || !Number.isFinite(raw.sessionRetentionDays) || raw.sessionRetentionDays < 0)) {
+    throw new Error("policy.sessionRetentionDays must be a non-negative number");
+  }
   return { ...DEFAULT_TENANT_POLICY, ...raw, audit: { ...DEFAULT_TENANT_POLICY.audit, ...(raw.audit ?? {}) } };
 }
 
@@ -97,21 +107,26 @@ export function mergePolicy(tenant, user = {}) {
   const merged = { ...t };
 
   merged.maxMode = u.maxMode && isMode(u.maxMode) ? stricter(t.maxMode, u.maxMode) : t.maxMode;
-  // A user policy that says nothing about execute_officejs has no opinion; only an explicit
-  // `false` narrows it. Otherwise choosing any preference at all would silently withdraw a
-  // permission the deployment granted, which is the opposite of "users may only narrow".
-  merged.allowExecuteJs = Boolean(t.allowExecuteJs) && u.allowExecuteJs !== false;
+  // A user policy that says nothing about execute_officejs has no opinion; any explicit
+  // falsy setting narrows it off, and a user can never enable it when the tenant forbids it.
+  merged.allowExecuteJs = u.allowExecuteJs === undefined ? Boolean(t.allowExecuteJs) : Boolean(t.allowExecuteJs) && Boolean(u.allowExecuteJs);
   merged.destructiveRequiresTypedConfirm = t.destructiveRequiresTypedConfirm || Boolean(u.destructiveRequiresTypedConfirm);
 
-  if (t.allowedModels.length) {
-    const extra = Array.isArray(u.allowedModels) ? u.allowedModels : [];
-    const narrowed = extra.length ? t.allowedModels.filter((m) => extra.includes(m)) : t.allowedModels;
-    merged.allowedModels = narrowed.length ? narrowed : t.allowedModels;
+  if (Array.isArray(u.allowedModels) && u.allowedModels.length) {
+    if (t.allowedModels.length) {
+      const narrowed = t.allowedModels.filter((m) => u.allowedModels.includes(m));
+      merged.allowedModels = narrowed.length ? narrowed : [...t.allowedModels];
+    } else {
+      merged.allowedModels = [...u.allowedModels];
+    }
   }
   if (Array.isArray(u.hosts) && u.hosts.length) {
     merged.hosts = t.hosts.filter((h) => u.hosts.includes(h));
   }
-  if (typeof u.sessionRetentionDays === "number") {
+  if (typeof u.maxCellsPerWrite === "number" && Number.isFinite(u.maxCellsPerWrite) && u.maxCellsPerWrite > 0) {
+    merged.maxCellsPerWrite = t.maxCellsPerWrite > 0 ? Math.min(t.maxCellsPerWrite, u.maxCellsPerWrite) : u.maxCellsPerWrite;
+  }
+  if (typeof u.sessionRetentionDays === "number" && Number.isFinite(u.sessionRetentionDays) && u.sessionRetentionDays > 0) {
     merged.sessionRetentionDays = Math.min(t.sessionRetentionDays || Infinity, u.sessionRetentionDays);
   }
   merged.audit = {

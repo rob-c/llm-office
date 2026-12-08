@@ -16,7 +16,7 @@ export function hashText(text) {
 }
 
 export function excelAnchor(sheet, address) {
-  return `excel:${sheet}!${address}`;
+  return `excel:${String(sheet).replace(/%/g, "%25")}!${address}`;
 }
 
 /** Word verbs whose `index` argument is a table, row, or revision index rather than a paragraph index. */
@@ -50,14 +50,17 @@ export function parseAnchor(anchor) {
   }
   if (kind === "word") {
     const decoded = safeDecode(rest);
-    const mm = /^¶?(\d+)(?:#([0-9a-f]{1,8}))?$/.exec(decoded);
+    const mm = /^¶?(\d+)(?:\s*[-–—]\s*¶?(\d+))?(?:#([0-9a-f]{1,8}))?$/.exec(decoded);
     if (!mm) return { kind, raw: decoded };
-    return { kind, index: Number(mm[1]), hash: mm[2] ?? null };
+    const out = { kind, index: Number(mm[1]), hash: mm[3] ?? null };
+    if (mm[2] !== undefined) out.endIndex = Number(mm[2]);
+    return out;
   }
   if (kind === "ppt") {
     const decoded = safeDecode(rest);
-    const [slide, ...shape] = decoded.split("/");
-    return { kind, slide: Number(slide), shape: shape.join("/") || null };
+    const [slideStr, ...shape] = decoded.split("/");
+    if (!/^\d+$/.test(slideStr)) return { kind, raw: decoded };
+    return { kind, slide: Number(slideStr), shape: shape.join("/") || null };
   }
   return { kind, raw: safeDecode(rest) };
 }
@@ -184,9 +187,34 @@ export function renderMarkdown(text) {
   return out.join("");
 }
 
-const isRow = (line) => typeof line === "string" && /^\s*\|.*\|\s*$/.test(line);
+const isRow = (line) => typeof line === "string" && line.includes("|") && /\S/.test(line);
 const isDivider = (line) => typeof line === "string" && /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line) && line.includes("-");
-const cells = (line) => line.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+
+function cells(line) {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  const out = [];
+  let cur = "";
+  let inCode = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === "\\" && s[i + 1] === "|" && !inCode) {
+      cur += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "`") inCode = !inCode;
+    if (ch === "|" && !inCode) {
+      out.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
+}
 
 function inline(text) {
   // Code spans are lifted out first so "=B2*C2" inside backticks is not read as emphasis.
@@ -200,7 +228,7 @@ function inline(text) {
     });
   return held
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/__([^_]+)__/g, "<strong>$1</strong>")
+    .replace(/(^|[\s(])__([^_\s][^_]*)__(?=$|[\s).,;:!?])/g, "$1<strong>$2</strong>")
     .replace(/(^|[\s(])\*([^*\s][^*]*)\*/g, "$1<em>$2</em>")
     .replace(/(^|[\s(])_([^_\s][^_]*)_(?=$|[\s).,;:!?])/g, "$1<em>$2</em>")
     .replace(/~~([^~]+)~~/g, "<del>$1</del>")
@@ -216,12 +244,14 @@ function citationChip(label, href) {
 }
 
 function escapeAttr(s) {
-  return String(s).replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  return String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
 }
 
-const EXCEL_CITE = /\[([A-Za-z0-9_ .'&-]{1,40})!(\$?[A-Z]{1,3}\$?\d{1,7}(?::\$?[A-Z]{1,3}\$?\d{1,7})?)\](?:\(file:\/\/[^)\s]+\))?(?!\(office:)/g;
-const WORD_CITE = /\[¶\s?(\d{1,5})(?:\s?[-–—]\s?¶?\s?(\d{1,5}))?\](?:\(file:\/\/[^)\s]+\))?(?!\(office:)/g;
-const PPT_CITE = /\[[Ss]lides?\s+(\d{1,4})(?:\s?[-–—]\s?(\d{1,4}))?\](?:\(file:\/\/[^)\s]+\))?(?!\(office:)/g;
+const encodeHrefPart = (s) => encodeURIComponent(s).replace(/\(/g, "%28").replace(/\)/g, "%29");
+
+const EXCEL_CITE = /\[('(?:[^'\r\n]|'')+'|[^\[\]!\r\n]{1,64})!(\$?[A-Za-z]{1,3}\$?\d{1,7}(?::\$?[A-Za-z]{1,3}\$?\d{1,7})?)\](?:\((?:file:\/\/|excel:)[^)\s]+\))?(?!\()/g;
+const WORD_CITE = /\[¶\s?(\d{1,5})(?:\s?[-–—]\s?¶?\s?(\d{1,5}))?\](?:\((?:file:\/\/|word:)[^)\s]+\))?(?!\()/g;
+const PPT_CITE = /\[[Ss]lides?\s+(\d{1,4})(?:\s?[-–—]\s?(\d{1,4}))?\](?:\((?:file:\/\/|ppt:)[^)\s]+\))?(?!\()/g;
 
 /**
  * Models are told to cite as [Sheet1!B12], [¶14] and [slide 3]; turn those into `office:`
@@ -234,11 +264,11 @@ export function linkifyCitations(text, { host = "excel" } = {}) {
       return part.replace(EXCEL_CITE, (m, sheet, address) => {
         const cleanSheet = stripQuotes(sheet);
         const cleanAddr = address.replace(/\$/g, "");
-        return `[${cleanSheet}!${address}](office:excel:${encodeURIComponent(cleanSheet)}!${cleanAddr})`;
+        return `[${cleanSheet}!${address}](office:excel:${encodeHrefPart(cleanSheet)}!${cleanAddr})`;
       });
     }
     if (host === "word") {
-      return part.replace(WORD_CITE, (m, from, to) => `[¶${from}${to ? `–${to}` : ""}](office:word:¶${from})`);
+      return part.replace(WORD_CITE, (m, from, to) => `[¶${from}${to ? `–${to}` : ""}](office:word:¶${from}${to ? `–${to}` : ""})`);
     }
     if (host === "powerpoint" || host === "ppt") {
       // People count slides from 1; the anchor counts from 0.

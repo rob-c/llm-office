@@ -12,14 +12,15 @@ function excelTarget(selection) {
   const address = String(selection.address ?? "").trim();
   if (!address) return null;
   const sheet = String(selection.sheet ?? "").trim();
-  const anchor = sheet ? `${sheet}!${address}` : address;
+  const anchor = sheet && !address.includes("!") ? `${sheet}!${address}` : address;
   return { anchor, sheet, address };
 }
 
 function wordTarget(selection) {
   const text = String(selection.text ?? "").trim();
   if (!text) return null;
-  const paragraph = Number.isInteger(selection.paragraph) && selection.paragraph >= 0 ? selection.paragraph : null;
+  const rawIdx = selection.paragraph ?? selection.paragraphIndex;
+  const paragraph = Number.isInteger(rawIdx) && rawIdx >= 0 ? rawIdx : null;
   const anchor = paragraph !== null ? `¶${paragraph}` : "selection";
   return { anchor, paragraph, text };
 }
@@ -70,10 +71,11 @@ export function explainRequest({ host, selection } = {}) {
     const target = wordTarget(selection);
     if (!target) return null;
     const ref = target.paragraph !== null ? `[${target.anchor}]` : "the selected passage";
+    const cite = target.paragraph !== null ? `[${target.anchor}]` : "[¶0]";
     return {
       title: `Explain ${target.anchor}`,
       anchors: [target.anchor],
-      prompt: `Explain ${ref}: what is this passage saying, what commitments or definitions does it introduce, and how does it relate to the rest of the document? Cite exact paragraphs like [${target.anchor}].`,
+      prompt: `Explain ${ref}: what is this passage saying, what commitments or definitions does it introduce, and how does it relate to the rest of the document? Cite exact paragraphs like ${cite}.`,
     };
   }
 
@@ -115,7 +117,8 @@ export function explainChips({ host, selection, facts = {} } = {}) {
   const anchor = base.anchors[0];
 
   if (kind === "excel") {
-    const hasFormula = Boolean(selection.formula || facts?.selection?.formula);
+    const rawFormula = selection.formula ?? facts?.selection?.formula;
+    const hasFormula = typeof rawFormula === "string" && rawFormula.trim().startsWith("=");
     if (hasFormula) {
       return [
         {
@@ -155,6 +158,9 @@ export function explainChips({ host, selection, facts = {} } = {}) {
   }
 
   if (kind === "word") {
+    const hasPara = anchor.startsWith("¶");
+    const ref = hasPara ? `[${anchor}]` : "the selected passage";
+    const citeTail = hasPara ? ` Cite [${anchor}].` : " Cite exact paragraphs like [¶0].";
     return [
       {
         id: "explain-passage",
@@ -164,12 +170,12 @@ export function explainChips({ host, selection, facts = {} } = {}) {
       {
         id: "doc-context",
         label: "How it fits the document",
-        prompt: `Compare [${anchor}] against the rest of the document: does anything contradict or depend on it? Cite paragraphs.`,
+        prompt: `Compare ${ref} against the rest of the document: does anything contradict or depend on it? Cite paragraphs.`,
       },
       {
         id: "plain-english",
         label: "Plain-English summary",
-        prompt: `Summarise [${anchor}] in plain English and flag any ambiguous wording. Cite [${anchor}].`,
+        prompt: `Summarise ${ref} in plain English and flag any ambiguous wording.${citeTail}`,
       },
     ];
   }

@@ -9,7 +9,19 @@
 const TIMEOUT_MS = 12000;
 const MAX_READ_ROWS = 100;
 const MAX_READ_COLS = 30;
+const MAX_FORMAT_CELLS = 5000;
 const MAX_WORD_CHARS = 8000;
+
+/** Race an Office host `run()` promise against a timeout so modal/formula-edit states never hang a turn. */
+function withRunTimeout(promise) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("the document did not answer in time")), TIMEOUT_MS);
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
 
 /** Promise wrapper for Office's callback style, with a timeout so a stuck host cannot hang a turn. */
 function call(fn) {
@@ -70,14 +82,22 @@ export function normalizeMatrix(input) {
   return { matrix, rows: matrix.length, cols };
 }
 
-/** Coerce plain finite numeric strings (not formulas or leading-zero codes) to numbers. */
+/** Coerce plain finite numeric strings (not formulas, leading-zero codes, or 16+ digit IDs) to numbers. */
 function maybeNumber(cell) {
   const trimmed = cell.trim();
   if (!trimmed || trimmed.startsWith("=")) return cell;
   if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) {
-    const n = Number(trimmed);
-    if (Number.isFinite(n)) return n;
+    if (trimmed.replace(/[-.]/g, "").length > 15) return cell;
+    return Number(trimmed);
   }
+  return cell;
+}
+
+/** Escape decorative `=` strings (e.g. "=== Notes ===") so Excel `target.formulas` writes literal text. */
+function sanitizeFormulaCell(cell) {
+  if (typeof cell !== "string" || !cell.startsWith("=")) return cell;
+  const body = cell.slice(1).trim();
+  if (!body || body.startsWith("=")) return `'${cell}`;
   return cell;
 }
 
@@ -106,17 +126,17 @@ export function formatMatrixAsTsv(values) {
     .join("\n");
 }
 
-/** Split `"Sheet Name!A1:B10"` into `{ sheet, range }` when the caller embeds the sheet in `range`. */
+/** Split `"Sheet Name!A1:B10"` into `{ sheet, range }`, preferring `explicitSheet` if given. */
 export function splitSheetRange(rangeAddress, explicitSheet = "") {
   const rawRange = String(rangeAddress ?? "").trim();
   const sheet = String(explicitSheet ?? "").trim();
-  if (!rawRange || sheet || !rawRange.includes("!")) return { sheet, range: rawRange };
+  if (!rawRange || !rawRange.includes("!")) return { sheet, range: rawRange };
   const bang = rawRange.lastIndexOf("!");
   let parsedSheet = rawRange.slice(0, bang).trim();
   if (parsedSheet.startsWith("'") && parsedSheet.endsWith("'") && parsedSheet.length >= 2) {
     parsedSheet = parsedSheet.slice(1, -1).replaceAll("''", "'");
   }
-  return { sheet: parsedSheet, range: rawRange.slice(bang + 1).trim() };
+  return { sheet: sheet || parsedSheet, range: rawRange.slice(bang + 1).trim() };
 }
 
 function detectHostKind(office, hostInfo, globals) {
@@ -160,7 +180,10 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
   const kind = detectHostKind(office, options.hostInfo, { Excel: ExcelApi, Word: WordApi, PowerPoint: PowerPointApi });
   const hasExcel = kind === "excel" && typeof ExcelApi?.run === "function";
   const hasWord = kind === "word" && typeof WordApi?.run === "function";
-  const available = Boolean((document && Common) || hasExcel || hasWord);
+  const hasPowerPoint = kind === "powerpoint" && typeof PowerPointApi?.run === "function";
+  const available = Boolean((document && Common) || hasExcel || hasWord || hasPowerPoint);
+  const runExcel = (callback) => withRunTimeout(ExcelApi.run(callback));
+  const runWord = (callback) => withRunTimeout(WordApi.run(callback));
 
   async function readSelectionCommon() {
     if (!document || !Common) return { text: "", available: false };
@@ -178,7 +201,7 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
 
   async function excelGetWorkbookInfo() {
     if (!hasExcel) throw new Error("Excel host API is not available");
-    return ExcelApi.run(async (context) => {
+    return runExcel(async (context) => {
       const wb = context.workbook;
       const sheets = wb.worksheets;
       sheets.load("items/name,items/position,items/visibility");
@@ -186,8 +209,6 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
       active.load("name");
       const used = active.getUsedRangeOrNullObject(true);
       used.load("isNullObject,address,rowCount,columnCount");
-      const sel = wb.getSelectedRange();
-      sel.load("address,rowCount,columnCount");
       const tables = active.tables;
       tables.load("items/name");
       await context.sync();
@@ -199,13 +220,23 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
       });
       if (tableRanges.length) await context.sync();
 
+      let selection = null;
+      try {
+        const sel = wb.getSelectedRange();
+        sel.load("address,rowCount,columnCount");
+        await context.sync();
+        selection = { address: sel.address, rowCount: sel.rowCount, columnCount: sel.columnCount };
+      } catch {
+        selection = null;
+      }
+
       return {
         activeSheet: active.name,
         sheets: sheets.items.map((ws) => ({ name: ws.name, position: ws.position, visibility: ws.visibility })),
         usedRange: used.isNullObject
           ? null
           : { address: used.address, rowCount: used.rowCount, columnCount: used.columnCount },
-        selection: { address: sel.address, rowCount: sel.rowCount, columnCount: sel.columnCount },
+        selection,
         tables: tableRanges.map((entry) => ({ name: entry.name, address: entry.range.address })),
       };
     });
@@ -214,13 +245,30 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
   async function excelReadRange({ range = "", sheet = "", maxRows = MAX_READ_ROWS, maxCols = MAX_READ_COLS } = {}) {
     if (!hasExcel) throw new Error("Excel host API is not available");
     const parsed = splitSheetRange(range, sheet);
-    return ExcelApi.run(async (context) => {
+    return runExcel(async (context) => {
       const wb = context.workbook;
-      const ws = parsed.range ? worksheetFor(wb, parsed.sheet) : null;
-      const target = parsed.range ? ws.getRange(parsed.range) : wb.getSelectedRange();
-      target.load("address,rowCount,columnCount");
+      const target = parsed.range
+        ? worksheetFor(wb, parsed.sheet).getRange(parsed.range)
+        : parsed.sheet
+          ? worksheetFor(wb, parsed.sheet).getUsedRangeOrNullObject(true)
+          : wb.getSelectedRange();
+      target.load("isNullObject,address,rowCount,columnCount");
       target.worksheet.load("name");
       await context.sync();
+      if (target.isNullObject) {
+        return {
+          sheet: sheetNameOf(target, parsed.sheet),
+          address: "",
+          fullAddress: "",
+          rowCount: 0,
+          columnCount: 0,
+          returnedRows: 0,
+          returnedCols: 0,
+          truncated: false,
+          values: [],
+          formulas: [],
+        };
+      }
 
       const readRows = Math.max(1, Math.min(target.rowCount, maxRows));
       const readCols = Math.max(1, Math.min(target.columnCount, maxCols));
@@ -247,14 +295,15 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
   async function excelWriteRange({ range = "", values, sheet = "", autoFit = true } = {}) {
     if (!hasExcel) throw new Error("Excel host API is not available");
     const { matrix, rows, cols } = normalizeMatrix(values);
+    const safeMatrix = matrix.map((row) => row.map(sanitizeFormulaCell));
     const parsed = splitSheetRange(range, sheet);
-    return ExcelApi.run(async (context) => {
+    return runExcel(async (context) => {
       const wb = context.workbook;
       const anchor = parsed.range ? worksheetFor(wb, parsed.sheet).getRange(parsed.range) : wb.getSelectedRange();
       const target = anchor.getCell(0, 0).getResizedRange(rows - 1, cols - 1);
       // Writing via `formulas` accepts strings, numbers, booleans AND formula strings starting
       // with `=` in invariant English syntax regardless of the user's locale.
-      target.formulas = matrix;
+      target.formulas = safeMatrix;
       if (autoFit !== false && target.format?.autofitColumns) target.format.autofitColumns();
       target.load("address,values,formulas");
       target.worksheet.load("name");
@@ -291,7 +340,7 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
   } = {}) {
     if (!hasExcel) throw new Error("Excel host API is not available");
     const parsed = splitSheetRange(range, sheet);
-    return ExcelApi.run(async (context) => {
+    return runExcel(async (context) => {
       const wb = context.workbook;
       const target = parsed.range ? worksheetFor(wb, parsed.sheet).getRange(parsed.range) : wb.getSelectedRange();
       target.load("address,rowCount,columnCount");
@@ -308,12 +357,34 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
       if (typeof wrapText === "boolean") target.format.wrapText = wrapText;
 
       if (typeof numberFormat === "string" && numberFormat) {
-        target.numberFormat = Array.from({ length: target.rowCount }, () => Array(target.columnCount).fill(numberFormat));
+        let fmtTarget = target;
+        let fmtRows = target.rowCount;
+        let fmtCols = target.columnCount;
+        if (fmtRows * fmtCols > MAX_FORMAT_CELLS) {
+          if (typeof target.getIntersectionOrNullObject === "function" && typeof target.worksheet?.getUsedRangeOrNullObject === "function") {
+            const inter = target.getIntersectionOrNullObject(target.worksheet.getUsedRangeOrNullObject(true));
+            inter.load("isNullObject,rowCount,columnCount");
+            await context.sync();
+            if (!inter.isNullObject) {
+              fmtTarget = inter;
+              fmtRows = inter.rowCount;
+              fmtCols = inter.columnCount;
+            }
+          }
+          if (fmtRows * fmtCols > MAX_FORMAT_CELLS) {
+            fmtRows = Math.min(fmtRows, MAX_READ_ROWS);
+            fmtCols = Math.min(fmtCols, MAX_READ_COLS);
+            fmtTarget = fmtTarget.getCell(0, 0).getResizedRange(fmtRows - 1, fmtCols - 1);
+          }
+        }
+        fmtTarget.numberFormat = Array.from({ length: fmtRows }, () => Array(fmtCols).fill(numberFormat));
       }
 
       if (borders && target.format?.borders?.getItem) {
         const style = borders === "none" ? "None" : "Continuous";
         for (const edge of BORDER_EDGES) {
+          if (edge === "InsideHorizontal" && target.rowCount <= 1) continue;
+          if (edge === "InsideVertical" && target.columnCount <= 1) continue;
           const border = target.format.borders.getItem(edge);
           border.style = style;
           if (style !== "None") border.weight = "Thin";
@@ -334,7 +405,7 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
     if (!hasExcel) throw new Error("Excel host API is not available");
     if (!range || !String(range).trim()) throw new Error("range is required (e.g. A1:B22)");
     const parsed = splitSheetRange(range, sheet);
-    return ExcelApi.run(async (context) => {
+    return runExcel(async (context) => {
       const wb = context.workbook;
       const ws = worksheetFor(wb, parsed.sheet);
       const target = ws.getRange(parsed.range);
@@ -354,7 +425,7 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
     if (!hasExcel) throw new Error("Excel host API is not available");
     const parsed = splitSheetRange(range, sheet);
     const mode = ["Contents", "Formats", "All"].includes(applyTo) ? applyTo : "Contents";
-    return ExcelApi.run(async (context) => {
+    return runExcel(async (context) => {
       const wb = context.workbook;
       const target = parsed.range ? worksheetFor(wb, parsed.sheet).getRange(parsed.range) : wb.getSelectedRange();
       target.clear(mode);
@@ -367,7 +438,7 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
 
   async function excelManageSheet({ action, name = "", newName = "" } = {}) {
     if (!hasExcel) throw new Error("Excel host API is not available");
-    return ExcelApi.run(async (context) => {
+    return runExcel(async (context) => {
       const sheets = context.workbook.worksheets;
       if (action === "add") {
         const ws = sheets.add(name ? String(name).trim() : undefined);
@@ -407,21 +478,29 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
 
   async function wordReadDocument() {
     if (!hasWord) throw new Error("Word host API is not available");
-    return WordApi.run(async (context) => {
+    return runWord(async (context) => {
       const body = context.document.body;
       body.load("text");
       const paragraphs = body.paragraphs;
-      paragraphs.load("items");
-      const tables = body.tables;
-      tables.load("items");
+      paragraphs.load("items/isNullObject");
       await context.sync();
+      let tableCount = 0;
+      try {
+        const tables = body.tables;
+        const countResult = typeof tables.getCount === "function" ? tables.getCount() : null;
+        if (!countResult) tables.load("items/isNullObject");
+        await context.sync();
+        tableCount = countResult ? countResult.value : tables.items.length;
+      } catch {
+        tableCount = 0;
+      }
       const raw = String(body.text ?? "");
       const truncated = raw.length > MAX_WORD_CHARS;
       return {
         text: truncated ? `${raw.slice(0, MAX_WORD_CHARS)}\n…(truncated)` : raw,
         truncated,
         paragraphCount: paragraphs.items.length,
-        tableCount: tables.items.length,
+        tableCount,
       };
     });
   }
@@ -430,14 +509,16 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
     if (!hasWord) throw new Error("Word host API is not available");
     const { matrix, rows: rowCount, cols: colCount } = normalizeMatrix(rows);
     const strMatrix = matrix.map((row) => row.map((cell) => String(cell)));
-    return WordApi.run(async (context) => {
-      if (location === "Start" || location === "End") {
-        context.document.body.insertTable(rowCount, colCount, location, strMatrix);
+    const lower = String(location ?? "Selection").trim().toLowerCase();
+    const normalized = lower === "start" ? "Start" : lower === "end" ? "End" : "Selection";
+    return runWord(async (context) => {
+      if (normalized === "Start" || normalized === "End") {
+        context.document.body.insertTable(rowCount, colCount, normalized, strMatrix);
       } else {
-        context.document.getSelection().insertTable(rowCount, colCount, "Replace", strMatrix);
+        context.document.getSelection().insertTable(rowCount, colCount, "After", strMatrix);
       }
       await context.sync();
-      return { ok: true, rows: rowCount, cols: colCount, location };
+      return { ok: true, rows: rowCount, cols: colCount, location: normalized };
     });
   }
 
@@ -459,6 +540,15 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
           truncated: range.truncated,
         };
       }
+      if (hasWord) {
+        const text = await runWord(async (context) => {
+          const sel = context.document.getSelection();
+          sel.load("text");
+          await context.sync();
+          return String(sel.text ?? "");
+        });
+        return { text, available: true };
+      }
       return readSelectionCommon();
     },
 
@@ -467,6 +557,13 @@ export function createOfficeHost(office = globalThis.Office, options = {}) {
       if (hasExcel) {
         const parsed = parseTextForExcel(text);
         return excelWriteRange({ values: parsed.matrix });
+      }
+      if (hasWord) {
+        await runWord(async (context) => {
+          context.document.getSelection().insertText(String(text), "Replace");
+          await context.sync();
+        });
+        return { ok: true };
       }
       return insertTextCommon(text);
     },

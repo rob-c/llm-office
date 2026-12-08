@@ -20,17 +20,23 @@ function statusOf(error) {
  * `reasoning_content` is vLLM/Qwen-shaped chain-of-thought and is reported separately,
  * so the pane can show it in a quieter style rather than in the answer.
  */
-export function classifyChunk(chunk) {
-  if (chunk?.error) {
-    const message = typeof chunk.error === "string" ? chunk.error : chunk.error?.message || "upstream error";
-    const status = statusOf(chunk.error);
+export function classifyChunk(chunk, callState = null) {
+  if (chunk?.error || chunk?.type === "error") {
+    const errObj = chunk.error ?? chunk;
+    const message = typeof errObj === "string" ? errObj : errObj?.message || "upstream error";
+    const status = statusOf(errObj) ?? statusOf(chunk);
     return [{ type: "error", message, ...(status ? { status } : {}) }];
   }
   const choice = chunk?.choices?.[0];
   if (!choice) return [];
   const delta = choice.delta || choice.message || {};
   const events = [];
-  const reasoning = typeof delta.reasoning_content === "string" ? delta.reasoning_content : typeof delta.reasoning === "string" ? delta.reasoning : "";
+  const reasoning =
+    typeof delta.reasoning_content === "string" && delta.reasoning_content
+      ? delta.reasoning_content
+      : typeof delta.reasoning === "string"
+        ? delta.reasoning
+        : "";
   if (reasoning) {
     events.push({ type: "thinking", text: reasoning });
   }
@@ -38,12 +44,29 @@ export function classifyChunk(chunk) {
   const toolCalls = delta.tool_calls || [];
   for (let i = 0; i < toolCalls.length; i += 1) {
     const call = toolCalls[i];
+    let index;
+    if (typeof call.index === "number") {
+      index = call.index;
+      if (callState) callState.nextIndex = Math.max(callState.nextIndex, index);
+    } else if (callState) {
+      if (call.id && call.id !== callState.lastId) {
+        callState.nextIndex += 1;
+        callState.lastId = call.id;
+      } else if (callState.nextIndex < 0) {
+        callState.nextIndex = 0;
+      }
+      index = callState.nextIndex + (call.id ? 0 : i);
+    } else {
+      index = i;
+    }
+    const rawArgs = call.function?.arguments;
+    const args = typeof rawArgs === "string" ? rawArgs : rawArgs && typeof rawArgs === "object" ? JSON.stringify(rawArgs) : "";
     events.push({
       type: "tool_call_delta",
-      index: call.index ?? i,
+      index,
       id: call.id,
       name: call.function?.name,
-      args: call.function?.arguments ?? "",
+      args,
     });
   }
   if (choice.finish_reason) events.push({ type: "finish", reason: choice.finish_reason });
@@ -135,15 +158,20 @@ export async function* streamEvents(response) {
     thinkCarry = "";
     yield { type: inThink ? "thinking" : "text", text: tail };
   }
+  const callState = { nextIndex: -1, lastId: null };
   function* emitChunk(chunk) {
-    for (const ev of classifyChunk(chunk)) {
+    for (const ev of classifyChunk(chunk, callState)) {
       if (ev.type === "text") yield* splitThink(ev.text);
-      else yield ev;
+      else {
+        if (ev.type === "finish" || ev.type === "tool_call_delta") yield* flushThink();
+        yield ev;
+      }
     }
   }
   function* parseFrame(frame) {
-    const data = frame
-      .split(/\r?\n/)
+    const lines = frame.split(/\r?\n/);
+    const eventType = lines.find((line) => line.startsWith("event:"))?.slice(6).trim() || "";
+    const data = lines
       .filter((line) => line.startsWith("data:"))
       .map((line) => line.slice(5).trimStart())
       .join("\n");
@@ -153,7 +181,13 @@ export async function* streamEvents(response) {
     try {
       chunk = JSON.parse(data);
     } catch {
+      if (eventType === "error") {
+        yield { type: "error", message: data.trim() || "upstream error" };
+      }
       return false;
+    }
+    if (eventType === "error" && !chunk?.error && chunk?.type !== "error") {
+      chunk = typeof chunk === "object" && chunk ? { ...chunk, type: "error" } : { type: "error", message: String(chunk) };
     }
     yield* emitChunk(chunk);
     return false;
@@ -162,7 +196,8 @@ export async function* streamEvents(response) {
   if (!type.includes("text/event-stream") || !response.body) {
     // A buffered JSON answer, or multi-frame SSE sent without an event-stream header.
     const text = await response.text();
-    if (text.trimStart().startsWith("data:")) {
+    const trimmed = text.trimStart();
+    if (trimmed.startsWith("data:") || trimmed.startsWith("event:") || trimmed.startsWith(":")) {
       for (const frame of text.split(/\r?\n\r?\n/)) {
         const ended = yield* parseFrame(frame);
         if (ended) break;
@@ -185,26 +220,39 @@ export async function* streamEvents(response) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) {
-      buffer += decoder.decode();
-      if (buffer.trim()) yield* parseFrame(buffer);
-      yield* flushThink();
-      break;
-    }
-    buffer += decoder.decode(value, { stream: true });
-    // Frames end at a blank line; \r\n tolerated. The tail is a partial frame and stays
-    // in the buffer until the next read completes it.
-    const frames = buffer.split(/\r?\n\r?\n/);
-    // split() always yields at least one element, so the tail is always a string.
-    buffer = frames.pop();
-    for (const frame of frames) {
-      const ended = yield* parseFrame(frame);
-      if (ended) {
+  let finished = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        finished = true;
+        buffer += decoder.decode();
+        if (buffer.trim()) yield* parseFrame(buffer);
         yield* flushThink();
-        return;
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      // Frames end at a blank line; \r\n tolerated. The tail is a partial frame and stays
+      // in the buffer until the next read completes it.
+      const frames = buffer.split(/\r?\n\r?\n/);
+      // split() always yields at least one element, so the tail is always a string.
+      buffer = frames.pop();
+      for (const frame of frames) {
+        const ended = yield* parseFrame(frame);
+        if (ended) {
+          yield* flushThink();
+          return;
+        }
       }
     }
+  } finally {
+    if (!finished) {
+      try {
+        await reader.cancel?.();
+      } catch {
+        /* ignore cancel errors on already-closed streams */
+      }
+    }
+    reader.releaseLock?.();
   }
 }

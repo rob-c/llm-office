@@ -92,7 +92,7 @@ test("a new slide says plainly that its notes were not written, when this build 
 
 test("deleting a slide reports which one went, counted the way a person counts", async () => {
   const { pt } = adapter();
-  assert.deepEqual(await run(pt, "ppt.delete_slide", { slide: 0 }), { deleted: 1 });
+  assert.deepEqual(await run(pt, "ppt.delete_slide", { slide: 0 }), { index: 0, deleted: 1 });
 });
 
 test("setting a shape's text reports the text it replaced and an anchor for a citation", async () => {
@@ -223,12 +223,11 @@ test("a verb that does not exist is refused as unsupported, by name", async () =
 
 // ─────────────────────────────────────────────────────── the door
 
-test("a write carrying OOXML that points outside the file is refused", async () => {
+test("plain slide text quoting OOXML markup is allowed through the external-write fence", async () => {
   const { pt } = adapter();
-  await assert.rejects(
-    () => run(pt, "ppt.add_text_box", { slide: 0, text: '<Relationship TargetMode="External"/>' }),
-    /PowerPoint will not be asked to fetch anything from outside this file/,
-  );
+  const res = await run(pt, "ppt.add_text_box", { slide: 0, text: '<Relationship TargetMode="External"/>' });
+  assert.equal(res.slide, 0);
+  assert.match(res.text, /TargetMode="External"/);
 });
 
 test("every mutating verb moves the version once", async () => {

@@ -45,17 +45,21 @@ export const clip = (s, n = 60) => {
 export const grid = (values) => {
   if (!Array.isArray(values)) return "1 cell";
   const rows = values.length;
-  const cols = Math.max(...values.map((r) => (Array.isArray(r) ? r.length : 1)));
+  let cols = 0;
+  for (const r of values) {
+    const len = Array.isArray(r) ? r.length : 1;
+    if (len > cols) cols = len;
+  }
   return `${rows}×${cols}`;
 };
 
 /**
  * Strict boolean argument parser: real booleans, common stringified booleans ("true"/"false",
- * "yes"/"no", "1"/"0"), and 1/0 are accepted; undefined/null/"" mean "not provided"; anything
+ * "yes"/"no", "1"/"0"), and 1/0 are accepted; undefined/null/""/whitespace mean "not provided"; anything
  * else is refused instead of silently turning on via truthiness (`Boolean("false") === true`).
  */
 export function asBoolean(value, name = "value") {
-  if (value === undefined || value === null || value === "") return undefined;
+  if (value === undefined || value === null || (typeof value === "string" && !value.trim())) return undefined;
   if (typeof value === "boolean") return value;
   if (typeof value === "string") {
     const t = value.trim().toLowerCase();
@@ -189,12 +193,12 @@ export function verbsFor(host) {
  *   · `allowExecuteJs` — the escape hatch is never offered to the model unless
  *     the user turned it on.
  */
-export function toolDefinitions({ supported = [], allowExecuteJs = false } = {}) {
+export function toolDefinitions({ supported = null, allowExecuteJs = false } = {}) {
   return verbNames().filter((n) => {
     const v = VERBS[n];
     if (v.gated && !allowExecuteJs) return false;
     if (v.host === "meta") return true;
-    return supported.length === 0 || supported.includes(n);
+    return supported == null || supported.includes(n);
   }).map((n) => {
     const v = VERBS[n];
     // Anything that changes the document is asked to say why (docs/11 §1): the sentence
@@ -223,6 +227,7 @@ const WHY = {
 /** MCP annotations — see docs/03 §3.2. Wrong annotations hide tools in some clients. */
 export function annotations(verb) {
   const v = VERBS[verb];
+  if (!v) return null;
   const read = v.risk === RISK.READ;
   return {
     readOnlyHint: read,

@@ -5,7 +5,7 @@
 // and hands the two sides here.
 
 const blank = (v) => v === null || v === undefined || v === "";
-const same = (a, b) => (blank(a) && blank(b)) || String(a) === String(b);
+const same = (a, b) => (blank(a) && blank(b)) || (typeof a === typeof b && String(a) === String(b));
 const isFormula = (v) => typeof v === "string" && v.startsWith("=");
 
 /**
@@ -74,24 +74,23 @@ export function gridWarning(diff) {
  *          "same" + "ins" texts gives `after`, "same" + "del" gives `before`
  */
 export function wordDiff(before, after, { maxWords = 500 } = {}) {
-  const a = tokens(before);
-  const b = tokens(after);
-  if (!a.length && !b.length) return [];
-  // Too long to compare word by word in a pane: say what was replaced, whole.
-  if (a.length > maxWords || b.length > maxWords) {
-    return [
-      ...(a.length ? [{ op: "del", text: a.join("") }] : []),
-      ...(b.length ? [{ op: "ins", text: b.join("") }] : []),
-    ];
-  }
+  const rawBefore = String(before ?? "");
+  const rawAfter = String(after ?? "");
+  if (rawBefore === rawAfter) return rawBefore ? [{ op: "same", text: rawBefore }] : [];
+  const a = tokens(rawBefore);
+  const b = tokens(rawAfter);
 
-  // Longest common subsequence, by table.
-  const width = b.length + 1;
-  const table = new Uint16Array((a.length + 1) * width);
-  for (let i = a.length - 1; i >= 0; i--) {
-    for (let j = b.length - 1; j >= 0; j--) {
-      table[i * width + j] = a[i] === b[j] ? table[(i + 1) * width + j + 1] + 1 : Math.max(table[(i + 1) * width + j], table[i * width + j + 1]);
-    }
+  // Trim identical leading/trailing tokens before applying maxWords so small edits
+  // inside long paragraphs still produce a precise word-level diff.
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) prefix += 1;
+  let suffix = 0;
+  while (
+    suffix < a.length - prefix &&
+    suffix < b.length - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix += 1;
   }
 
   const out = [];
@@ -100,25 +99,50 @@ export function wordDiff(before, after, { maxWords = 500 } = {}) {
     if (last && last.op === op) last.text += text;
     else out.push({ op, text });
   };
-  let i = 0;
-  let j = 0;
-  while (i < a.length && j < b.length) {
-    if (a[i] === b[j]) {
-      push("same", a[i]);
-      i += 1;
-      j += 1;
-    } else if (table[(i + 1) * width + j] >= table[i * width + j + 1]) {
-      push("del", a[i++]);
-    } else {
-      push("ins", b[j++]);
+
+  if (prefix) push("same", a.slice(0, prefix).join(""));
+  const midA = a.slice(prefix, a.length - suffix);
+  const midB = b.slice(prefix, b.length - suffix);
+
+  // Too long to compare word by word in a pane: say what was replaced, whole.
+  if (midA.length > maxWords || midB.length > maxWords) {
+    if (midA.length) push("del", midA.join(""));
+    if (midB.length) push("ins", midB.join(""));
+  } else {
+    // Longest common subsequence, by table.
+    const width = midB.length + 1;
+    const table = new Uint16Array((midA.length + 1) * width);
+    for (let i = midA.length - 1; i >= 0; i--) {
+      for (let j = midB.length - 1; j >= 0; j--) {
+        table[i * width + j] =
+          midA[i] === midB[j]
+            ? table[(i + 1) * width + j + 1] + 1
+            : Math.max(table[(i + 1) * width + j], table[i * width + j + 1]);
+      }
     }
+
+    let i = 0;
+    let j = 0;
+    while (i < midA.length && j < midB.length) {
+      if (midA[i] === midB[j]) {
+        push("same", midA[i]);
+        i += 1;
+        j += 1;
+      } else if (table[(i + 1) * width + j] >= table[i * width + j + 1]) {
+        push("del", midA[i++]);
+      } else {
+        push("ins", midB[j++]);
+      }
+    }
+    while (i < midA.length) push("del", midA[i++]);
+    while (j < midB.length) push("ins", midB[j++]);
   }
-  while (i < a.length) push("del", a[i++]);
-  while (j < b.length) push("ins", b[j++]);
+
+  if (suffix) push("same", a.slice(a.length - suffix).join(""));
   return out;
 }
 
 /** Words and the spaces between them, so the pieces join back into the original text. */
 function tokens(text) {
-  return String(text ?? "").match(/\s+|[^\s]+/g) ?? [];
+  return text.match(/\s+|[^\s]+/g) ?? [];
 }

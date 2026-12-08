@@ -19,7 +19,7 @@ export const YOLO_WARN_MS = 60 * 1000;
  * and ends yolo itself, with endedBecause() for the wording.
  */
 export function armYolo({ now = Date.now(), ttlMs = YOLO_TTL_MS } = {}) {
-  return { expiresAt: now + ttlMs, documentVersion: null };
+  return { expiresAt: now + ttlMs, documentVersion: null, ttlMs };
 }
 
 /** The notice for a yolo that was ended from outside the clock. */
@@ -36,16 +36,18 @@ export function yoloState({ armed = null, now = Date.now(), documentVersion = nu
   if (armed.documentVersion != null && documentVersion != null && armed.documentVersion !== documentVersion) {
     return { active: false, expired: true, remainingMs: 0, warn: false, reason: "the document changed" };
   }
+  const effectiveTtl = armed.ttlMs ?? ttlMs;
   const remainingMs = Math.max(0, armed.expiresAt - now);
   if (remainingMs === 0) {
-    return { active: false, expired: true, remainingMs: 0, warn: false, reason: `no activity for ${Math.round(ttlMs / 60000)} minutes` };
+    return { active: false, expired: true, remainingMs: 0, warn: false, reason: `no activity for ${Math.round(effectiveTtl / 60000)} minutes` };
   }
   return { active: true, expired: false, remainingMs, warn: remainingMs <= YOLO_WARN_MS, reason: "armed" };
 }
 
 /** "27:14" for the mode pill. */
 export function formatRemaining(ms) {
-  const total = Math.max(0, Math.ceil(ms / 1000));
+  const safeMs = Number.isFinite(ms) ? ms : 0;
+  const total = Math.max(0, Math.ceil(safeMs / 1000));
   const m = Math.floor(total / 60);
   const s = total % 60;
   return `${m}:${String(s).padStart(2, "0")}`;
@@ -55,7 +57,7 @@ export function formatRemaining(ms) {
  * What to do on a tick. Returning the *reason* is what lets the pane say why yolo
  * turned itself off — a silent downgrade looks like a bug.
  */
-export function tickYolo({ armed, now = Date.now(), documentVersion = null }) {
+export function tickYolo({ armed, now = Date.now(), documentVersion = null } = {}) {
   const state = yoloState({ armed, now, documentVersion });
   if (state.expired) {
     return { mode: "review", drop: true, notice: `Auto mode ended (${state.reason}) — back to review mode.`, remainingMs: 0 };

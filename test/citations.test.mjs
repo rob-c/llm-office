@@ -218,7 +218,7 @@ test("an Excel citation strips dollars but keeps the address as written", () => 
 
 test("a Word citation links on its host and spans a range", () => {
   assert.equal(linkifyCitations("[¶14]", { host: "word" }), "[¶14](office:word:¶14)");
-  assert.equal(linkifyCitations("[¶4–¶9]", { host: "word" }), "[¶4–9](office:word:¶4)");
+  assert.equal(linkifyCitations("[¶4–¶9]", { host: "word" }), "[¶4–9](office:word:¶4–9)");
 });
 
 test("a slide citation counts from one for the reader and from zero for the tools", () => {

@@ -119,8 +119,8 @@ test("a Word change inside the document is valid", () => {
 
 test("paragraphs added earlier in the review count towards the document's length", () => {
   const changes = [
-    change("a", "word.insert_paragraph", { text: "one" }),
-    change("b", "word.insert_paragraph", { text: "two" }),
+    change("a", "word.insert_text", { text: "one" }),
+    change("b", "word.insert_text", { text: "two" }),
     change("c", "word.replace_paragraph", { index: 21 }),
   ];
   // 20 paragraphs plus the two inserted ones puts ¶21 inside the document.

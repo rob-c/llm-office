@@ -86,7 +86,16 @@ function normaliseCustomSkill(raw) {
   const prompt = String(raw.prompt ?? "").trim().slice(0, 2000);
   if (!slug || !prompt) return null;
   const hosts = Array.isArray(raw.hosts)
-    ? [...new Set(raw.hosts.map((h) => String(h).toLowerCase()).filter((h) => SKILL_HOSTS.has(h)))]
+    ? [
+        ...new Set(
+          raw.hosts
+            .map((h) => {
+              const lower = String(h).toLowerCase();
+              return lower === "ppt" ? "powerpoint" : lower;
+            })
+            .filter((h) => SKILL_HOSTS.has(h)),
+        ),
+      ]
     : [];
   const title = String(raw.title ?? "").trim().slice(0, 60) || slug.replace(/-/g, " ");
   const id = String(raw.id ?? "").trim() || `sk_${Math.abs(hashText(`${slug}|${hosts.join(",")}`)).toString(36)}`;
@@ -111,15 +120,18 @@ function hashText(text) {
  * accepted and both mean the same thing, so the mistake costs nothing.
  */
 export function normaliseBaseUrl(raw) {
-  let value = String(raw ?? "").trim().replace(/\/+$/, "");
-  if (!value) return "";
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return "";
+  const qIdx = trimmed.indexOf("?");
+  const query = qIdx === -1 ? "" : trimmed.slice(qIdx);
+  let value = (qIdx === -1 ? trimmed : trimmed.slice(0, qIdx)).replace(/\/+$/, "");
   for (const tail of ["/chat/completions", "/completions", "/models"]) {
     if (value.toLowerCase().endsWith(tail)) {
       value = value.slice(0, -tail.length);
       break;
     }
   }
-  return value.replace(/\/+$/, "");
+  return `${value.replace(/\/+$/, "")}${query}`;
 }
 
 const LABEL_THRESHOLDS = ["public", "general", "internal", "confidential", "highly confidential"];
@@ -251,16 +263,16 @@ export function loadSettings(storage = globalThis.localStorage) {
   try {
     raw = storage?.getItem?.(STORAGE_KEY) ?? null;
   } catch {
-    return { ...DEFAULTS };
+    return normalise({});
   }
-  if (!raw) return { ...DEFAULTS };
+  if (!raw) return normalise({});
   try {
     const parsed = JSON.parse(raw);
     return normalise(parsed);
   } catch {
     // A half-written or hand-edited blob is not a reason to fail to start; it is a
     // reason to show an empty settings screen.
-    return { ...DEFAULTS };
+    return normalise({});
   }
 }
 
@@ -322,10 +334,13 @@ export function requestHeaders(settings, extra = {}) {
   return { "content-type": "application/json", ...authHeaders(settings), ...extra };
 }
 
-/** `<base>/<path>`, with the base already normalised. */
+/** `<base>/<path>`, with the base already normalised and any query string preserved. */
 export function endpoint(settings, path) {
   const base = normaliseBaseUrl(typeof settings === "string" ? settings : settings?.baseUrl);
-  return `${base}/${String(path).replace(/^\/+/, "")}`;
+  const cleanPath = String(path).replace(/^\/+/, "");
+  const qIdx = base.indexOf("?");
+  if (qIdx === -1) return `${base}/${cleanPath}`;
+  return `${base.slice(0, qIdx)}/${cleanPath}${base.slice(qIdx)}`;
 }
 
 /** A settings object with every secret replaced, for anywhere a settings object is shown. */
@@ -421,6 +436,7 @@ const KNOWN_IMPORT_KEYS = [
   "toolsEnabled",
   "allowWrites",
   "followConventions",
+  "visionMode",
   "onboardedAt",
   "labelPolicy",
   "profiles",

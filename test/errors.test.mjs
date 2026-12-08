@@ -46,10 +46,14 @@ test("a HostError passes through as itself", () => {
   assert.equal(asHostError(original), original);
 });
 
-test("a plain Error becomes a host API error with its message", () => {
-  const err = asHostError(new Error("the file is read-only"));
-  assert.equal(err.code, CODES.API);
-  assert.equal(err.message, "the file is read-only");
+test("a plain Error becomes a host API error with its message, while read-only errors map to READ_ONLY", () => {
+  const plain = asHostError(new Error("unexpected host failure"));
+  assert.equal(plain.code, CODES.API);
+  assert.equal(plain.message, "unexpected host failure");
+
+  const ro = asHostError(new Error("the file is read-only"));
+  assert.equal(ro.code, CODES.READ_ONLY);
+  assert.equal(ro.message, "the file is read-only");
 });
 
 test("a busy host is marked retryable, because the repair is to ask again", () => {

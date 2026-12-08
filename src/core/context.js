@@ -18,9 +18,16 @@ export const IMAGE_TOKEN_COST = 1200;
 export const TOOL_MARKER = "[earlier tool result trimmed to fit the context]";
 export const CAPTURE_MARKER = "[earlier document capture trimmed to fit the context]";
 
-// Count text words plus a conservative per-image token cost (never raw base64 length).
+const isCaptureOrMarker = (m) => isCapture(m) || m?.content === CAPTURE_MARKER;
+
+const toolCallTokens = (m) =>
+  Array.isArray(m?.tool_calls)
+    ? m.tool_calls.reduce((n, tc) => n + estimateTokens(`${tc?.function?.name ?? ""} ${tc?.function?.arguments ?? ""}`), 0)
+    : 0;
+
+// Count text words, tool_calls payload, plus a conservative per-image token cost (never raw base64 length).
 const tokensOf = (messages) =>
-  messages.reduce((sum, m) => sum + estimateTokens(textOf(m.content)) + imagesOf(m.content).length * IMAGE_TOKEN_COST, 0);
+  messages.reduce((sum, m) => sum + estimateTokens(textOf(m.content)) + toolCallTokens(m) + imagesOf(m.content).length * IMAGE_TOKEN_COST, 0);
 
 /**
  * @param {{messages: Array, contextTokens: number, ratio?: number, keepToolResults?: number, summarise?: boolean}} opts
@@ -64,19 +71,20 @@ export function trimForContext({ messages = [], contextTokens = 32_768, ratio = 
   }
 
   // 2. Still too big: summarise the head of the conversation into one system line,
-  //    keeping the system prompt and the last exchange intact.
+  //    keeping the system prompt (when present) and the last exchange intact.
   const keepFrom = lastExchangeStart(out);
-  const head = out.slice(1, keepFrom);
+  const startIdx = out[0]?.role === "system" ? 1 : 0;
+  const head = out.slice(startIdx, keepFrom);
   if (head.length) {
     const bullets = head
-      .filter((m) => m.role === "user" && !isCapture(m))
+      .filter((m) => m.role === "user" && !isCaptureOrMarker(m))
       .map((m) => `- ${textOf(m.content).replace(/\s+/g, " ").slice(0, 80)}`)
       .slice(0, 6);
     const summary = {
       role: "system",
       content: `Earlier in this session:${bullets.length ? `\n${bullets.join("\n")}` : " (no user turns)"}`,
     };
-    const system = out[0]?.role === "system" ? [out[0]] : [];
+    const system = startIdx ? [out[0]] : [];
     const rest = out.slice(keepFrom);
     return result([...system, summary, ...rest], before, { trimmedToolResults, trimmedCaptures, summarised: head.length });
   }
@@ -84,10 +92,10 @@ export function trimForContext({ messages = [], contextTokens = 32_768, ratio = 
   return result(out, before, { trimmedToolResults, trimmedCaptures, summarised: 0 });
 }
 
-/** Index of the last user message — everything before it is "the head". */
+/** Index of the last real user message (skipping capture messages/markers) — everything before it is "the head". */
 function lastExchangeStart(messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "user") return i;
+    if (messages[i].role === "user" && !isCaptureOrMarker(messages[i])) return i;
   }
   return messages.length;
 }

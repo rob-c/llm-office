@@ -21,12 +21,14 @@ export const CHAT_PATH = "chat/completions";
 
 /** An error with something the pane can act on, rather than a stack trace. */
 export class LlmError extends Error {
-  constructor(message, { status = 0, code = null, detail = "" } = {}) {
+  constructor(message, { status = 0, code = null, detail = "", retryAfterMs = null, retried = false } = {}) {
     super(message);
     this.name = "LlmError";
     this.status = status;
     this.code = code;
     this.detail = detail;
+    this.retryAfterMs = retryAfterMs;
+    this.retried = retried;
   }
 }
 
@@ -91,15 +93,25 @@ export function modelsFrom(body) {
 }
 
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504]);
+const QUOTA_ERROR = /insufficient.?quota|quota.?exceeded|exceeded your current quota|billing|out of credits|credit balance|payment required/i;
+
+/** Parse a Retry-After header (seconds or HTTP-date) into non-negative milliseconds, or null. */
+export function parseRetryAfterMs(retryAfter) {
+  if (retryAfter == null) return null;
+  if (typeof retryAfter === "number") return Number.isFinite(retryAfter) ? Math.max(0, retryAfter * 1000) : null;
+  const trimmed = String(retryAfter).trim();
+  if (!trimmed) return null;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const at = Date.parse(trimmed);
+  return Number.isNaN(at) ? null : Math.max(0, at - Date.now());
+}
 
 /** How long to wait before attempt n+1: `Retry-After` when given, capped, plus jitter. */
 export function retryDelay(attempt, retryAfter = null, { baseMs = 500, maxMs = 8000 } = {}) {
   const jitter = Math.floor(Math.random() * 150);
-  if (retryAfter) {
-    const seconds = Number(retryAfter);
-    const at = Number.isNaN(seconds) ? Date.parse(retryAfter) : Date.now() + seconds * 1000;
-    if (!Number.isNaN(at)) return Math.min(Math.max(at - Date.now(), 0), maxMs) + jitter;
-  }
+  const parsed = parseRetryAfterMs(retryAfter);
+  if (parsed !== null) return Math.min(parsed, maxMs) + jitter;
   return Math.min(baseMs * 2 ** (attempt - 1), maxMs) + jitter;
 }
 
@@ -158,34 +170,43 @@ export function createLlmClient({
   const call = (url, init) => (guard ? guard.fetch(url, init) : fetchImpl(url, init));
 
   /** GET {base}/models. One attempt, thirty seconds, credential attached. */
-  async function listModels({ signal = null } = {}) {
+  async function listModels({ signal = null, timeoutMs: listTimeoutMs = 30_000 } = {}) {
     const s = cfg();
     const base = assertOrigin(s);
-    let res;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(new DOMException("The operation timed out.", "TimeoutError")), listTimeoutMs);
+    const combined = signal ? AbortSignal.any([ctrl.signal, signal]) : ctrl.signal;
     try {
-      res = await call(endpoint(s, MODELS_PATH), {
-        method: "GET",
-        headers: requestHeaders(s),
-        signal: signal ?? AbortSignal.timeout(30_000),
-        redirect: "error",
-      });
-    } catch (error) {
-      throw asUnreachable(error, base);
+      let res;
+      try {
+        res = await call(endpoint(s, MODELS_PATH), {
+          method: "GET",
+          headers: requestHeaders(s),
+          signal: combined,
+          redirect: "error",
+        });
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        throw asUnreachable(error, base);
+      }
+      if (!res.ok) {
+        throw new LlmError(`The server answered ${res.status} when asked for its models.`, {
+          status: res.status,
+          code: codeForStatus(res.status),
+          detail: await readErrorBody(res),
+          retryAfterMs: parseRetryAfterMs(res.headers?.get?.("retry-after")),
+        });
+      }
+      let body = null;
+      try {
+        body = await res.json();
+      } catch {
+        throw new LlmError("The model list was not JSON.", { status: res.status, code: "BAD_RESPONSE" });
+      }
+      return modelsFrom(body);
+    } finally {
+      clearTimeout(timer);
     }
-    if (!res.ok) {
-      throw new LlmError(`The server answered ${res.status} when asked for its models.`, {
-        status: res.status,
-        code: codeForStatus(res.status),
-        detail: await readErrorBody(res),
-      });
-    }
-    let body = null;
-    try {
-      body = await res.json();
-    } catch {
-      throw new LlmError("The model list was not JSON.", { status: res.status, code: "BAD_RESPONSE" });
-    }
-    return modelsFrom(body);
   }
 
   /**
@@ -201,33 +222,49 @@ export function createLlmClient({
     let last = null;
 
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
-      // Timeout covers connecting and receiving response headers; once the stream begins,
-      // clear it so long actively-streaming replies are not cut off mid-sentence.
+      // Timeout covers connecting, response headers, and error body reads; once an OK stream
+      // begins, clear it so long actively-streaming replies are not cut off mid-sentence.
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(new DOMException("The operation timed out.", "TimeoutError")), timeoutMs);
       const combined = signal ? AbortSignal.any([ctrl.signal, signal]) : ctrl.signal;
       let res;
+      let detail = "";
       try {
-        res = await call(url, {
-          method: "POST",
-          headers: requestHeaders(s),
-          body: JSON.stringify(payload),
-          signal: combined,
-          redirect: "error",
-        });
-      } catch (error) {
+        try {
+          res = await call(url, {
+            method: "POST",
+            headers: requestHeaders(s),
+            body: JSON.stringify(payload),
+            signal: combined,
+            redirect: "error",
+          });
+        } catch (error) {
+          if (signal?.aborted) throw error; // the person pressed Stop: never retry that
+          last = asUnreachable(error, base);
+          last.retried = attempt > 1;
+          res = null;
+        }
+        if (res?.ok) return res;
+        if (res) detail = await readErrorBody(res);
+      } finally {
         clearTimeout(timer);
-        if (signal?.aborted) throw error; // the person pressed Stop: never retry that
-        last = asUnreachable(error, base);
+      }
+      if (!res) {
         if (attempt < attempts) await sleep(retryDelay(attempt), signal);
         continue;
       }
-      clearTimeout(timer);
-      if (res.ok) return res;
-      const detail = await readErrorBody(res);
-      last = new LlmError(`The server answered ${res.status}.`, { status: res.status, code: codeForStatus(res.status), detail });
-      if (!RETRYABLE.has(res.status)) throw last;
-      if (attempt < attempts) await sleep(retryDelay(attempt, res.headers.get("retry-after")), signal);
+      const retryHeader = res.headers?.get?.("retry-after") ?? null;
+      const retryAfterMs = parseRetryAfterMs(retryHeader);
+      last = new LlmError(`The server answered ${res.status}.`, {
+        status: res.status,
+        code: codeForStatus(res.status),
+        detail,
+        retryAfterMs,
+        retried: attempt > 1,
+      });
+      const retryable = RETRYABLE.has(res.status) && !(res.status === 429 && QUOTA_ERROR.test(detail));
+      if (!retryable) throw last;
+      if (attempt < attempts) await sleep(retryDelay(attempt, retryHeader), signal);
     }
     throw last;
   }

@@ -10,17 +10,47 @@ export function clip(text, max) {
   return s.length <= max ? s : `${s.slice(0, max)}…`;
 }
 
+function sliceOutlineKeepingActive(outline, max) {
+  const list = outline ?? [];
+  if (list.length <= max) return list;
+  const head = list.slice(0, max);
+  const active = list.find((s) => s?.active);
+  if (active && !head.includes(active)) {
+    return [...head.slice(0, Math.max(0, max - 1)), active];
+  }
+  return head;
+}
+
 /**
  * Trim a structured snapshot until it fits the budget, in a fixed order:
  * counts first, then outline detail, then the selection.
  */
 export function fitToBudget(data, { budgetTokens = 1500, render }) {
+  const totalOutline = (data.outline ?? []).length;
   const attempts = [
     (d) => d,
-    (d) => ({ ...d, outline: (d.outline ?? []).slice(0, 40), trimmed: "outline" }),
-    (d) => ({ ...d, outline: (d.outline ?? []).slice(0, 20), trimmed: "outline" }),
-    (d) => ({ ...d, outline: (d.outline ?? []).slice(0, 10), selection: null, trimmed: "selection" }),
-    (d) => ({ ...d, outline: (d.outline ?? []).slice(0, 5), selection: null, tables: [], charts: [], trimmed: "minimal" }),
+    (d) => ({ ...d, outline: sliceOutlineKeepingActive(d.outline, 40), totalOutline, trimmed: "outline" }),
+    (d) => ({ ...d, outline: sliceOutlineKeepingActive(d.outline, 20), totalOutline, trimmed: "outline" }),
+    (d) => ({
+      ...d,
+      outline: sliceOutlineKeepingActive(d.outline, 10),
+      namedRanges: (d.namedRanges ?? []).slice(0, 10),
+      selection: null,
+      totalOutline,
+      trimmed: "selection",
+    }),
+    (d) => ({
+      ...d,
+      outline: sliceOutlineKeepingActive(d.outline, 5).map((s) =>
+        s && typeof s === "object" && ("tables" in s || "charts" in s) ? { ...s, tables: [], charts: 0 } : s,
+      ),
+      namedRanges: [],
+      selection: null,
+      tables: [],
+      charts: [],
+      totalOutline,
+      trimmed: "minimal",
+    }),
   ];
   let last = null;
   for (const attempt of attempts) {
@@ -35,7 +65,8 @@ export function fitToBudget(data, { budgetTokens = 1500, render }) {
 export function excelSnapshotText(d) {
   const lines = [`# ${d.title || "workbook"} (Excel)`];
   if (d.size) lines.push(`Size: ${d.size.value} ${d.size.unit}`);
-  lines.push(`Sheets (${(d.outline ?? []).length}):`);
+  const totalSheets = d.totalOutline ?? (d.outline ?? []).length;
+  lines.push(`Sheets (${totalSheets}):`);
   for (const s of d.outline ?? []) {
     const bits = [`used ${s.used ?? "empty"}`];
     if (s.tables?.length) bits.push(`tables: ${s.tables.join(", ")}`);
@@ -59,8 +90,13 @@ export function excelSnapshotText(d) {
 export function wordSnapshotText(d) {
   const lines = [`# ${d.title || "document"} (Word)`];
   lines.push(`${d.size?.value ?? 0} ${d.size?.unit ?? "paragraphs"}`);
+  if (d.track_changes != null) {
+    lines.push(`Track Changes: ${d.track_changes === true ? "on" : d.track_changes === false ? "off" : String(d.track_changes)}`);
+  }
   if (d.selection) {
-    lines.push(`Selection: style “${d.selection.style}” at ¶${d.selection.paragraphIndex}`);
+    const where = typeof d.selection.paragraphIndex === "number" ? ` at ¶${d.selection.paragraphIndex}` : "";
+    const styleLabel = d.selection.style ? `style “${d.selection.style}”` : "selection";
+    lines.push(`Selection: ${styleLabel}${where}`);
     if (d.selection.text) lines.push(`Selected text: ${clip(d.selection.text, 400)}`);
   }
   lines.push(`Outline (${(d.outline ?? []).length} headings):`);
@@ -73,11 +109,19 @@ export function pptSnapshotText(d) {
   const lines = [`# ${d.title || "presentation"} (PowerPoint)`];
   lines.push(`${d.size?.value ?? 0} slides`);
   lines.push("Slides:");
-  for (const s of d.outline ?? []) lines.push(`- ${s.index + 1}. “${clip(s.title, 80)}” — ${s.shapes} shapes`);
+  const outline = d.outline ?? [];
+  for (const s of outline) lines.push(`- ${s.index + 1}. “${clip(s.title, 80)}” — ${s.shapes} shapes`);
   if (typeof d.current === "number") lines.push(`Current slide: ${d.current + 1}`);
-  const listed = (d.outline ?? []).length;
-  if (d.size?.value > listed) lines.push(`(slides 1–${listed} of ${d.size.value} are listed; ppt.snapshot with from and to lists any others)`);
-  else if (d.trimmed) lines.push("(outline trimmed to fit the context budget)");
+  const listed = outline.length;
+  if (d.size?.value > listed) {
+    if (listed === 0) {
+      lines.push(`(0 of ${d.size.value} slides are listed; ppt.snapshot with from and to lists any others)`);
+    } else {
+      const first = (outline[0]?.index ?? 0) + 1;
+      const last = (outline[listed - 1]?.index ?? listed - 1) + 1;
+      lines.push(`(slides ${first}–${last} of ${d.size.value} are listed; ppt.snapshot with from and to lists any others)`);
+    }
+  } else if (d.trimmed) lines.push("(outline trimmed to fit the context budget)");
   if (d.large) lines.push(d.large);
   return lines.join("\n");
 }

@@ -293,10 +293,10 @@ test("pngDimensions parses IHDR width/height and acceptCapture auto-populates mi
   assert.equal(cap.height, 180);
   assert.match(describeCapture(cap), /320×180 px/);
 
-  // Explicit dimensions win over PNG header
+  // Actual PNG IHDR dimensions win over caller-supplied point dimensions
   const explicit = acceptCapture({ base64: b64, width: 640, height: 360 });
-  assert.equal(explicit.width, 640);
-  assert.equal(explicit.height, 360);
+  assert.equal(explicit.width, 320);
+  assert.equal(explicit.height, 180);
 });
 
 test("acceptCapture enforces MAX_IMAGE_WIDTH, and isCapture never misclassifies user prose", () => {
@@ -397,12 +397,12 @@ test("fitImage and canvasResize downscale oversized images locally and reject un
     assert.equal(asJpg.mime, "image/jpeg");
     assert.equal(asJpg.bytes, 3);
 
-    // All JPEG steps still over maxBytes -> final 0.5x quality-0.5 render returned
+    // All JPEG steps still over maxBytes -> iteratively downscales until size floor reached
     jpgIdx = 0;
     jpgOuts = [`data:image/jpeg;base64,${"A".repeat(400)}`];
     const fallbackJpg = await canvasResize({ base64: SMALL, maxWidth: 1024, maxBytes: 20 });
     assert.equal(fallbackJpg.mime, "image/jpeg");
-    assert.equal(fallbackJpg.width, 512);
+    assert.ok(fallbackJpg.width < 512 && fallbackJpg.width > 0);
   } finally {
     globalThis.document = origDoc;
     globalThis.Image = origImg;

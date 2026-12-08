@@ -5,6 +5,8 @@
 // change applied *after* the point — in reverse order — and tell the user exactly
 // which ones cannot be undone rather than pretending the rewind was complete.
 
+let restoreSeq = 0;
+
 /**
  * @param {{messages: Array, restorePoint: object, applied: Array, currentVersion?: number}} opts
  *   restorePoint: {id, turnIndex, messageCount, changeIds[], documentVersion}
@@ -18,9 +20,14 @@ export function planRestore({ messages = [], restorePoint, applied = [], current
 
   const undo = [];
   const irreversible = [];
+  let hitBarrier = false;
   for (const change of [...after].reverse()) {
-    if (change.inverse) undo.push(change.inverse);
-    else irreversible.push({ id: change.id, verb: change.verb, preview: change.preview, risk: change.risk });
+    if (!hitBarrier && change.inverse) {
+      undo.push(change.inverse);
+    } else {
+      hitBarrier = true;
+      irreversible.push({ id: change.id, verb: change.verb, preview: change.preview, risk: change.risk });
+    }
   }
 
   const stale = Boolean(
@@ -40,7 +47,7 @@ export function planRestore({ messages = [], restorePoint, applied = [], current
 /** A restore point for the conversation as it stands now. */
 export function makeRestorePoint({ id, turnIndex = 0, messages = [], applied = [], documentVersion = 0 }) {
   return {
-    id: id ?? `rp_${Date.now().toString(36)}`,
+    id: id ?? `rp_${Date.now().toString(36)}_${(++restoreSeq).toString(36)}`,
     at: new Date().toISOString(),
     turnIndex,
     messageCount: messages.length,

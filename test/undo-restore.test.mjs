@@ -203,16 +203,17 @@ test("restoring plans the inverses of everything applied after the point, newest
   assert.equal(planRestore({ restorePoint: point, applied: [applied("c1")], currentVersion: 9 }).stale, true, "and a different version is stale");
   assert.equal(planRestore({ restorePoint: { ...point, documentVersion: null }, currentVersion: 9 }).stale, false);
   assert.throws(() => planRestore({}), /planRestore needs a restore point/);
-  // A change with no inverse is named rather than silently skipped.
+  // A change with no inverse acts as an irreversible barrier: reversal stops there rather than crossing it.
   const partial = planRestore({ restorePoint: point, applied: [applied("c1"), applied("c2"), applied("c3", { inverse: null })] });
-  assert.deepEqual(partial.irreversible.map((c) => c.id), ["c3"]);
+  assert.deepEqual(partial.undo, []);
+  assert.deepEqual(partial.irreversible.map((c) => c.id), ["c3", "c2"]);
 });
 
 test("what a person is told before a rewind names what cannot be undone", () => {
   const point = makeRestorePoint({ id: "rp_1", applied: [applied("c1")] });
   assert.equal(describeRestore(planRestore({ restorePoint: point, applied: [applied("c1")] })), "Nothing has been applied since this point.");
-  const plan = planRestore({ restorePoint: point, applied: [applied("c1"), applied("c2"), applied("c3"), applied("c4", { inverse: null })] });
-  assert.equal(describeRestore(plan), "This will undo 2 changes and leave 1 that cannot be undone (Write c4).");
+  const plan = planRestore({ restorePoint: point, applied: [applied("c1"), applied("c2", { inverse: null }), applied("c3"), applied("c4")] });
+  assert.equal(describeRestore(plan), "This will undo 2 changes and leave 1 that cannot be undone (Write c2).");
   const stalePlan = planRestore({ restorePoint: { ...point, documentVersion: 1 }, applied: [applied("c1"), applied("c2")], currentVersion: 7 });
   assert.match(describeRestore(stalePlan), /The document has changed since; the diff will be recomputed\.$/);
   assert.equal(describeRestore(planRestore({ restorePoint: point, applied: [applied("c1"), applied("c2")] })), "This will undo 1 change.");

@@ -91,6 +91,7 @@ function buildRange(addr, values, formulas, isNullObject = false) {
     },
     getIntersectionOrNullObject: () => ({ isNullObject: true, address: "", load() {} }),
     getResizedRange: () => buildRange(addr, values, formulas, isNullObject),
+    getImage: () => ({ value: "iVBORw0KGgo=" }),
   };
 }
 
@@ -146,6 +147,7 @@ globalThis.Excel = {
         }
         if (selectionMode === "single") return buildRange(`${name}!A1`, [["Header"]], [["Header"]], false);
         if (addr === "C1") return buildRange(`${name}!C1`, [[""]], [[""]], false);
+        if (addr === "A1:B1" || addr === "A3:B3") return buildRange(`${name}!${addr}`, [baseValues[0]], [baseFormulas[0]], false);
         return buildRange(`${name}!${addr || "A1:B2"}`, baseValues, baseFormulas, false);
       },
       getRangeByIndexes: () => buildRange(`${name}!A1:B2`, baseValues, baseFormulas, false),
@@ -202,6 +204,7 @@ void officeGlobal;
 // Use a custom HTTP server so Scenario 1 can pause mid-thinking to tick the 200ms timer cleanly.
 let scenarioStep = 0;
 let fail503Count = 0;
+let failStreamOnce = false;
 let thinkingStep = null;
 
 function buildFrames(payload) {
@@ -209,7 +212,7 @@ function buildFrames(payload) {
   const last = msgs.at(-1);
 
   if (scenarioStep === 1) {
-    if (last?.role === "user") {
+    if (last?.role === "user" && !Array.isArray(last?.content)) {
       return {
         chunkedThinking: true,
         afterThinking: [
@@ -219,6 +222,7 @@ function buildFrames(payload) {
           toolChunk(2, { id: "t3", name: "meta.skills_load", args: JSON.stringify({ name: "empty-skill" }) }),
           toolChunk(3, { id: "t4", name: "meta.changeset_preview", args: "{}" }),
           toolChunk(4, { id: "t5", name: "excel.read_range", args: JSON.stringify({ address: "A1:B2" }) }),
+          toolChunk(5, { id: "t6", name: "excel.capture_range", args: JSON.stringify({ address: "A1:B2" }) }),
           textChunk("", { finish_reason: "tool_calls" }),
           DONE,
         ],
@@ -385,6 +389,12 @@ const stub = await startStub({
         body: { error: { message: "transient 503" } },
       };
     }
+    if (failStreamOnce) {
+      failStreamOnce = false;
+      return {
+        frames: [`data: ${JSON.stringify({ error: { message: "transient overload" } })}\n\n`, DONE],
+      };
+    }
     const script = buildFrames(payload);
     if (script.chunkedThinking) {
       return {
@@ -488,7 +498,8 @@ yoloTicker.fn();
 
 // 3. Scenario 1: explicit /custom-audit slash skill + 3x 503 (triggers agent retry -> resetForRetry!) + thinking timer (whitespace + words) + injection + citations
 scenarioStep = 1;
-fail503Count = 3;
+fail503Count = 2;
+failStreamOnce = true;
 returnInjectionText = true;
 const realNow = Date.now;
 let nowOffset = 0;
@@ -650,16 +661,14 @@ document.getElementById("apply-all-btn").click();
 await settled(document);
 await waitFor(() => !document.getElementById("review-card"), "append queued write applied on first click");
 
-// Now trigger genuine res.stale: queue a Review edit, click Undo (bumping adapter.version()), then click Apply!
+// Now trigger genuine res.stale: queue a Review edit, mutate workbook externally, then click Apply!
 document.querySelectorAll("button").find((b) => b.textContent === "Review").click();
 await new Promise((r) => setTimeout(r, 20));
 scenarioStep = 6;
-sendPrompt("review edit before undo");
+sendPrompt("review edit before external change");
 await settled(document);
-await waitFor(() => document.getElementById("review-card"), "review card before undo");
-const undoBtnBeforeApply = document.querySelectorAll("#undo-bar button").find((b) => /^Undo/.test(b.textContent));
-undoBtnBeforeApply.click();
-await waitFor(() => /— done\./.test(textOf(app())), "undo completed before stale apply");
+await waitFor(() => document.getElementById("review-card"), "review card before external change");
+sheetNames = [...sheetNames, "ExternalStale"];
 document.getElementById("apply-all-btn").click();
 await settled(document);
 await waitFor(() => /document changed since these edits were queued/i.test(textOf(app())), "res.stale warning");
@@ -736,7 +745,10 @@ await waitFor(() => !document.getElementById("review-card") && document.querySel
 
 document.querySelector(".timeline-toggle").click();
 await waitFor(() => /fixed/.test(textOf(document.getElementById("timeline-drawer"))), "fixed badge for non-invertible entries");
-document.querySelectorAll("#undo-bar button").find((b) => b.textContent === "Undo all").click();
+const undoAllFixed = document.querySelectorAll("#undo-bar button").find((b) => b.textContent === "Undo all");
+assert.equal(undoAllFixed.disabled, true, "Undo all disabled when non-invertible entries exist");
+undoAllFixed.disabled = false;
+undoAllFixed.click();
 await waitFor(() => /cannot be undone/i.test(textOf(app())), "Undo all !plan.ok warning");
 
 // 12. Attachments, paste edge cases (no clipboardData, unnamed image, null FileReader result), #attach-btn click, remove pill ×, resolveAttachment
@@ -809,8 +821,13 @@ await waitFor(() => /Handled vision-off attachment/.test(textOf(app())), "resolv
 
 // 13. Prompt history > 40 & restorePoints > 20 caps (hits BR0 2890 & BR0 2702)
 document.querySelectorAll("button").find((b) => b.textContent === "Auto").click();
+scenarioStep = 8;
+for (let i = 0; i < 21; i += 1) {
+  sendPrompt(`edit turn ${i}`);
+  await settled(document);
+}
 scenarioStep = 0;
-for (let i = 0; i < 41; i += 1) {
+for (let i = 0; i < 21; i += 1) {
   sendPrompt(`quick turn ${i}`);
   await settled(document);
 }

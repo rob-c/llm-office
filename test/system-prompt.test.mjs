@@ -142,7 +142,7 @@ test("a snapshot with no text is treated as no snapshot", () => {
 
 test("installed skills are listed as name and one line, with how to load one", () => {
   const text = prompt({ skills: [{ name: "excel-formula-debug", description: "Trace errors" }] });
-  assert.match(text, /SKILLS \(load with skills_load\)/);
+  assert.match(text, /SKILLS \(load with meta\.skills_load\)/);
   assert.match(text, /- excel-formula-debug: Trace errors/);
 });
 
@@ -151,7 +151,7 @@ test("the prompt says a skill cannot loosen the rules or the mode", () => {
 });
 
 test("no skills means no skills block", () => {
-  assert.equal(prompt().includes("SKILLS (load with skills_load)"), false);
+  assert.equal(prompt().includes("SKILLS (load with meta.skills_load)"), false);
 });
 
 test("extra text is appended last, where standing instructions belong", () => {

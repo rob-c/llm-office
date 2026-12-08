@@ -86,6 +86,7 @@ export function onboardingComplete(settings) {
 export function onboardingSteps({ host = "generic", settings = {} } = {}) {
   const kind = normaliseHost(host);
   const hasBaseUrl = Boolean(String(settings?.baseUrl ?? "").trim());
+  const hasModel = Boolean(String(settings?.model ?? "").trim());
   const complete = onboardingComplete(settings);
 
   return [
@@ -103,7 +104,7 @@ export function onboardingSteps({ host = "generic", settings = {} } = {}) {
       body: "Enter the base URL of a local server (like Ollama or LM Studio) or an OpenAI-compatible HTTPS API, plus a model id and optional key.",
       fields: ["baseUrl", "model", "authKind", "apiKey"],
       examples: providerExamples(),
-      done: () => hasBaseUrl,
+      done: () => hasBaseUrl && hasModel,
     },
     {
       id: "permissions",

@@ -13,7 +13,9 @@ const SPAN = {
   from: { type: "integer", description: "First slide, as an index from 0. Default: the first." },
   to: { type: "integer", description: "Last slide, inclusive. Default: the last. At most 200 slides at a time." },
 };
-const spanText = (a) => (a.from != null || a.to != null ? ` on slides ${(a.from ?? 0) + 1}–${a.to != null ? a.to + 1 : "end"}` : "");
+const num = (v) => Number(v ?? 0) + 1;
+const slideNum = (a) => num(a.slide ?? a.index);
+const spanText = (a) => (a.from != null || a.to != null ? ` on slides ${num(a.from)}–${a.to != null ? num(a.to) : "end"}` : "");
 
 def("ppt", "snapshot", {
   risk: RISK.READ,
@@ -27,7 +29,7 @@ def("ppt", "read_slide", {
   description: "Read one slide's shapes and text. For reviewing multiple slides, prefer ppt.read_slides to read up to 20 slides per call.",
   parameters: { index: S.index, include_notes: { type: "boolean" } },
   required: ["index"],
-  preview: (a) => `Read slide ${(a.index ?? 0) + 1}`,
+  preview: (a) => `Read slide ${slideNum(a)}`,
 });
 
 def("ppt", "read_slides", {
@@ -38,7 +40,7 @@ def("ppt", "read_slides", {
     to: { type: "integer", description: "Last slide, inclusive. Default: up to 10 slides from `from` (max 20 slides per call)." },
     include_notes: { type: "boolean", description: "Include speaker notes for each slide when available." },
   },
-  preview: (a) => `Read slides ${(a.from ?? 0) + 1}–${a.to != null ? a.to + 1 : (a.from ?? 0) + 10}`,
+  preview: (a) => `Read slides ${num(a.from)}–${a.to != null ? num(a.to) : Number(a.from ?? 0) + 10}`,
 });
 
 def("ppt", "list_layouts", {
@@ -53,7 +55,7 @@ def("ppt", "list_shapes", {
   description: "Shapes on a slide, with names and types.",
   parameters: { index: S.index },
   required: ["index"],
-  preview: (a) => `List shapes on slide ${(a.index ?? 0) + 1}`,
+  preview: (a) => `List shapes on slide ${slideNum(a)}`,
 });
 
 def("ppt", "read_notes", {
@@ -61,7 +63,7 @@ def("ppt", "read_notes", {
   description: "Read one slide's speaker notes.",
   parameters: { index: S.index },
   required: ["index"],
-  preview: (a) => `Read the notes of slide ${(a.index ?? 0) + 1}`,
+  preview: (a) => `Read the notes of slide ${slideNum(a)}`,
 });
 
 def("ppt", "read_theme", {
@@ -88,12 +90,12 @@ def("ppt", "capture_slide", {
     width: { type: "integer", description: "Pixels wide. Default 960." },
   },
   required: ["index"],
-  preview: (a) => `Look at slide ${(a.index ?? 0) + 1}`,
+  preview: (a) => `Look at slide ${slideNum(a)}`,
 });
 
 def("ppt", "read_document_stats", {
   risk: RISK.READ,
-  description: "Slides, shapes, notes.",
+  description: "Slide and shape counts across the presentation.",
   parameters: {},
   preview: () => "Read deck statistics",
 });
@@ -120,7 +122,7 @@ def("ppt", "duplicate_slide", {
   description: "Duplicate an existing slide — the template-faithful way to add one.",
   parameters: { index: S.index, position: { type: "integer" } },
   required: ["index"],
-  preview: (a) => `Duplicate slide ${(a.index ?? 0) + 1}`,
+  preview: (a) => `Duplicate slide ${slideNum(a)}`,
 });
 
 def("ppt", "delete_slide", {
@@ -129,7 +131,7 @@ def("ppt", "delete_slide", {
   description: "Delete a slide. Cannot be undone.",
   parameters: { index: S.index },
   required: ["index"],
-  preview: (a) => `Delete slide ${(a.index ?? 0) + 1}`,
+  preview: (a) => `Delete slide ${slideNum(a)}`,
 });
 
 def("ppt", "move_slide", {
@@ -139,7 +141,7 @@ def("ppt", "move_slide", {
   description: "Move a slide to a new position.",
   parameters: { from: { type: "integer" }, to: { type: "integer" } },
   required: ["from", "to"],
-  preview: (a) => `Move slide ${(a.from ?? 0) + 1} → position ${(a.to ?? 0) + 1}`,
+  preview: (a) => `Move slide ${num(a.from)} → position ${num(a.to)}`,
 });
 
 def("ppt", "set_shape_text", {
@@ -152,7 +154,7 @@ def("ppt", "set_shape_text", {
     text: S.text,
   },
   required: ["slide", "shape", "text"],
-  preview: (a) => `Set “${clip(a.shape, 20)}” on slide ${(a.slide ?? 0) + 1} to “${clip(a.text, 50)}”`,
+  preview: (a) => `Set “${clip(a.shape, 20)}” on slide ${slideNum(a)} to “${clip(a.text, 50)}”`,
 });
 
 def("ppt", "set_shape_bullets", {
@@ -167,7 +169,7 @@ def("ppt", "set_shape_bullets", {
     level: { type: "integer", description: "The same level for every item." },
   },
   required: ["slide", "shape", "items"],
-  preview: (a) => `Set ${(a.items ?? []).length} bullets on “${clip(a.shape, 20)}”, slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `Set ${(a.items ?? []).length} bullets on “${clip(a.shape, 20)}”, slide ${slideNum(a)}`,
 });
 
 
@@ -190,12 +192,12 @@ def("ppt", "add_text_box", {
     align: { type: "string", enum: ["Left", "Center", "Right", "Justify"] },
   },
   required: ["slide", "text"],
-  preview: (a) => `Add a text box to slide ${(a.slide ?? 0) + 1}: “${clip(a.text, 40)}”`,
+  preview: (a) => `Add a text box to slide ${slideNum(a)}: “${clip(a.text, 40)}”`,
 });
 
 def("ppt", "add_chart", {
   risk: RISK.ADDITIVE,
-  reversible: false,
+  reversible: true,
   requires: { set: "PowerPointApi", version: "1.5" },
   description:
     "Draw a chart on a slide from numbers you give: column, bar, line or pie, in the deck's theme colours. It is placed as a picture — PowerPoint's add-in API cannot create an editable chart — so say that to the user, and keep the numbers in your reply.",
@@ -218,7 +220,7 @@ def("ppt", "add_chart", {
     text_color: { type: "string", description: "Labels and title as #RRGGBB; readable on the background by default." },
   },
   required: ["slide", "chart_type", "categories", "series"],
-  preview: (a) => `Add a ${a.chart_type ?? "column"} chart${a.title ? ` “${clip(a.title, 30)}”` : ""} to slide ${(a.slide ?? 0) + 1} (${a.categories?.length ?? 0} categories, as a picture)`,
+  preview: (a) => `Add a ${a.chart_type ?? "column"} chart${a.title ? ` “${clip(a.title, 30)}”` : ""} to slide ${slideNum(a)} (${a.categories?.length ?? 0} categories, as a picture)`,
 });
 
 def("ppt", "apply_layout", {
@@ -228,7 +230,7 @@ def("ppt", "apply_layout", {
   description: "Change a slide's layout to another of the deck's own (see list_layouts). Its text moves into the new layout's placeholders.",
   parameters: { slide: S.index, layout: { type: "string", description: "Layout name, or its index." } },
   required: ["slide", "layout"],
-  preview: (a) => `Change slide ${(a.slide ?? 0) + 1} to the “${clip(a.layout, 30)}” layout`,
+  preview: (a) => `Change slide ${slideNum(a)} to the “${clip(a.layout, 30)}” layout`,
 });
 
 const PPT_SHAPES = [
@@ -269,12 +271,12 @@ def("ppt", "add_shape", {
     send_to_back: { type: "boolean", description: "Put the shape behind everything else on the slide: a banner behind a title, or a full-slide rectangle (0,0,960,540) as a background colour." },
   },
   required: ["slide", "shape", "left", "top"],
-  preview: (a) => `Add ${a.shape === "ellipse" ? "an" : "a"} ${String(a.shape ?? "shape").replace(/_/g, " ")}${a.text ? ` “${clip(a.text, 24)}”` : ""} to slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `Add ${a.shape === "ellipse" ? "an" : "a"} ${String(a.shape ?? "shape").replace(/_/g, " ")}${a.text ? ` “${clip(a.text, 24)}”` : ""} to slide ${slideNum(a)}`,
 });
 
 def("ppt", "add_image", {
   risk: RISK.ADDITIVE,
-  reversible: false,
+  reversible: true,
   requires: { set: "PowerPointApi", version: "1.5" },
   description: "Put a picture on a slide. Use `attachment` for a picture the user attached to the conversation (1 is the first); otherwise give base64 PNG or JPEG data. Never a URL: the pane does not fetch.",
   parameters: {
@@ -287,7 +289,7 @@ def("ppt", "add_image", {
     height: { type: "number" },
   },
   required: ["slide"],
-  preview: (a) => `Add ${a.attachment ? `attached picture ${a.attachment}` : "a picture"} to slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `Add ${a.attachment ? `attached picture ${a.attachment}` : "a picture"} to slide ${slideNum(a)}`,
 });
 
 def("ppt", "add_table", {
@@ -315,7 +317,7 @@ def("ppt", "add_table", {
     font_size: { type: "number", description: "Text size in points for every cell." },
   },
   required: ["slide", "rows", "cols"],
-  preview: (a) => `Add a ${a.rows}×${a.cols} table to slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `Add a ${a.rows}×${a.cols} table to slide ${slideNum(a)}`,
 });
 
 def("ppt", "replace_text_everywhere", {
@@ -348,7 +350,7 @@ def("ppt", "format_shape", {
     align: { type: "string", enum: ["Left", "Center", "Right", "Justify"] },
   },
   required: ["slide", "shape"],
-  preview: (a) => `Format “${clip(a.shape, 20)}” on slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `Format “${clip(a.shape, 20)}” on slide ${slideNum(a)}`,
 });
 
 def("ppt", "delete_shape", {
@@ -357,7 +359,7 @@ def("ppt", "delete_shape", {
   description: "Delete one shape from a slide. Cannot be undone.",
   parameters: { slide: S.index, shape: { type: "string" } },
   required: ["slide", "shape"],
-  preview: (a) => `Delete “${clip(a.shape, 20)}” from slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `Delete “${clip(a.shape, 20)}” from slide ${slideNum(a)}`,
 });
 
 def("ppt", "arrange_shape", {
@@ -372,7 +374,7 @@ def("ppt", "arrange_shape", {
     order: { type: "string", enum: ["back", "front", "backward", "forward"], description: "Where it goes in the stacking order." },
   },
   required: ["slide", "shape", "order"],
-  preview: (a) => `Move “${clip(a.shape, 20)}” ${ORDER_WORD[a.order] ?? "in the stacking order"} on slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `Move “${clip(a.shape, 20)}” ${ORDER_WORD[a.order] ?? "in the stacking order"} on slide ${slideNum(a)}`,
 });
 
 def("ppt", "move_shape", {
@@ -392,7 +394,7 @@ def("ppt", "move_shape", {
   required: ["slide", "shape"],
   preview: (a) => {
     const parts = Object.keys(BOX_WORD).filter((key) => a[key] !== undefined && a[key] !== null).map((key) => `${key} ${a[key]}`);
-    return `Move “${clip(a.shape, 20)}” on slide ${(a.slide ?? 0) + 1}${parts.length ? ` to ${parts.join(", ")}` : ""}`;
+    return `Move “${clip(a.shape, 20)}” on slide ${slideNum(a)}${parts.length ? ` to ${parts.join(", ")}` : ""}`;
   },
 });
 
@@ -402,7 +404,7 @@ def("ppt", "set_notes", {
   description: "Set speaker notes for a slide.",
   parameters: { slide: S.index, text: S.text },
   required: ["slide", "text"],
-  preview: (a) => `Set speaker notes on slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `Set speaker notes on slide ${slideNum(a)}`,
 });
 
 // ─────────────────────────────────────── PowerPoint · power-user & audit verbs
@@ -425,7 +427,7 @@ def("ppt", "set_slide_background", {
     color: { type: "string", description: "Hex background colour, e.g. '#0F172A' or '#F8FAFC'." },
   },
   required: ["slide", "color"],
-  preview: (a) => `Set slide ${(a.slide ?? 0) + 1} background to ${a.color}`,
+  preview: (a) => `Set slide ${slideNum(a)} background to ${a.color}`,
 });
 
 def("ppt", "set_shape_style", {
@@ -442,7 +444,7 @@ def("ppt", "set_shape_style", {
     transparency: { type: "number", description: "Fill transparency 0 (opaque) to 1 (transparent)." },
   },
   required: ["slide", "shape"],
-  preview: (a) => `Style shape “${clip(a.shape, 24)}” on slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `Style shape “${clip(a.shape, 24)}” on slide ${slideNum(a)}`,
 });
 
 def("ppt", "format_table_cell", {
@@ -462,12 +464,12 @@ def("ppt", "format_table_cell", {
     font_size: { type: "number" },
   },
   required: ["slide", "shape", "row", "col"],
-  preview: (a) => `Update table cell (${a.row},${a.col}) on slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `Update table cell (${a.row},${a.col}) on slide ${slideNum(a)}`,
 });
 
 def("ppt", "add_callout_card", {
   risk: RISK.ADDITIVE,
-  reversible: false,
+  reversible: true,
   requires: { set: "PowerPointApi", version: "1.4" },
   description:
     "Add a polished KPI / callout card in one step: rounded background card with a top accent bar, big headline metric, and subtitle label, automatically contrast-checked.",
@@ -484,12 +486,12 @@ def("ppt", "add_callout_card", {
     text_color: { type: "string", description: "Label text colour (#RRGGBB)." },
   },
   required: ["slide", "metric", "label", "left", "top"],
-  preview: (a) => `Add KPI card “${clip(a.metric, 16)} — ${clip(a.label, 24)}” to slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `Add KPI card “${clip(a.metric, 16)} — ${clip(a.label, 24)}” to slide ${slideNum(a)}`,
 });
 
 def("ppt", "align_shapes", {
   risk: RISK.STRUCTURAL,
-  reversible: false,
+  reversible: true,
   requires: { set: "PowerPointApi", version: "1.4" },
   description: "Align or evenly distribute multiple shapes on a slide (`left`, `center`, `right`, `top`, `middle`, `bottom`, `distribute_h`, `distribute_v`).",
   parameters: {
@@ -498,7 +500,7 @@ def("ppt", "align_shapes", {
     mode: { type: "string", enum: ["left", "center", "right", "top", "middle", "bottom", "distribute_h", "distribute_v"] },
   },
   required: ["slide", "shapes", "mode"],
-  preview: (a) => `Align ${(a.shapes ?? []).length} shapes (${a.mode}) on slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `Align ${(a.shapes ?? []).length} shapes (${a.mode}) on slide ${slideNum(a)}`,
 });
 
 def("ppt", "deck_audit", {
@@ -519,22 +521,22 @@ def("ppt", "hide_slide", {
     hidden: { type: "boolean", description: "Default true." },
   },
   required: ["slide"],
-  preview: (a) => `${a.hidden === false ? "Unhide" : "Hide"} slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `${a.hidden === false ? "Unhide" : "Hide"} slide ${slideNum(a)}`,
 });
 
 def("ppt", "read_slide_geometry", {
   risk: RISK.READ,
   requires: { set: "PowerPointApi", version: "1.4" },
   description:
-    "Return the exact bounding-box spatial map of every shape on a slide (left, top, width, height, zOrder, fill, text) plus a suggested unobstructed content box below the title so you can place diagrams, cards, or charts cleanly without overlapping.",
+    "Return the exact bounding-box spatial map of every shape on a slide (id, left, top, width, height, z_order, fill, text) plus a suggested unobstructed content box below the title so you can place diagrams, cards, or charts cleanly without overlapping.",
   parameters: { index: S.index },
   required: ["index"],
-  preview: (a) => `Read layout geometry of slide ${(a.index ?? 0) + 1}`,
+  preview: (a) => `Read layout geometry of slide ${slideNum(a)}`,
 });
 
 def("ppt", "add_card_grid", {
   risk: RISK.ADDITIVE,
-  reversible: false,
+  reversible: true,
   requires: { set: "PowerPointApi", version: "1.4" },
   description:
     "Draw a clean horizontal row of 2–4 styled content/KPI cards across a slide in one call, with auto-spaced margins, top accent bars, and contrast-checked text.",
@@ -559,12 +561,12 @@ def("ppt", "add_card_grid", {
     accent: { type: "string", description: "Default accent colour (#RRGGBB). Default '#2563EB'." },
   },
   required: ["slide", "items"],
-  preview: (a) => `Add ${(a.items ?? []).length}-card grid to slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `Add ${(a.items ?? []).length}-card grid to slide ${slideNum(a)}`,
 });
 
 def("ppt", "add_process_flow", {
   risk: RISK.ADDITIVE,
-  reversible: false,
+  reversible: true,
   requires: { set: "PowerPointApi", version: "1.4" },
   description:
     "Draw a crisp horizontal chevron process flow (2–6 stages) in one call, with auto-calculated spacing, contrast-checked labels, and optional detail captions below each stage.",
@@ -586,12 +588,12 @@ def("ppt", "add_process_flow", {
     colors: { type: "array", items: { type: "string" }, description: "Optional #RRGGBB palette per stage." },
   },
   required: ["slide", "steps"],
-  preview: (a) => `Add ${(a.steps ?? []).length}-step process flow to slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `Add ${(a.steps ?? []).length}-step process flow to slide ${slideNum(a)}`,
 });
 
 def("ppt", "add_timeline", {
   risk: RISK.ADDITIVE,
-  reversible: false,
+  reversible: true,
   requires: { set: "PowerPointApi", version: "1.4" },
   description:
     "Draw a clean horizontal milestone timeline (2–6 milestones) in one call: horizontal rail, circular nodes, dates above, and titles/details below.",
@@ -614,12 +616,12 @@ def("ppt", "add_timeline", {
     accent: { type: "string", description: "Milestone colour (#RRGGBB). Default '#2563EB'." },
   },
   required: ["slide", "milestones"],
-  preview: (a) => `Add ${(a.milestones ?? []).length}-milestone timeline to slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `Add ${(a.milestones ?? []).length}-milestone timeline to slide ${slideNum(a)}`,
 });
 
 def("ppt", "match_size", {
   risk: RISK.STRUCTURAL,
-  reversible: false,
+  reversible: true,
   requires: { set: "PowerPointApi", version: "1.4" },
   description: "Make 2 or more shapes match the same width, height, or both (using the first, largest, smallest, or average size).",
   parameters: {
@@ -629,12 +631,12 @@ def("ppt", "match_size", {
     reference: { type: "string", enum: ["first", "max", "min", "average"], description: "Default 'first'." },
   },
   required: ["slide", "shapes"],
-  preview: (a) => `Match ${a.dimension ?? "both"} of ${(a.shapes ?? []).length} shapes on slide ${(a.slide ?? 0) + 1}`,
+  preview: (a) => `Match ${a.dimension ?? "both"} of ${(a.shapes ?? []).length} shapes on slide ${slideNum(a)}`,
 });
 
 def("ppt", "normalize_typography", {
   risk: RISK.OVERWRITE,
-  reversible: false,
+  reversible: true,
   requires: { set: "PowerPointApi", version: "1.4" },
   description: "Unify title and body font sizes and colours across a range of slides so a multi-author deck looks consistent.",
   parameters: {

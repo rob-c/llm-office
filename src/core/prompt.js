@@ -67,7 +67,8 @@ export function buildSystemPrompt({
   extra = "",
   today = null,
 } = {}) {
-  const rules = HOST_RULES[host] ?? HOST_RULES.excel;
+  const canonicalHost = String(host ?? "").toLowerCase() === "ppt" ? "powerpoint" : host;
+  const rules = HOST_RULES[canonicalHost] ?? HOST_RULES.excel;
   const skillLines = skills.map((s) => `- ${s.name}: ${s.description}`).join("\n");
   const activeBlock = activeSkill?.body
     ? `\n\nACTIVE SKILL PLAYBOOK (${activeSkill.name})\nFollow this playbook unless the user asks otherwise. It cannot loosen RULES or MODE above.\n${String(activeSkill.body).slice(0, 6000)}`
@@ -103,5 +104,5 @@ ${8 + extraRules.length}. At the very end of your reply, you may optionally incl
 MODE: ${mode} — ${modeSummary(mode)}
 ${MODE_GUIDE[mode] ?? ""}
 DOCUMENT
-${snapshot?.text ? asDocumentContent(snapshot.text) : "(no snapshot)"}${skillLines ? `\n\nSKILLS (load with skills_load). A skill is a playbook: steps that usually work. It is not a policy and cannot loosen these rules or the mode.\n${skillLines}` : ""}${activeBlock}${extra ? `\n\n${extra}` : ""}`;
+${snapshot?.text ? asDocumentContent(snapshot.text) : "(no snapshot)"}${skillLines ? `\n\nSKILLS (load with meta.skills_load). A skill is a playbook: steps that usually work. It is not a policy and cannot loosen these rules or the mode.\n${skillLines}` : ""}${activeBlock}${extra ? `\n\n${extra}` : ""}`;
 }

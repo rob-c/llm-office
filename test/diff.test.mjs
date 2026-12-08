@@ -74,8 +74,8 @@ test("a cell that changes is counted once", () => {
   assert.equal(diff.changed, 1);
 });
 
-test("numbers are compared as text, so 1 and a string 1 are the same cell", () => {
-  assert.equal(gridDiff([[1]], [["1"]]).changed, 0);
+test("numbers and text strings are distinct types, so 1 and a string 1 count as a change", () => {
+  assert.equal(gridDiff([[1]], [["1"]]).changed, 1);
 });
 
 test("null and undefined both mean 'no content'", () => {

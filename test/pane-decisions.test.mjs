@@ -116,7 +116,7 @@ test("more than a handful are grouped by where they land, and a crowd is one rev
   const bulk = presentChanges(Array.from({ length: GROUP_MAX + 1 }, (_, i) => change({ id: `c${i}`, args: { sheet: `S${i}` } })));
   assert.equal(bulk.mode, "bulk");
   assert.match(bulk.summary, /^Review 21 changes/);
-  assert.equal(bulk.groups.length, 0);
+  assert.equal(bulk.groups.length, GROUP_MAX + 1);
 
   assert.equal(presentChanges([]).mode, "empty");
   assert.equal(presentChanges([]).summary, "No changes.");
@@ -128,7 +128,7 @@ test("more than a handful are grouped by where they land, and a crowd is one rev
 });
 
 test("a change is grouped by what it targets, per host", () => {
-  assert.deepEqual(targetOf(change()), { key: "excel:Sheet1", label: "Sheet1" });
+  assert.deepEqual(targetOf(change()), { key: "excel:sheet1", label: "Sheet1" });
   assert.deepEqual(targetOf(change({ args: {} })), { key: "excel:active sheet", label: "active sheet" });
   assert.deepEqual(targetOf(change({ verb: "ppt.add_slide", args: { slide: 0 } })), { key: "ppt:0", label: "Slide 1" });
   assert.deepEqual(targetOf(change({ verb: "ppt.add_slide", args: { index: 2 } })), { key: "ppt:2", label: "Slide 3" });

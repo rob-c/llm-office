@@ -8,7 +8,7 @@ import { openPage, startPane, textOf, waitFor } from "./harness.mjs";
 const page = openPage({
   settings: {
     baseUrl: "http://127.0.0.1:11434/v1",
-    model: "",
+    model: "llama3.2",
     authKind: "none",
     onboardedAt: "",
   },

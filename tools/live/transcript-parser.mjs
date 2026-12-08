@@ -164,10 +164,12 @@ function flattenAxTree(rootNode) {
     }
 
     if (role === "AXCheckBox") {
-      const label = description || title || collectStaticText({ children });
+      const textLabel = title || collectStaticText({ children });
+      const label = description || textLabel;
       tokens.push({
         kind: "checkbox",
         label,
+        textLabel,
         title,
         description,
         checked: isCheckboxChecked(node),
@@ -187,7 +189,7 @@ function flattenAxTree(rootNode) {
           label,
           description,
           value: node.value,
-          selected: node.selected === true || node.pressed === true,
+          selected: node.selected === true || node.pressed === true || node.value === 1 || node.value === true || node.value === "1",
           enabled,
           groupId,
           topGroupId,
@@ -387,28 +389,38 @@ function parseTokens(tokens) {
   const modeButtons = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const t = tokens[i];
-    if (t.kind === "button") {
-      const autoMatch = t.label.match(AUTO_TIMER_RE);
-      if (autoMatch) {
-        result.mode = `Auto ${autoMatch[1]}`;
-        result.modeTimer = autoMatch[1];
+    if (t.kind === "button" || t.kind === "checkbox") {
+      const candidates =
+        t.kind === "checkbox"
+          ? [t.textLabel, t.title, t.label].filter(Boolean)
+          : [t.label].filter(Boolean);
+      const isPressed =
+        t.kind === "checkbox"
+          ? Boolean(t.checked)
+          : t.value === 1 || t.value === true || t.value === "1" || t.selected === true;
+
+      const autoHit = candidates.map((c) => c.match(AUTO_TIMER_RE)).find(Boolean);
+      if (autoHit) {
+        result.mode = `Auto ${autoHit[1]}`;
+        result.modeTimer = autoHit[1];
         modeButtons.push({ name: "Auto", enabled: t.enabled, active: true });
         consumed.add(i);
         continue;
       }
-      if (MODE_NAMES.has(t.label)) {
-        const active = t.value === 1 || t.value === true || t.selected === true;
-        modeButtons.push({ name: t.label, enabled: t.enabled, active });
-        if (active && !result.mode) result.mode = t.label;
+      const modeName = candidates.find((c) => MODE_NAMES.has(c));
+      if (modeName) {
+        modeButtons.push({ name: modeName, enabled: t.enabled, active: isPressed });
+        if (isPressed && !result.mode) result.mode = modeName;
         consumed.add(i);
         continue;
       }
-      const trackMatch = t.label.match(TRACK_RE);
-      if (trackMatch) {
-        result.track = trackMatch[1].toUpperCase() === "ON";
+      const trackHit = candidates.map((c) => c.match(TRACK_RE)).find(Boolean);
+      if (trackHit) {
+        result.track = trackHit[1].toUpperCase() === "ON";
         consumed.add(i);
         continue;
       }
+      if (t.kind === "checkbox") continue;
       if (HEADER_BTN_RE.test(t.label)) {
         consumed.add(i);
         continue;

@@ -11,20 +11,40 @@
 export const MAX_IMAGE_BYTES = 768 * 1024; // ~0.75 MB of base64 is already far too much
 export const MAX_IMAGE_WIDTH = 1024;
 
+function stripBase64(base64) {
+  return String(base64 ?? "")
+    .replace(/^data:[^;]+;base64,/i, "")
+    .replace(/\s+/g, "");
+}
+
+function inferMime(base64, explicitMime = null) {
+  const raw = String(base64 ?? "").trim();
+  const dataPrefix = /^data:([^;,]+);base64,/i.exec(raw);
+  if (explicitMime) return explicitMime;
+  if (dataPrefix) return dataPrefix[1].toLowerCase();
+  const clean = stripBase64(raw);
+  if (clean.startsWith("iVBORw0KGgo")) return "image/png";
+  if (clean.startsWith("/9j/")) return "image/jpeg";
+  if (clean.startsWith("R0lGOD")) return "image/gif";
+  if (clean.startsWith("UklGR")) return "image/webp";
+  return "image/png";
+}
+
 export function byteLength(base64) {
-  const s = String(base64 ?? "").replace(/^data:[^;]+;base64,/, "");
+  const s = stripBase64(base64);
   const padding = s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0;
   return Math.floor((s.length * 3) / 4) - padding;
 }
 
-export function dataUrl({ mime = "image/png", base64 }) {
-  const raw = String(base64 ?? "").replace(/^data:[^;]+;base64,/, "");
-  return `data:${mime};base64,${raw}`;
+export function dataUrl({ mime = null, base64 }) {
+  const resolvedMime = inferMime(base64, mime);
+  const raw = stripBase64(base64);
+  return `data:${resolvedMime};base64,${raw}`;
 }
 
 /** Read width & height from a PNG IHDR chunk (bytes 16..23), or null if not a valid PNG. */
 export function pngDimensions(base64) {
-  const raw = String(base64 ?? "").replace(/^data:[^;]+;base64,/, "");
+  const raw = stripBase64(base64);
   if (raw.length < 32) return null;
   try {
     const bin = atob(raw.slice(0, 36));
@@ -43,9 +63,10 @@ export function pngDimensions(base64) {
  * Validate a capture. Returns the image as the wire shape, or throws with a message the
  * model can read ("too large; ask for a smaller width").
  */
-export function acceptCapture({ base64, mime = "image/png", width = null, height = null, label = "document" } = {}) {
-  const bytes = byteLength(base64);
-  if (!base64) {
+export function acceptCapture({ base64, mime = null, width = null, height = null, label = "document" } = {}) {
+  const clean = stripBase64(base64);
+  const bytes = byteLength(clean);
+  if (!clean) {
     const err = new Error(`the ${label} produced no image data`);
     err.code = "UNSUPPORTED";
     throw err;
@@ -57,10 +78,11 @@ export function acceptCapture({ base64, mime = "image/png", width = null, height
     err.code = "TOO_LARGE";
     throw err;
   }
-  const clean = String(base64).replace(/^data:[^;]+;base64,/, "");
-  const dims = width == null || height == null ? pngDimensions(clean) : null;
-  const w = width ?? dims?.width ?? null;
-  const h = height ?? dims?.height ?? null;
+  const resolvedMime = inferMime(base64, mime);
+  const dims = pngDimensions(clean);
+  // Prefer actual PNG pixel dimensions from IHDR over caller-supplied point dimensions.
+  const w = dims?.width ?? width ?? null;
+  const h = dims?.height ?? height ?? null;
   if ((w && w > MAX_IMAGE_WIDTH) || (h && h > MAX_IMAGE_WIDTH)) {
     const err = new Error(
       `the ${label} image is ${w ?? "?"}×${h ?? "?"} px, over the ${MAX_IMAGE_WIDTH} px limit; capture a smaller range or a lower width`,
@@ -68,20 +90,21 @@ export function acceptCapture({ base64, mime = "image/png", width = null, height
     err.code = "TOO_LARGE";
     throw err;
   }
-  return { mime, base64: clean, bytes, width: w, height: h, label };
+  return { mime: resolvedMime, base64: clean, bytes, width: w, height: h, label };
 }
 
 /**
  * Downscale a data-URL image locally using an in-memory HTMLCanvasElement (zero external
  * libraries, data: URLs only so strict CSP `img-src data:` is never violated).
  */
-export async function canvasResize({ base64, mime = "image/png", maxWidth = MAX_IMAGE_WIDTH, maxBytes = MAX_IMAGE_BYTES } = {}) {
+export async function canvasResize({ base64, mime = null, maxWidth = MAX_IMAGE_WIDTH, maxBytes = MAX_IMAGE_BYTES } = {}) {
   if (typeof document === "undefined" || typeof Image === "undefined") return null;
+  const resolvedMime = inferMime(base64, mime);
   const img = new Image();
   const loaded = await new Promise((resolve) => {
     img.onload = () => resolve(true);
     img.onerror = () => resolve(false);
-    img.src = dataUrl({ mime, base64 });
+    img.src = dataUrl({ mime: resolvedMime, base64 });
   });
   if (!loaded || !(img.width > 0 && img.height > 0)) return null;
   let scale = Math.min(1, maxWidth / Math.max(img.width, img.height));
@@ -92,18 +115,31 @@ export async function canvasResize({ base64, mime = "image/png", maxWidth = MAX_
     canvas.width = w;
     canvas.height = h;
     const ctx = canvas.getContext("2d");
+    if (outMime === "image/jpeg" && typeof ctx.fillRect === "function") {
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+    }
     ctx.drawImage(img, 0, 0, w, h);
     const out = quality === undefined ? canvas.toDataURL(outMime) : canvas.toDataURL(outMime, quality);
-    const clean = String(out).replace(/^data:[^;]+;base64,/, "");
+    const clean = stripBase64(out);
     return { base64: clean, mime: outMime, width: w, height: h, bytes: byteLength(clean) };
   };
-  const png = render(scale, "image/png");
-  if (png.bytes <= maxBytes) return png;
-  for (const [s, q] of [[scale, 0.85], [scale, 0.7], [scale * 0.7, 0.65], [scale * 0.5, 0.55]]) {
-    const jpg = render(s, "image/jpeg", q);
-    if (jpg.bytes <= maxBytes) return jpg;
+  const preferJpeg = /^image\/jpe?g$/i.test(resolvedMime);
+  if (!preferJpeg) {
+    const png = render(scale, "image/png");
+    if (png.bytes <= maxBytes) return png;
   }
-  return render(scale * 0.5, "image/jpeg", 0.5);
+  let best = null;
+  for (const [s, q] of [[scale, 0.85], [scale, 0.7], [scale * 0.7, 0.65], [scale * 0.5, 0.55]]) {
+    best = render(s, "image/jpeg", q);
+    if (best.bytes <= maxBytes) return best;
+  }
+  let curScale = scale * 0.5;
+  for (let step = 0; step < 5 && best.bytes > maxBytes && Math.max(best.width, best.height) > 64; step += 1) {
+    curScale *= 0.7;
+    best = render(curScale, "image/jpeg", 0.5);
+  }
+  return best;
 }
 
 /**
@@ -112,7 +148,7 @@ export async function canvasResize({ base64, mime = "image/png", maxWidth = MAX_
  */
 export async function fitImage({
   base64,
-  mime = "image/png",
+  mime = null,
   width = null,
   height = null,
   maxWidth = MAX_IMAGE_WIDTH,
@@ -120,20 +156,21 @@ export async function fitImage({
   label = "image",
   resize = canvasResize,
 } = {}) {
-  const clean = String(base64 ?? "").replace(/^data:[^;]+;base64,/, "");
-  if (!clean) return acceptCapture({ base64: "", mime, label });
+  const clean = stripBase64(base64);
+  const resolvedMime = inferMime(base64, mime);
+  if (!clean) return acceptCapture({ base64: "", mime: resolvedMime, label });
   const capW = Math.min(Math.max(1, Number(maxWidth) || MAX_IMAGE_WIDTH), MAX_IMAGE_WIDTH);
   const bytes = byteLength(clean);
-  const dims = width != null && height != null ? { width, height } : pngDimensions(clean);
+  const dims = pngDimensions(clean) ?? (width != null && height != null ? { width, height } : null);
   const tooWide = Boolean(dims && (dims.width > capW || dims.height > capW));
-  const needsResize = bytes > maxBytes || tooWide || (dims === null && mime !== "image/png");
+  const needsResize = bytes > maxBytes || tooWide || (dims === null && resolvedMime !== "image/png");
   if (needsResize && typeof resize === "function") {
-    const resized = await resize({ base64: clean, mime, maxWidth: capW, maxBytes });
+    const resized = await resize({ base64: clean, mime: resolvedMime, maxWidth: capW, maxBytes });
     if (resized?.base64) {
       return { ...acceptCapture({ ...resized, label }), resized: true };
     }
   }
-  return { ...acceptCapture({ base64: clean, mime, width, height, label }), resized: false };
+  return { ...acceptCapture({ base64: clean, mime: resolvedMime, width, height, label }), resized: false };
 }
 
 /** Resolve effective vision capability from Settings (`on` | `auto` | `off`) and server model info. */
@@ -152,6 +189,16 @@ export function resolveVision({ visionMode = "on", modelInfo = null } = {}) {
  */
 /** Structural registry of capture content arrays — never serialized on the wire and never confused with user prose. */
 const CAPTURE_CONTENTS = new WeakSet();
+const CAPTURE_CAPTION_RE =
+  /^(?:Here is how the .+ looks now \(.+\)\. Judge the formatting from this image rather than assuming the change worked\.|The .+ as it looks now(?:\s*\(\d+px wide\))?\. Judge the formatting from the image; do not assume the change worked\.)$/;
+
+/** Register an already-constructed or deserialised capture message in CAPTURE_CONTENTS. */
+export function markCapture(message) {
+  if (message?.role === "user" && Array.isArray(message.content)) {
+    CAPTURE_CONTENTS.add(message.content);
+  }
+  return message;
+}
 
 export function imageMessage(capture, { caption = "" } = {}) {
   const content = [
@@ -195,10 +242,18 @@ export const imagesOf = (content) => (Array.isArray(content) ? content.filter((p
 /**
  * A user-role message with an image is one of two things: a capture the *pane* showed the
  * model (a render of the result), or something the *user* attached. They look alike on
- * the wire; CAPTURE_CONTENTS tells them apart structurally so user prose is never misclassified.
+ * the wire; CAPTURE_CONTENTS plus the exact deterministic capture-caption shape tell them
+ * apart both in memory and after JSON/history reloads without misclassifying user prose.
  */
 export function isCapture(message) {
-  return message?.role === "user" && Array.isArray(message.content) && CAPTURE_CONTENTS.has(message.content);
+  if (message?.role !== "user" || !Array.isArray(message.content)) return false;
+  if (CAPTURE_CONTENTS.has(message.content) || message.capture === true) return true;
+  const first = message.content[0];
+  if (first?.type !== "text" || typeof first.text !== "string") return false;
+  if (!CAPTURE_CAPTION_RE.test(first.text)) return false;
+  return message.content.some(
+    (part) => part?.type === "image_url" || (part?.type === "text" && part.text === "[image omitted in saved history]"),
+  );
 }
 
 /** What the user typed, for a message they wrote; null for anything else. */

@@ -325,7 +325,9 @@ test("the workbook's statistics count the things a person asks about", async () 
 // ─────────────────────────────────────────────────────── named ranges and comments
 
 test("a named range is created, listed and deleted by the name that was given", async () => {
-  const { excel } = adapter();
+  const { excel, workbook } = adapter();
+  workbook.names.getItemOrNullObject = (name) =>
+    name === "Total" ? { name, isNullObject: false, load() {}, delete() {} } : { isNullObject: true, load() {} };
   assert.equal((await run(excel, "excel.set_named_range", { name: "Total", address: "A1:B2" })).name, "Total");
   assert.ok((await run(excel, "excel.list_named_ranges")).names.some((n) => n.name === "Rates"));
   assert.deepEqual(await run(excel, "excel.delete_named_range", { name: "Total" }), { deleted: "Total" });

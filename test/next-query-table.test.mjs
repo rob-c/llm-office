@@ -26,7 +26,7 @@ test("after a write: a chart, the formatting, and an audit — in that order", (
 
 test("the chart suggestion names the block that was just written", () => {
   const [first] = prompts("excel", [{ name: "excel.write_range", args: { sheet: "Sales", address: "A1:C9" } }]);
-  assert.equal(first, "Create a clean chart visualizing Sales!A1:C9 on Sales");
+  assert.equal(first, "Create a clean chart visualizing Sales!A1:C9");
 });
 
 test("after a chart: make it a dashboard rather than another chart", () => {
@@ -102,7 +102,7 @@ test("after reading comments and changes: summarise them, then draft replies", (
 });
 
 test("after an edit: audit it, redline it, summarise it", () => {
-  assert.deepEqual(labels("word", [{ name: "word.insert_paragraph", args: {} }]), ["Audit document", "Redline copy-edit", "Add summary"]);
+  assert.deepEqual(labels("word", [{ name: "word.insert_text", args: {} }]), ["Audit document", "Redline copy-edit", "Add summary"]);
 });
 
 // ─────────────────────────────────────────────────────── PowerPoint
@@ -151,7 +151,7 @@ test("a duplicated follow-up is only offered once", () => {
 });
 
 test("the question just asked is not offered back", () => {
-  const asked = "Create a clean chart visualizing Sales!A1:C9 on Sales";
+  const asked = "Create a clean chart visualizing Sales!A1:C9";
   const chips = suggestNextQueries({
     host: "excel",
     actions: [{ name: "excel.write_range", args: { sheet: "Sales", address: "A1:C9" } }],

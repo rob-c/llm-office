@@ -17,11 +17,16 @@ const MAX_TOOL_RESULT_CHARS = 60_000;
 // left to continue, and the turn says so.
 const MAX_CONTINUATIONS = 20;
 const MAX_EMPTY_NUDGES = 3;
+const MAX_REPAIRS = 1;
 // Steered every other repeat, so the nudge is a remark rather than a wall to scroll past.
 const STEER_AFTER = 3;
 
+let synthCallSeq = 0;
+
 const CONTINUE_MESSAGE =
   "Your last reply was cut off by the model's output limit. Continue from exactly where it stopped, without repeating what you already wrote.";
+const EMPTY_CUT_MESSAGE =
+  "Your last reply hit the model's output limit before producing a visible answer or tool call. Be concise and either call the next tool or give the answer directly.";
 const EMPTY_MESSAGE =
   "Your last reply was empty. Continue with the request: if a tool call is the next step, make it; if you have everything you need, give the answer.";
 
@@ -111,6 +116,7 @@ export async function* runAgent({
   const seen = new Map(); // "name\u0000arguments" → { result, count }
   let continuations = 0;
   let emptyNudges = 0;
+  let repairs = 0;
 
   for (let round = 1; ; round++) {
     if (round > maxRounds) {
@@ -178,7 +184,7 @@ export async function* runAgent({
         yield { type: "interrupted", stage: "before-round", dispatched };
         return;
       }
-      if (!failure.transient || attempt > retryAttempts) {
+      if (!failure.transient || failure.retried || attempt > retryAttempts) {
         yield {
           type: "error",
           message: failure.message,
@@ -205,7 +211,7 @@ export async function* runAgent({
     let toolCalls = calls
       .filter(Boolean)
       .filter((c) => c.name)
-      .map((c, i) => ({ id: c.id || `call_${round}_${i}`, name: c.name, args: c.args || "{}" }));
+      .map((c, i) => ({ id: c.id || `call_${round}_${i}_${++synthCallSeq}`, name: c.name, args: c.args || "{}" }));
 
     // Shim path: the model answered in prose containing action blocks.
     if (!toolCalls.length && extractActions && assistant.content) {
@@ -219,13 +225,14 @@ export async function* runAgent({
       if (usable.length) {
         assistant.content = text;
         toolCalls = usable.map((a, i) => ({
-          id: a.id || `shim_${round}_${i}`,
+          id: a.id || `shim_${round}_${i}_${++synthCallSeq}`,
           name: a.verb,
           args: JSON.stringify(a.args ?? {}),
         }));
-      } else if (actions.length && repair) {
+      } else if (actions.length && repair && repairs < MAX_REPAIRS) {
         // Every block was unusable: spend one round asking for the corrected block rather
         // than reporting the breakage and giving up on the turn.
+        repairs += 1;
         messages.push(assistant, { role: "user", content: await repair(actions.filter((a) => a.error).map((a) => `${a.verb ? `${a.verb}: ` : ""}${a.error}`)) });
         yield { type: "repair", blocks: actions.length };
         continue;
@@ -255,9 +262,16 @@ export async function* runAgent({
         let args = {};
         let parseError = null;
         try {
-          args = call.function.arguments ? JSON.parse(call.function.arguments) : {};
+          const parsed = JSON.parse(call.function.arguments);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            parseError = "arguments must be a JSON object";
+          } else {
+            args = parsed;
+          }
         } catch (err) {
-          parseError = `arguments were not valid JSON: ${err.message}`;
+          parseError = cut
+            ? `tool arguments were truncated at the model's output limit (invalid JSON: ${err.message}); retry with a smaller or split call`
+            : `arguments were not valid JSON: ${err.message}`;
         }
         yield { type: "tool_call", id: call.id, name, args };
 
@@ -294,21 +308,13 @@ export async function* runAgent({
             yield { type: "tool_result", id: call.id, name, ok: false, summary: payload.error };
           }
         }
-        let content = JSON.stringify(payload);
-        if (content.length > MAX_TOOL_RESULT_CHARS) {
-          content = JSON.stringify({
-            ok: payload.ok,
-            truncated: true,
-            note: "result too large; read a narrower range",
-            result: String(content).slice(0, MAX_TOOL_RESULT_CHARS),
-          });
-        }
+        let content = serialiseToolPayload(payload, MAX_TOOL_RESULT_CHARS);
         if (payload.ok && readsDocument(name)) content = asDocumentContent(content);
         messages.push({ role: "tool", tool_call_id: call.id, name, content });
 
         // The same call, arguments and result again means the model is circling. There is
         // no cap to run out of, so it is told below rather than cut off.
-        const key = `${name}\u0000${call.function.arguments ?? "{}"}`;
+        const key = `${name}\u0000${call.function.arguments}`;
         const before = seen.get(key);
         let count = 1;
         if (before && before.result === content) count = before.count + 1;
@@ -344,7 +350,16 @@ export async function* runAgent({
       return;
     }
 
-    // No tool call and no text at all. Nudge, and end the turn only if it stays silent.
+    // No tool call and no text at all. If the model spent the whole output budget on
+    // reasoning and hit finish_reason === "length", give a concise continuation nudge.
+    if (cut && continuations < MAX_CONTINUATIONS) {
+      continuations += 1;
+      messages.push({ role: "user", content: EMPTY_CUT_MESSAGE });
+      yield { type: "continued", reason: "length", round };
+      continue;
+    }
+
+    // Otherwise nudge, and end the turn only if it stays silent.
     emptyNudges += 1;
     if (emptyNudges <= MAX_EMPTY_NUDGES) {
       messages.push({ role: "user", content: EMPTY_MESSAGE });
@@ -376,13 +391,41 @@ function eventFailure(event) {
   };
 }
 
+function safeSlice(str, max) {
+  if (str.length <= max) return str;
+  let end = Math.max(0, max);
+  if (end > 0) {
+    const code = str.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return str.slice(0, end);
+}
+
+function serialiseToolPayload(payload, maxChars = MAX_TOOL_RESULT_CHARS) {
+  const full = JSON.stringify(payload);
+  if (full.length <= maxChars) return full;
+  const field = payload.ok ? "result" : "error";
+  const note = payload.ok ? "result too large; read a narrower range" : "error message truncated";
+  const raw = typeof payload[field] === "string" ? payload[field] : JSON.stringify(payload[field] ?? "");
+  const base = { ok: payload.ok, truncated: true, note, [field]: "" };
+  const overhead = JSON.stringify(base).length;
+  let budget = Math.max(0, maxChars - overhead);
+  let out = JSON.stringify({ ...base, [field]: safeSlice(raw, budget) });
+  while (out.length > maxChars && budget > 0) {
+    budget = Math.max(0, budget - Math.ceil((out.length - maxChars) / 2) - 1);
+    out = JSON.stringify({ ...base, [field]: safeSlice(raw, budget) });
+  }
+  return out;
+}
+
 function thrownFailure(err) {
   const detail = typeof err?.detail === "string" && err.detail ? err.detail : "";
   const baseMessage = String(err?.message || err);
   const message = detail && !baseMessage.includes(detail) ? `${baseMessage} ${detail}` : baseMessage;
   const status = Number.isFinite(Number(err?.status)) && Number(err.status) > 0 ? Number(err.status) : null;
   const code = typeof err?.code === "string" && err.code ? err.code : null;
-  return { message, status, code, detail, retryAfterMs: null, transient: isTransient(status, message) };
+  const retryAfterMs = Number.isFinite(err?.retryAfterMs) ? err.retryAfterMs : null;
+  return { message, status, code, detail, retryAfterMs, retried: Boolean(err?.retried), transient: isTransient(status, message) };
 }
 
 function steerMessage(name, count) {
@@ -404,14 +447,18 @@ function preview(value) {
  * Mutates and returns `messages`.
  */
 export function sealToolCalls(messages = [], reason = "stopped before this ran") {
-  const answered = new Set(messages.filter((m) => m?.role === "tool").map((m) => m.tool_call_id));
   for (let i = 0; i < messages.length; i++) {
     const calls = messages[i]?.role === "assistant" ? messages[i].tool_calls ?? [] : [];
+    if (!calls.length) continue;
+    // Only answers in the contiguous tool block immediately following this assistant message count.
+    let at = i + 1;
+    const answered = new Set();
+    while (at < messages.length && messages[at]?.role === "tool") {
+      answered.add(messages[at].tool_call_id);
+      at += 1;
+    }
     const missing = calls.filter((call) => !answered.has(call.id));
     if (!missing.length) continue;
-    // Results go straight after the results that did arrive for this message.
-    let at = i + 1;
-    while (at < messages.length && messages[at]?.role === "tool") at += 1;
     const filler = missing.map((call) => ({
       role: "tool",
       tool_call_id: call.id,
@@ -419,7 +466,6 @@ export function sealToolCalls(messages = [], reason = "stopped before this ran")
       content: JSON.stringify({ ok: false, error: reason }),
     }));
     messages.splice(at, 0, ...filler);
-    for (const call of missing) answered.add(call.id);
   }
   return messages;
 }

@@ -34,10 +34,32 @@ export function stem(word) {
   return w;
 }
 
+function normaliseHost(host) {
+  if (!host) return null;
+  const h = String(host).toLowerCase();
+  return h === "ppt" ? "powerpoint" : h;
+}
+
+function skillAllowedByVerbs(skill, supportedVerbs) {
+  if (!Array.isArray(supportedVerbs) || !supportedVerbs.length) return true;
+  if (skill.name === "ppt-speaker-notes") {
+    return supportedVerbs.includes("ppt.get_notes") || supportedVerbs.includes("ppt.set_notes");
+  }
+  if (Array.isArray(skill.requiresVerbs) && skill.requiresVerbs.length) {
+    return skill.requiresVerbs.every((v) => supportedVerbs.includes(v));
+  }
+  return true;
+}
+
 /** Every word, stemmed, in order (for phrases); and the ones that carry meaning. */
 function tokens(text) {
-  const all = normalise(text).split(/[^a-z0-9+']+/).filter(Boolean).map(stem);
-  return { all, content: all.filter((w) => w.length > 1 && !STOP.has(w)) };
+  const raw = normalise(text).split(/[^a-z0-9+']+/).filter(Boolean);
+  const all = raw.map(stem);
+  const content = raw
+    .filter((w) => w.length > 1 && !STOP.has(w))
+    .map(stem)
+    .filter((w) => w.length > 1 && !STOP.has(w));
+  return { all, content };
 }
 
 const phraseIn = (haystack, phrase) => ` ${haystack.join(" ")} `.includes(` ${phrase.join(" ")} `);
@@ -52,14 +74,16 @@ export function triggersOf(body) {
  * @param {{request: string, host?: string, skills: Array<{name, description, hosts?, keywords?, triggers?}>, limit?: number}} opts
  * @returns {Array<{name, description, score, reason}>}
  */
-export function suggestSkills({ request = "", host = null, skills = [], limit = 2 } = {}) {
+export function suggestSkills({ request = "", host = null, skills = [], supportedVerbs = null, limit = 2 } = {}) {
   const asked = tokens(request);
   if (!asked.content.length) return [];
+  const h = normaliseHost(host);
 
   const scored = [];
   for (const skill of skills) {
-    const hosts = skill.hosts ?? [];
-    if (host && hosts.length && !hosts.includes(host)) continue; // never another host's skill
+    const hosts = (skill.hosts ?? []).map(normaliseHost).filter(Boolean);
+    if (h && hosts.length && !hosts.includes(h)) continue; // never another host's skill
+    if (!skillAllowedByVerbs(skill, supportedVerbs)) continue;
     let score = 0;
     const hits = [];
     const matched = new Set(); // words a keyword already counted, so a name does not count them twice
@@ -79,20 +103,20 @@ export function suggestSkills({ request = "", host = null, skills = [], limit = 
     }
     for (const trigger of skill.triggers ?? []) {
       const t = new Set(tokens(trigger).content.filter((w) => !GENERIC.has(w)));
-      const shared = asked.content.filter((w) => t.has(w));
-      if (new Set(shared).size >= 2) hit(4, `“${trigger}”`);
+      const sharedCount = new Set(asked.content.filter((w) => t.has(w))).size;
+      if (sharedCount >= 2) hit(4 + Math.min(2, sharedCount - 2), `“${trigger}”`);
     }
-    const nameParts = tokens(skill.name.replace(/^(excel|word|ppt|outlook)-/, "")).content;
+    const nameParts = tokens(skill.name.replace(/^(excel|word|ppt|powerpoint|outlook)-/, "")).content;
     for (const w of new Set(asked.content)) if (!GENERIC.has(w) && !matched.has(w) && nameParts.includes(w)) hit(3, w);
     // The description counts too — a skill installed without keywords must still be
     // reachable — but one shared word is an echo; two are a match.
     const described = new Set(tokens(skill.description).content);
     const echoed = [...new Set(asked.content)].filter((w) => !GENERIC.has(w) && described.has(w));
     score += echoed.length;
-    if (echoed.length >= 2) hit(2, echoed.slice(0, 2).join(" "));
+    if (!hits.length && echoed.length >= 2) hit(2, echoed.slice(0, 2).join(" "));
 
     if (!hits.length) continue; // a description echo alone is not a reason to offer a playbook
-    if (host && hosts.includes(host)) score += 1;
+    if (h && hosts.includes(h)) score += 1;
     if (score < 4) continue;
     const unique = [...new Set(hits)].slice(0, 3);
     scored.push({ name: skill.name, description: skill.description, score, reason: `matches ${unique.join(", ")}` });
@@ -106,8 +130,8 @@ export function suggestSkills({ request = "", host = null, skills = [], limit = 
  * the exact playbook immediately without wasting a round-trip (or skipping skills_load).
  * Falls back to lightweight recommendations when the match is moderate or ambiguous.
  */
-export function selectAutoSkill({ request = "", host = null, skills = [] } = {}) {
-  const matches = suggestSkills({ request, host, skills, limit: 2 });
+export function selectAutoSkill({ request = "", host = null, skills = [], supportedVerbs = null } = {}) {
+  const matches = suggestSkills({ request, host, skills, supportedVerbs, limit: 2 });
   if (!matches.length) return { activeSkill: null, recommended: [] };
   const top = matches[0];
   const second = matches[1] ?? null;

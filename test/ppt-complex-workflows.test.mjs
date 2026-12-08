@@ -253,14 +253,13 @@ function makeDeck(opts = {}) {
     },
   };
 
+  let savedImageCb = null;
   const office = {
     context: {
       document: {
         setSelectedDataAsync: (b64, options, cb) => {
           if (opts.imageHang) {
-            if (opts.lateCallbackMs) {
-              setTimeout(() => cb({ status: "succeeded" }), opts.lateCallbackMs);
-            }
+            savedImageCb = cb;
             return;
           }
           const active = slides.find((s) => s.id === selectedSlideIds[0]) ?? slides[0];
@@ -287,7 +286,7 @@ function makeDeck(opts = {}) {
     rasterize: opts.rasterize ?? (async () => "iVBORw0KGgo="),
     imageTimeoutMs: opts.imageTimeoutMs ?? 15000,
   });
-  return { pt, slides, presentation };
+  return { pt, slides, presentation, fireLateCallback: () => savedImageCb?.({ status: "succeeded" }) };
 }
 
 // ── Bug 1: set_slide_background repeat calls & bidirectional contrast warnings
@@ -315,13 +314,12 @@ test("Bug 1: ppt.set_slide_background updates existing backdrop in-place and war
   assert.match(first.contrast_warning, /Dark background #0F172A.*Title 1/);
   assert.match(first.contrast_warning, /NoColor/);
   assert.ok(!first.contrast_warning.includes("WhiteNote"));
+  // Place a textless decorative shape at z-order 0 so backdrop sits at low z-order index 1 (behind text)
+  slides[0].shapes.items.unshift(makeShape("LowDecor", "", { left: 0, top: 0, width: 50, height: 50 }));
   const shapeCountAfterFirst = slides[0].shapes.items.length;
-
-  // Move backdrop away from index 0 to also verify re-sending to back on update
-  slides[0].shapes.items[0].setZOrder("BringToFront");
   assert.notEqual(slides[0].shapes.items[0].name, first.shape);
 
-  // Second call switches to light #F8FAFC: updates existing backdrop in-place (no hidden duplicate!), warns on WhiteNote
+  // Second call switches to light #F8FAFC: updates existing low-z-order backdrop in-place (no hidden duplicate!), warns on WhiteNote
   const second = await pt.execute({ verb: "ppt.set_slide_background", args: { slide: 0, color: "#F8FAFC" } });
   assert.equal(slides[0].shapes.items.length, shapeCountAfterFirst, "no duplicate backdrop stacked");
   assert.equal(second.shape, first.shape);
@@ -331,10 +329,10 @@ test("Bug 1: ppt.set_slide_background updates existing backdrop in-place and war
   assert.match(second.contrast_warning, /Light background #F8FAFC.*WhiteNote/);
   assert.ok(!second.contrast_warning.includes("Title 1"));
 
-  // completeInverse restores previous colour instead of deleting the backdrop
+  // completeInverse restores previous colour instead of deleting the backdrop (propagating slideId)
   assert.deepEqual(
     pt.completeInverse({ verb: "ppt.set_slide_background", args: { slide: 0, color: "#F8FAFC" }, result: second }),
-    { verb: "ppt.set_slide_background", args: { slide: 0, color: "#0F172A" } },
+    { verb: "ppt.set_slide_background", args: { slide: 0, slideId: second.slideId, color: "#0F172A" } },
   );
   assert.deepEqual(
     pt.completeInverse({ verb: "ppt.set_slide_background", args: { index: 0, color: "#F8FAFC" }, result: { replaced_color: "#0F172A" } }),
@@ -756,17 +754,20 @@ test("Bug 8: all verbs honour targetIndex (slide/index), guard NaN, clamp move_s
 
   // duplicate_slide accepts `slide`, handles raw string export, and tracks new slide ID
   const dup = await pt.execute({ verb: "ppt.duplicate_slide", args: { slide: 0 } });
-  assert.deepEqual(dup, { from: 0, index: 1 });
+  assert.equal(dup.from, 0);
+  assert.equal(dup.index, 1);
+  assert.equal(dup.slideId, "copy-3");
 
   // duplicate_slide falls back to from + 1 if inserted slide reuses an ID
   const dupReuse = makeDeck({ slides: 2, reuseDuplicateId: true });
   const dReuse = await dupReuse.pt.execute({ verb: "ppt.duplicate_slide", args: { slide: 0 } });
-  assert.deepEqual(dReuse, { from: 0, index: 1 });
+  assert.equal(dReuse.from, 0);
+  assert.equal(dReuse.index, 1);
 
-  // NaN / float / non-numeric slide index rejected cleanly (never "there is no slide NaN")
-  await assert.rejects(() => pt.execute({ verb: "ppt.read_slide", args: { index: NaN } }), /there is no slide 1/);
-  await assert.rejects(() => pt.execute({ verb: "ppt.read_slide", args: { slide: 1.5 } }), /there is no slide 1/);
-  await assert.rejects(() => pt.execute({ verb: "ppt.move_slide", args: { from: NaN, to: 0 } }), /there is no slide 1/);
+  // NaN / float / non-numeric slide index rejected with CODES.INVALID (never "there is no slide 1")
+  await assert.rejects(() => pt.execute({ verb: "ppt.read_slide", args: { index: NaN } }), /non-negative integer slide index/);
+  await assert.rejects(() => pt.execute({ verb: "ppt.read_slide", args: { slide: 1.5 } }), /non-negative integer slide index/);
+  await assert.rejects(() => pt.execute({ verb: "ppt.move_slide", args: { from: NaN, to: 0 } }), /non-negative integer slide index/);
 
   // move_slide clamps out-of-range `to` and completeInverse uses the actual clamped index
   const moved = await pt.execute({ verb: "ppt.move_slide", args: { from: 0, to: 99 } });
@@ -852,12 +853,12 @@ test("Bug 10: ppt.add_image/add_chart return shape name & time out cleanly; char
   assert.equal(chNoShape.shape, undefined);
 
   // setSelectedDataAsync hang times out instead of deadlocking withLock, and ignores late callback
-  const dHang = makeDeck({ imageHang: true, imageTimeoutMs: 15, lateCallbackMs: 35 });
+  const dHang = makeDeck({ imageHang: true, imageTimeoutMs: 15 });
   await assert.rejects(
     () => dHang.pt.execute({ verb: "ppt.add_image", args: { slide: 0, base64: "QUFB" } }),
     (err) => err.code === CODES.UNSUPPORTED && /timed out/.test(err.message),
   );
-  await new Promise((r) => setTimeout(r, 50));
+  dHang.fireLateCallback();
 
   // chart.js: light pie slice (#D6A82F / #FACC15) gets dark #1F2933 label, pure black #000000 gets #FFFFFF, non-hex defaults #FFFFFF
   const pieSvg = chartSvg(

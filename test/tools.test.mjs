@@ -578,9 +578,9 @@ test("a tool call is read in either shape a client sends it, and refused when it
   const empty = await run({});
   assert.deepEqual(empty, { ok: false, content: "error: no tool named " });
 
-  // insert_text with no text, empty arguments, and arguments that are not a string.
+  // insert_text with no text, empty arguments, and arguments that are not a JSON object.
   assert.equal((await run({ name: "insert_text", arguments: "" })).content, "error: text is required");
-  assert.equal((await run({ name: "insert_text", arguments: 42 })).content, "error: text is required");
+  assert.equal((await run({ name: "insert_text", arguments: 42 })).content, "error: the arguments for insert_text must be a JSON object");
   assert.equal((await run({ name: "insert_text", arguments: "{}" })).content, "error: text is required");
 
   // A host that answers with an address is passed straight through: it knows where it wrote.

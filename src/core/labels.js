@@ -41,11 +41,17 @@ export function normaliseLabel(raw) {
   };
 }
 
+function matchesLabelPrefix(lower, key) {
+  if (!key || !lower.startsWith(key)) return false;
+  if (lower.length === key.length) return true;
+  return !/[a-z0-9]/i.test(lower[key.length]);
+}
+
 /**
  * Map a label (object or name string) to its rank in `order` (0 = least sensitive).
- * Matches case-insensitively with `startsWith` (longest matching entry wins so
- * "Highly Confidential" beats "Confidential"). Unknown names default to the safe
- * "confidential" rank.
+ * Matches case-insensitively with word/separator boundary after the prefix (longest
+ * matching entry wins so "Highly Confidential" beats "Confidential"). Unknown names
+ * default to the safe "confidential" rank.
  */
 export function labelRank(label, order = DEFAULT_ORDER) {
   const name = typeof label === "string" ? label.trim() : String(label?.name ?? "").trim();
@@ -56,7 +62,7 @@ export function labelRank(label, order = DEFAULT_ORDER) {
     .sort((a, b) => b.key.length - a.key.length);
 
   for (const { key, idx } of indexed) {
-    if (lower.startsWith(key)) return idx;
+    if (matchesLabelPrefix(lower, key)) return idx;
   }
   return confidentialRank(order);
 }
@@ -66,7 +72,7 @@ export function isUnknownLabel(label, order = DEFAULT_ORDER) {
   const name = typeof label === "string" ? label.trim() : String(label?.name ?? "").trim();
   if (!name) return false;
   const lower = name.toLowerCase();
-  return !order.some((entry) => lower.startsWith(String(entry).trim().toLowerCase()));
+  return !order.some((entry) => matchesLabelPrefix(lower, String(entry).trim().toLowerCase()));
 }
 
 /**
@@ -122,7 +128,7 @@ export function labelPolicy({
   const unknown = isUnknownLabel(clean, order);
   const extra = unknown ? " (unrecognised label treated as Confidential for safety)" : "";
 
-  if (rank >= cutoff) {
+  if (rank >= cutoff || (unknown && unknownIsRestricted)) {
     const modeBlocked = !reviewOnly.includes(mode);
     const note = modeBlocked
       ? `This document is labelled “${clean.name}”${extra}, which blocks automatic edits in ${mode} mode; switch to Review mode and type DELETE to apply changes.`

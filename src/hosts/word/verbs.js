@@ -22,7 +22,11 @@ def("word", "read_paragraphs", {
     start: { type: "integer", description: "Zero-based. Default 0." },
     count: { type: "integer", description: "Default 20, max 50." },
   },
-  preview: (a) => `Read paragraphs ${a.start ?? 0}–${(a.start ?? 0) + (a.count ?? 20) - 1}`,
+  preview: (a) => {
+    const start = Number(a.start ?? 0);
+    const count = Number(a.count ?? 20);
+    return `Read paragraphs ${start}–${start + count - 1}`;
+  },
 });
 
 def("word", "read_selection", {
@@ -98,7 +102,7 @@ def("word", "read_tables", {
   requires: { set: "WordApi", version: "1.3" },
   description: "Read the document's tables: dimensions and cell text.",
   parameters: { index: { type: "integer", description: "Omit for every table." } },
-  preview: (a) => (a.index === undefined ? "Read all tables" : `Read table ${a.index + 1}`),
+  preview: (a) => (a.index == null ? "Read all tables" : `Read table ${Number(a.index) + 1}`),
 });
 
 
@@ -212,7 +216,7 @@ def("word", "apply_style", {
     index: { type: "integer", description: "Zero-based paragraph index; required when target is 'paragraph'." },
   },
   required: ["style", "target"],
-  preview: (a) => `Apply style “${a.style}” to the ${a.target ?? "selection"}`,
+  preview: (a) => `Apply style “${a.style}” to ${a.target === "paragraph" ? `¶${a.index ?? 0}` : "the selection"}`,
 });
 
 def("word", "set_style_format", {
@@ -288,7 +292,7 @@ def("word", "delete_comment", {
     comment_id: { type: "string" },
     text: { type: "string", description: "Used only to undo a comment just added: its exact text." },
   },
-  preview: (a) => `Delete comment ${a.comment_id ? `#${a.comment_id}` : `“${clip(a.text, 40)}”`}`,
+  preview: (a) => `Delete comment ${a.comment_id !== undefined && a.comment_id !== null && String(a.comment_id) !== "" ? `#${a.comment_id}` : `“${clip(a.text, 40)}”`}`,
 });
 
 def("word", "reply_comment", {
@@ -328,7 +332,15 @@ def("word", "update_headers_footers", {
     header: { type: "string" },
     footer: { type: "string" },
   },
-  preview: (a) => `Set the ${[a.header !== undefined ? "header" : "", a.footer !== undefined ? "footer" : ""].filter(Boolean).join(" and ") || "header or footer"}${Number.isInteger(a.section) ? ` of section ${a.section + 1}` : ""}: “${clip(a.header ?? a.footer, 40)}”`,
+  preview: (a) => {
+    const hasH = a.header !== undefined && a.header !== null;
+    const hasF = a.footer !== undefined && a.footer !== null;
+    const sec = Number.isInteger(a.section) ? ` of section ${a.section + 1}` : "";
+    if (hasH && hasF) return `Set the header and footer${sec}: header “${clip(a.header, 30)}”, footer “${clip(a.footer, 30)}”`;
+    if (hasH) return `Set the header${sec}: “${clip(a.header, 40)}”`;
+    if (hasF) return `Set the footer${sec}: “${clip(a.footer, 40)}”`;
+    return `Update headers and footers${sec}`;
+  },
 });
 
 def("word", "set_table_cell", {
@@ -346,8 +358,8 @@ def("word", "set_table_cell", {
     text_color: { type: "string", description: "The colour of the cell's text, as #RRGGBB." },
     bold: { type: "boolean", description: "Whether the cell's text is bold." },
   },
-  required: ["table", "row", "col", "text"],
-  preview: (a) => `Set table ${(a.table ?? 0) + 1}, row ${(a.row ?? 0) + 1}, column ${(a.col ?? 0) + 1} to “${clip(a.text, 30)}”${a.fill ? `, shaded ${a.fill}` : ""}${a.text_color ? `, text in ${a.text_color}` : ""}${a.bold === undefined ? "" : a.bold ? ", bold" : ", not bold"}`,
+  required: ["table", "row", "col"],
+  preview: (a) => `Set table ${(a.table ?? 0) + 1}, row ${(a.row ?? 0) + 1}, column ${(a.col ?? 0) + 1}${a.text !== undefined && a.text !== null ? ` to “${clip(a.text, 30)}”` : ""}${a.fill ? `, shaded ${a.fill}` : ""}${a.text_color ? `, text in ${a.text_color}` : ""}${a.bold === undefined ? "" : a.bold ? ", bold" : ", not bold"}`,
 });
 
 def("word", "add_table_row", {
@@ -648,7 +660,7 @@ def("word", "fill_content_controls", {
     values: { type: "object", description: "Map of content control tag (or title) → replacement text." },
   },
   required: ["values"],
-  preview: (a) => `Fill ${Object.keys(a.values ?? {}).length} content control(s)`,
+  preview: (a) => `Fill ${Object.keys(a.values ?? a.by_id ?? {}).length} content control(s)`,
 });
 
 def("word", "read_section", {
@@ -679,7 +691,7 @@ def("word", "add_table_column", {
 def("word", "merge_table_cells", {
   risk: RISK.STRUCTURAL,
   reversible: false,
-  requires: { set: "WordApi", version: "1.3" },
+  requires: { set: "WordApi", version: "1.4" },
   description: "Merge a rectangular block of cells inside a Word table (inclusive zero-based row/column coordinates).",
   parameters: {
     table: S.index,

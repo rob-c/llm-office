@@ -36,10 +36,14 @@ export function journalEntry(change, { setId = null, turnIndex = 0, at = new Dat
   };
 }
 
-/** Append every applied change of a changeset, oldest first. */
-export function appendToJournal(journal, changeset, { turnIndex = 0 } = {}) {
-  const applied = changeset.changes.filter((c) => c.state === "applied" && !c.journaled);
-  const entries = applied.map((change) => {
+/** Append every applied change of a changeset, in true execution order (oldest first). */
+export function appendToJournal(journal, changeset, { turnIndex = 0, applied = null } = {}) {
+  const list = Array.isArray(applied)
+    ? applied.filter((c) => c.state === "applied" && !c.journaled)
+    : changeset.changes
+        .filter((c) => c.state === "applied" && !c.journaled)
+        .sort((a, b) => (a.appliedSeq ?? Infinity) - (b.appliedSeq ?? Infinity));
+  const entries = list.map((change) => {
     change.journaled = true;
     return journalEntry(change, { setId: changeset.id, turnIndex });
   });
@@ -78,16 +82,21 @@ export function planUndo({ journal = [], kind = "all", changeId = null } = {}) {
     verb: entry.verb,
     preview: entry.preview,
     risk: entry.risk,
+    tracked: Boolean(entry.tracked),
   }));
   if (blocked.length) {
     const names = blocked.map((b) => b.preview || b.verb).slice(0, 3).join("; ");
+    const allTracked = blocked.every((b) => b.tracked);
+    const reason = allTracked
+      ? `${blocked.length} change${blocked.length === 1 ? "" : "s"} ${blocked.length === 1 ? "was" : "were"} recorded with Track Changes (${names}). Reject ${blocked.length === 1 ? "the revision" : "those revisions"} in Word's Review tab or ask the assistant to reject ${blocked.length === 1 ? "it" : "them"}.`
+      : `${blocked.length} change${blocked.length === 1 ? "" : "s"} cannot be undone (${names}). Ask the assistant to redo the rest, or use the app's own undo.`;
     return {
       ok: false,
       entries: [],
       considered: target,
       inverseChanges: [],
       blocked,
-      reason: `${blocked.length} change${blocked.length === 1 ? "" : "s"} cannot be undone (${names}). Ask the assistant to redo the rest, or use the app's own undo.`,
+      reason,
     };
   }
 
@@ -174,10 +183,23 @@ export function planRedo({ journal = [], kind = "one", changeId = null } = {}) {
   };
 }
 
-/** Put redone entries back in the live set. */
-export function markRedone(journal, entries) {
+/** Put redone entries back in the live set, refreshing inverses from newly applied changes when provided. */
+export function markRedone(journal, entries, appliedChanges = null) {
   const ids = new Set(entries.map((entry) => entry.changeId));
-  return journal.map((entry) => (ids.has(entry.changeId) ? { ...entry, reverted: false, revertedAt: null } : entry));
+  const refreshed = new Map();
+  for (const c of appliedChanges ?? []) {
+    const origId = c.redoOf ?? String(c.id ?? "").replace(/^redo_/, "");
+    if (origId && c.inverse !== undefined) refreshed.set(origId, c.inverse);
+  }
+  return journal.map((entry) => {
+    if (!ids.has(entry.changeId)) return entry;
+    return {
+      ...entry,
+      reverted: false,
+      revertedAt: null,
+      ...(refreshed.has(entry.changeId) ? { inverse: refreshed.get(entry.changeId) } : {}),
+    };
+  });
 }
 
 /** Mark the planned entries reverted once their inverses have been applied. */
@@ -199,9 +221,13 @@ export function describeUndo(plan) {
 export function journalForStorage(journal, max = 40) {
   return journal.slice(-max).map((entry) => ({
     changeId: entry.changeId,
+    setId: entry.setId ?? null,
+    turnIndex: entry.turnIndex ?? 0,
     verb: entry.verb,
     preview: entry.preview,
+    why: entry.why ?? "",
     risk: entry.risk,
+    tracked: Boolean(entry.tracked),
     inverse: entry.inverse,
     at: entry.at,
     reverted: Boolean(entry.reverted),

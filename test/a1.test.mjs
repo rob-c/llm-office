@@ -169,8 +169,8 @@ test("a string that starts with = is a formula only when it is shaped like one",
   assert.equal(looksLikeFormula("=.5*2"), true);
   assert.equal(looksLikeFormula('="a"&"b"'), true);
   assert.equal(looksLikeFormula("=-.5"), true);
-  // A bare range is not an operand in this grammar — "=B1:B4" is text, and the sheet shows it.
-  assert.equal(looksLikeFormula("=B1:B4"), false);
+  // Dynamic-array range formulas ("=B1:B4", "=B2:B10*C2:C10", "=Data!A2:D20") are formulas.
+  assert.equal(looksLikeFormula("=B1:B4"), true);
 });
 
 test("parseRange unescapes doubled apostrophes in quoted sheet names", () => {

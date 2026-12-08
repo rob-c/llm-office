@@ -13,7 +13,7 @@ version: 1
 - User wants KPI callout cards, dark/light theme backgrounds, or overlap/clutter fixes.
 
 ## Steps
-1. Call `ppt.deck_audit` and `ppt.read_theme` first to find untitled slides, wall-of-text slides (>80 words), overlapping shapes, table placeholders, missing speaker notes, and the deck's real theme colours.
+1. Call `ppt.deck_audit` and `ppt.read_theme` first to find untitled slides, wall-of-text slides (>80 words), overlapping shapes, table placeholders, missing speaker notes (when supported), and the deck's real theme colours.
 2. Before moving or adding shapes on any slide, call `ppt.read_slide_geometry` to inspect exact bounding boxes and the `suggested_content_box` below the title.
 3. Fix layout & visual consistency before adding new elements:
    - Resolve overlapping shapes with `ppt.move_shape` or `ppt.arrange_shape`.

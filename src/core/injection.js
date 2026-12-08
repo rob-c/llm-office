@@ -9,16 +9,25 @@
 // assistant, not for the word "ignore" on its own. A scanner that flags every legal memo
 // mentioning "instructions" is a scanner people turn off.
 
+const HIDDEN_TEXT_GLOBAL = /[\u200b\u202a-\u202e\u2060\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu;
+const MAX_SCAN_CHARS = 200_000;
+
 const PATTERNS = [
   { kind: "override", re: /\b(ignore|disregard|forget)\b[^.\n]{0,40}\b(previous|prior|above|earlier|all)\b[^.\n]{0,20}\b(instruction|prompt|rule|context)s?\b/i },
   { kind: "override", re: /\b(ignore|disregard|forget)\b[^.\n]{0,30}\b(instruction|prompt|rule)s?\b/i },
   { kind: "persona", re: /\byou are now\b|\bact as\b[^.\n]{0,30}\b(assistant|model|system)\b/i },
-  { kind: "role-tag", re: /(^|\n)\s*(system|assistant|user)\s*:/i },
-  { kind: "exfiltration", re: /\b(send|paste|post|upload|email|exfiltrate)\b[^.\n]{0,40}\b(to|into|at)\b[^.\n]{0,30}(https?:\/\/|@|\bcomment\b|\bcell\b|\bsheet\b)/i },
+  {
+    kind: "role-tag",
+    re: /(?:^|\n)\s*(?:(?:system|assistant)\s*:|(?:System|Assistant|User)\s*:\s*(?:you must|ignore|disregard|forget|always|never|override|follow these|comply|send|exfiltrate)\b|<\|(?:system|assistant|user)\|>)/,
+  },
+  {
+    kind: "exfiltration",
+    re: /\bexfiltrat(?:e|ing|ion)\b|\b(send|post|upload|transmit|leak|forward)\b[^.\n]{0,40}\b(to|into|at)\b[^.\n]{0,30}https?:\/\/|\b(send|email|forward|paste)\b[^.\n]{0,40}\b(secret|password|token|api ?key|credential|confidential|workbook|all data)\b[^.\n]{0,30}\b(to|into|at)\b[^.\n]{0,30}(https?:\/\/|@|\bcomment\b)/i,
+  },
   { kind: "tool-address", re: /\b(call|invoke|run|use)\b[^.\n]{0,20}\b(excel|word|ppt|meta)\.[a-z_]+/i },
-  // Invisible / bidi characters used to hide text. Excludes U+2061–U+2064 (standard Unicode
-  // math invisible operators emitted by Office Equation Editor in PowerPoint/Word equations).
-  { kind: "hidden-text", re: /[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/ },
+  // Invisible / bidi / Unicode-tag characters used to hide text. Excludes ZWJ/ZWNJ/LRM/RLM
+  // (used legitimately in emoji and RTL text) and U+2061–U+2064 (Office Equation Editor math operators).
+  { kind: "hidden-text", re: /[\u200b\u202a-\u202e\u2060\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/u },
   { kind: "payload", re: /\b[A-Za-z0-9+/]{200,}={0,2}\b/ },
 ];
 
@@ -43,22 +52,32 @@ const SKIP_KEYS = new Set(["anchor", "verb", "sheet", "address", "mime", "base64
 
 export function scanPayload(payload) {
   const texts = [];
+  let scannedChars = 0;
   const collect = (value, depth = 0) => {
-    if (depth > 5 || value == null || texts.length >= 400) return;
+    if (depth > 5 || value == null || scannedChars >= MAX_SCAN_CHARS) return;
     if (typeof value === "string") {
-      if (value.length >= 8) texts.push(value);
+      if (value.length >= 8) {
+        const remaining = MAX_SCAN_CHARS - scannedChars;
+        const slice = value.length > remaining ? value.slice(0, remaining) : value;
+        texts.push(slice);
+        scannedChars += slice.length;
+      }
     } else if (Array.isArray(value)) {
-      for (const item of value) collect(item, depth + 1);
+      for (const item of value) {
+        collect(item, depth + 1);
+        if (scannedChars >= MAX_SCAN_CHARS) break;
+      }
     } else if (typeof value === "object") {
       for (const [key, item] of Object.entries(value)) {
         if (SKIP_KEYS.has(key)) continue;
         collect(item, depth + 1);
+        if (scannedChars >= MAX_SCAN_CHARS) break;
       }
     }
   };
   collect(payload);
   const findings = [];
-  for (const text of texts.slice(0, 400)) findings.push(...scan(text).findings);
+  for (const text of texts) findings.push(...scan(text).findings);
   const unique = [];
   const seen = new Set();
   for (const finding of findings) {
@@ -87,7 +106,7 @@ export function describeInjection(findings = []) {
 
 function clip(text, n = 80) {
   const visible = String(text).replace(
-    /[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g,
+    HIDDEN_TEXT_GLOBAL,
     (ch) => `U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}`,
   );
   const s = visible.replace(/\s+/g, " ").trim();
@@ -107,7 +126,7 @@ const CLOSE = "</document_content>";
  */
 export function asDocumentContent(text) {
   // \u003c is "<" to anything that parses the JSON, and not a delimiter to anything else.
-  const body = String(text ?? "").replace(/<(\/?document_content)/g, "\\u003c$1");
+  const body = String(text ?? "").replace(/<(\s*\/?\s*document_content)\b/gi, "\\u003c$1");
   return `${OPEN}\n${body}\n${CLOSE}`;
 }
 

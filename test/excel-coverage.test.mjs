@@ -732,7 +732,7 @@ test("write_range handles literals, formula promotion, text notes (1, 2, >20), l
   assert.match(mix.note, /^1 cell starts with =/);
   const valWrite = written.find((w) => w.prop === "values").val;
   assert.equal(valWrite[0][1], "'=see note");
-  assert.equal(valWrite[0][2], "+44 131 650 1000");
+  assert.equal(valWrite[0][2], "'+44 131 650 1000");
   assert.equal(valWrite[1][0], "'- N/A");
   assert.equal(valWrite[1][1], "'@handle");
   assert.equal(valWrite[1][2], "+123.45");
@@ -1105,11 +1105,12 @@ test("table verbs cover insert/delete rows, missing headers, worksheet fallbacks
   sheets[0].tables.items.push(t1, tNoWs);
   const excel = createExcelAdapter({ Excel });
 
-  // add_table_row at valid index & scalar values
+  // add_table_row at valid index, append array, and reject non-array values (ER2-24)
   const added = await run(excel, "excel.add_table_row", { table: "Sales", index: 0, values: ["East", 50] });
   assert.equal(added.index, 0);
-  const addedScalar = await run(excel, "excel.add_table_row", { table: "Sales", values: "West" });
-  assert.equal(addedScalar.rows, 4);
+  await assert.rejects(() => run(excel, "excel.add_table_row", { table: "Sales", values: "West" }), /non-empty values array/);
+  const addedEnd = await run(excel, "excel.add_table_row", { table: "Sales", values: ["West", 75] });
+  assert.equal(addedEnd.rows, 4);
 
   // delete_table_row valid, out of bounds, and missing row.values
   const delOk = await run(excel, "excel.delete_table_row", { table: "Sales", index: 0 });
@@ -1195,10 +1196,12 @@ test("move_sheet, create_slicer, add_image, commentOn error, and set_named_range
   });
   await assert.rejects(() => run(createExcelAdapter({ Excel: errExcel.Excel }), "excel.delete_comment", { cell: "Z9" }), /there is no comment on Z9/);
 
-  // set_named_range updating an existing name
-  workbook.names.items.push({ name: "TaxRate", formula: "=Sheet1!A1", isNullObject: false, load() {} });
+  // set_named_range updating an existing name (delete + re-add for ExcelApi 1.3 compatibility)
+  let deletedOld = false;
+  workbook.names.items.push({ name: "TaxRate", formula: "=Sheet1!A1", isNullObject: false, load() {}, delete() { deletedOld = true; } });
   const updatedName = await run(excel, "excel.set_named_range", { name: "TaxRate", address: "B2" });
   assert.equal(updatedName.updated, true);
+  assert.equal(deletedOld, true);
 });
 
 test("conditional_format, data_validation, filter, set_borders, set_page_setup, find_and_replace, and group guards", async () => {
@@ -1245,10 +1248,10 @@ test("find_errors finds errors, caps at max across sheets, and flags truncated s
   assert.equal(capped.errors[0].formula, "=1/0");
   assert.equal(capped.errors[1].formula, null);
 
-  // Truncated sheet note
+  // Truncated sheet note (>25,000 cells in banded fallback)
   const big = makeSheet("Big");
-  big.getRange = () => makeRange({ address: "Big!A1:A2500", rowCount: 2500, columnCount: 1 });
-  big.getRangeByIndexes = () => makeRange({ address: "Big!A1:A2", values: [["#VALUE!"]], formulas: [["#VALUE!"]], rowCount: 1, columnCount: 1 });
+  big.getUsedRangeOrNullObject = () => makeRange({ address: "Big!A1:A28000", rowCount: 28000, columnCount: 1 });
+  big.getRange = () => makeRange({ address: "Big!A1:A2", values: [["#VALUE!"]], formulas: [["#VALUE!"]], rowCount: 1, columnCount: 1 });
   const bigRes = await run(createExcelAdapter({ Excel: makeExcel({ sheets: [big] }).Excel }), "excel.find_errors", { sheet: "Big" });
   assert.match(bigRes.note, /too large to read whole/);
 });
@@ -1308,14 +1311,14 @@ test("trace covers direct precedents (>12, multi-cell, formula, empty addresses)
   assert.equal((await run(excel, "excel.trace", { cell: "Z1" })).cells.length, 1);
   assert.equal((await run(excel, "excel.trace", { cell: "A1" })).cells.length, 0);
 
-  // getDirectDependents throws -> returns empty cells; missing method -> UNSUPPORTED
+  // getDirectDependents throws ItemNotFound -> returns empty cells; missing method -> UNSUPPORTED
   sheets[0].getRange = () => makeRange({
     address: "Sheet1!A1",
     rowCount: 1,
     columnCount: 1,
     values: [[10]],
     formulas: [[10]],
-    extra: { getDirectDependents: () => { throw new Error("none"); } },
+    extra: { getDirectDependents: () => { throw Object.assign(new Error("ItemNotFound"), { code: "ItemNotFound" }); } },
   });
   assert.deepEqual((await run(excel, "excel.trace", { cell: "A1", direction: "dependents" })).cells, []);
 
@@ -1392,7 +1395,7 @@ test("read_workbook_stats catches table/chart errors; inspect_formulas, dependen
   statsSheets[0].tables.load = () => { throw new Error("no tables"); };
   statsSheets[0].charts.load = () => { throw new Error("no charts"); };
   const stats = await run(createExcelAdapter({ Excel: statsExcel }), "excel.read_workbook_stats");
-  assert.deepEqual(stats, { sheets: 1, cells: 4, tables: 0, charts: 0 });
+  assert.deepEqual(stats, { sheets: 1, cells: 4, formulas: 0, tables: 0, charts: 0 });
 
   // inspect_formulas: undefined rowIndex/columnIndex, errors (formula & value), hardcoded in formula cols (all 3 conditions)
   const { Excel: inspExcel, sheets: inspSheets } = makeExcel();
@@ -1545,13 +1548,12 @@ test("configure_chart_series covers numeric/name lookup, colours, labels, axis g
   await assert.rejects(() => run(excel, "excel.configure_chart_series", { chart: "Ghost" }), /no chart “Ghost”/);
   await assert.rejects(() => run(excel, "excel.configure_chart_series", { chart: 0, series_index: 5 }), /no series at index 5/);
 
-  // Full configuration via numeric chart index + explicit series_index
+  // Full configuration via numeric chart index + explicit series_index (Column chart: no show_percentage)
   const r1 = await run(excel, "excel.configure_chart_series", {
     chart: 0,
     series_index: 0,
     color: "#1B5E20",
     show_data_labels: true,
-    show_percentage: true,
     show_category: true,
     number_format: "0.0%",
     axis_group: "Secondary",
@@ -1559,7 +1561,17 @@ test("configure_chart_series covers numeric/name lookup, colours, labels, axis g
   });
   assert.equal(r1.series_name, "Revenue");
   assert.equal(chart.series.items[0].axisGroup, "Secondary");
-  assert.equal(chart.series.items[0].dataLabels.showPercentage, true);
+  assert.equal(chart.series.items[0].dataLabels.linkNumberFormat, false);
+
+  // Pie chart accepts show_percentage: true; Column chart refuses it
+  await assert.rejects(
+    () => run(excel, "excel.configure_chart_series", { chart: 0, show_percentage: true }),
+    /show_percentage is only supported on Pie and Doughnut/,
+  );
+  const pieChart = makeChart("Pie1", "Pie");
+  sheets[0].charts.items.push(pieChart);
+  await run(excel, "excel.configure_chart_series", { chart: "Pie1", show_percentage: true });
+  assert.equal(pieChart.series.items[0].dataLabels.showPercentage, true);
 
   // Lookup by numeric string "0", Primary axis, trendline "none" (deletes items)
   const r2 = await run(excel, "excel.configure_chart_series", {
@@ -1614,11 +1626,11 @@ test("Excel freeze_panes axis methods, new conditional_format rules, chart bound
   };
   const excel = createExcelAdapter({ Excel });
 
-  // freeze_panes: A2 -> freezeRows(1), B1 -> freezeColumns(1), B2 -> freezeAt("B2")
+  // freeze_panes: A2 -> freezeRows(1), B1 -> freezeColumns(1), B2 -> freezeAt(0,0,1,1 = A1:A1)
   await run(excel, "excel.freeze_panes", { address: "A2" });
   await run(excel, "excel.freeze_panes", { address: "B1" });
   await run(excel, "excel.freeze_panes", { address: "B2" });
-  assert.deepEqual(freezeCalls, [["rows", 1], ["cols", 1], ["at", "Sheet1!B2"]]);
+  assert.deepEqual(freezeCalls, [["rows", 1], ["cols", 1], ["at", "Sheet1!A1:A1"]]);
 
   // conditional_format: above_average, below_average, custom_formula (with/without =, and missing)
   await run(excel, "excel.conditional_format", { address: "C2:C10", rule: "above_average" });
@@ -1668,12 +1680,16 @@ test("Bug 1: format_range & set_number_format write 2D numberFormat matrices, gu
   };
   const excel = createExcelAdapter({ Excel });
 
-  // Capture undo BEFORE formatting: preserves 2D numberFormat, General alignment, and font_size
-  const inv = await excel.captureInverse({ verb: "excel.format_range", args: { sheet: "Sheet1", address: "A1:B2", bold: true } });
+  // Capture undo BEFORE formatting: only emits requested props, preserving 2D numberFormat, General alignment, and font_size
+  const inv = await excel.captureInverse({
+    verb: "excel.format_range",
+    args: { sheet: "Sheet1", address: "A1:B2", bold: true, number_format: "$#,##0.00", horizontal_alignment: "Justify", font_size: 14 },
+  });
   assert.equal(inv.verb, "excel.format_range");
   assert.deepEqual(inv.args.number_format, [["General", "0.0%"], ["#,##0", "General"]]);
   assert.equal(inv.args.horizontal_alignment, "General");
   assert.equal(inv.args.font_size, 12);
+  assert.equal("italic" in inv.args, false);
 
   // Applying a scalar number_format expands it to a 2x2 matrix on range.numberFormat
   await run(excel, "excel.format_range", { address: "A1:B2", number_format: "$#,##0.00", horizontal_alignment: "Justify" });
@@ -1708,6 +1724,13 @@ test("Bug 2: Undo of clean_range / convert_to_values reconstructs full 2D formul
         address: "'Q1 ''26 Ops'!A1:B2",
         values: [["02138", 20], ["=TBD", "- N/A"]],
         formulas: [["'02138", "=A1*2"], ["'=TBD", "'- N/A"]],
+      });
+    }
+    if (addr === "A1:B1") {
+      return makeRange({
+        address: "'Q1 ''26 Ops'!A1:B1",
+        values: [["onlyTopLeft", ""]],
+        formulas: [["onlyTopLeft", ""]],
       });
     }
     return makeRange({
@@ -1923,24 +1946,40 @@ test("Bug 5: move_range uses native moveTo when available and preserves overlapp
   ]);
 });
 
-test("Bug 6: set_named_range keeps absolute $ references on updates (cell, range, column, row)", async () => {
+test("Bug 6: set_named_range redefines existing names via delete() + add() for ExcelApi 1.3 compatibility", async () => {
   const sOps = makeSheet("Q1 '26 Ops");
   const { Excel, workbook } = makeExcel({ sheets: [sOps] });
-  const existing = { name: "TaxRate", formula: "='Q1 ''26 Ops'!$A$1", visible: true, isNullObject: false, load() {} };
+  const events = [];
+  const existing = {
+    name: "TaxRate",
+    formula: "='Q1 ''26 Ops'!$A$1",
+    visible: true,
+    isNullObject: false,
+    load() {},
+    delete() { events.push(["delete", "TaxRate"]); },
+  };
   workbook.names.items.push(existing);
+  const origAdd = workbook.names.add.bind(workbook.names);
+  workbook.names.add = (name, range) => {
+    events.push(["add", name, range.address]);
+    return origAdd(name, range);
+  };
   const excel = createExcelAdapter({ Excel });
 
-  await run(excel, "excel.set_named_range", { name: "TaxRate", address: "'Q1 ''26 Ops'!B2" });
-  assert.equal(existing.formula, "='Q1 ''26 Ops'!$B$2");
-
+  await run(excel, "excel.set_named_range", { name: " TaxRate ", address: "'Q1 ''26 Ops'!B2" });
   await run(excel, "excel.set_named_range", { name: "TaxRate", sheet: "Q1 '26 Ops", address: "B2:D9" });
-  assert.equal(existing.formula, "='Q1 ''26 Ops'!$B$2:$D$9");
-
   await run(excel, "excel.set_named_range", { name: "TaxRate", sheet: "Q1 '26 Ops", address: "B:C" });
-  assert.equal(existing.formula, "='Q1 ''26 Ops'!$B:$C");
-
   await run(excel, "excel.set_named_range", { name: "TaxRate", sheet: "Q1 '26 Ops", address: "2:5" });
-  assert.equal(existing.formula, "='Q1 ''26 Ops'!$2:$5");
+  assert.deepEqual(events, [
+    ["delete", "TaxRate"],
+    ["add", "TaxRate", "Q1 '26 Ops!B2"],
+    ["delete", "TaxRate"],
+    ["add", "TaxRate", "Q1 '26 Ops!B2:D9"],
+    ["delete", "TaxRate"],
+    ["add", "TaxRate", "Q1 '26 Ops!B:C"],
+    ["delete", "TaxRate"],
+    ["add", "TaxRate", "Q1 '26 Ops!2:5"],
+  ]);
 });
 
 test("Bug 7: goal_seek handles NaN domain errors, cross-sheet inputs, and refuses formula-bearing input cells", async () => {

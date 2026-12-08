@@ -255,7 +255,7 @@ test("a failed change is recorded as failed, with the code and the message", asy
   await executeOne(doc, change);
   assert.equal(change.state, "failed");
   assert.equal(change.error.message, "the sheet is read-only");
-  assert.equal(change.error.code, CODES.API);
+  assert.equal(change.error.code, CODES.READ_ONLY);
 });
 
 test("the pane is told about each applied and each failed change", async () => {

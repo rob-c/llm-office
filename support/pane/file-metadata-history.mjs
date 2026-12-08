@@ -124,9 +124,9 @@ await openHistory();
 const allBtn = () => document.querySelectorAll("button").find((b) => /^All \(/.test(b.textContent));
 const thisFileBtn = () => document.querySelectorAll("button").find((b) => b.textContent === "This file");
 allBtn().click();
-await waitFor(() => allBtn()?.classList.contains("on"), "All filter selected");
+await waitFor(() => allBtn()?.classList.contains("active"), "All filter selected");
 thisFileBtn().click();
-await waitFor(() => thisFileBtn()?.classList.contains("on"), "This file filter selected");
+await waitFor(() => thisFileBtn()?.classList.contains("active"), "This file filter selected");
 
 // 4. Passphrase input + in-file save toggle (first with saveAsync failing, then succeeding with passphrase, then without passphrase)
 const passInput = () => document.querySelectorAll("input").find((n) => n.type === "password");
@@ -235,16 +235,11 @@ await waitFor(() => /Exported passphrase-encrypted/.test(textOf(app())), "export
 for (const fn of revokeCallbacks.splice(0)) fn();
 
 URL.createObjectURL = () => {
-  throw {};
-};
-exportBtn().click();
-await waitFor(() => /Could not export conversation archive/.test(textOf(app())), "raw export error notice");
-
-URL.createObjectURL = () => {
   throw new Error("blob blocked");
 };
 exportBtn().click();
-await waitFor(() => /blob blocked/.test(textOf(app())), "export error notice");
+await waitFor(() => Boolean(document.getElementById("history-export-json")), "inline copyable JSON fallback appears");
+assert.match(textOf(app()), /Download unavailable here/);
 URL.createObjectURL = origCreate;
 URL.revokeObjectURL = origRevoke;
 

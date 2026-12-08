@@ -50,11 +50,14 @@ function normaliseTheme(raw) {
       .map(([k, v]) => `${k}: ${String(v).trim()}`)
       .slice(0, 8);
   }
-  const rawFonts = raw.fonts && typeof raw.fonts === "object"
-    ? Object.entries(raw.fonts)
-        .filter(([, v]) => String(v ?? "").trim())
-        .map(([k, v]) => `${k}: ${String(v).trim()}`)
-    : [];
+  let rawFonts = [];
+  if (Array.isArray(raw.fonts)) {
+    rawFonts = raw.fonts.map((v) => String(v ?? "").trim()).filter(Boolean);
+  } else if (raw.fonts && typeof raw.fonts === "object") {
+    rawFonts = Object.entries(raw.fonts)
+      .filter(([, v]) => String(v ?? "").trim())
+      .map(([k, v]) => `${k}: ${String(v).trim()}`);
+  }
   if (!name && !palette.length && !rawFonts.length) return null;
   return { name, palette, fonts: rawFonts };
 }
@@ -144,7 +147,8 @@ export function styleProfileClause(profile, { limit = 6 } = {}) {
     } else {
       lines.push(`Paragraph style at selection: "${profile.selectionStyle}".`);
     }
-  } else if (styles.length) {
+  }
+  if (styles.length) {
     const listed = styles.slice(0, 4).map((s) => `"${s.name}" (${s.count})`).join(", ");
     lines.push(`Document styles in use: ${listed}.`);
   }

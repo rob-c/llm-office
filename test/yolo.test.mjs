@@ -31,7 +31,7 @@ test("the warning starts one minute out", () => {
 });
 
 test("arming sets an expiry from the time it is given, not from the wall clock", () => {
-  assert.deepEqual(armYolo({ now: 1000, ttlMs: 5000 }), { expiresAt: 6000, documentVersion: null });
+  assert.deepEqual(armYolo({ now: 1000, ttlMs: 5000 }), { expiresAt: 6000, documentVersion: null, ttlMs: 5000 });
 });
 
 test("arming with no arguments still produces a live expiry", () => {

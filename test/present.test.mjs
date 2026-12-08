@@ -20,7 +20,7 @@ const change = (over = {}) => ({ id: "c1", verb: "excel.write_range", args: { sh
 // ─────────────────────────────────────────────────────── targets
 
 test("an Excel change targets the sheet it names", () => {
-  assert.deepEqual(targetOf({ verb: "excel.write_range", args: { sheet: "Q1" } }), { key: "excel:Q1", label: "Q1" });
+  assert.deepEqual(targetOf({ verb: "excel.write_range", args: { sheet: "Q1" } }), { key: "excel:q1", label: "Q1" });
 });
 
 test("an Excel change with no sheet targets the active sheet", () => {
@@ -28,7 +28,7 @@ test("an Excel change with no sheet targets the active sheet", () => {
 });
 
 test("an Excel change that writes elsewhere targets the destination", () => {
-  assert.equal(targetOf({ verb: "excel.copy_range", args: { dest_sheet: "Archive" } }).key, "excel:Archive");
+  assert.equal(targetOf({ verb: "excel.copy_range", args: { dest_sheet: "Archive" } }).key, "excel:archive");
 });
 
 test("a PowerPoint change targets its slide, counted from one for the reader", () => {
@@ -115,7 +115,8 @@ test(`past ${GROUP_MAX} changes it is one bulk entry that expands`, () => {
   const changes = Array.from({ length: GROUP_MAX + 1 }, (_, i) => change({ id: `c${i}` }));
   const out = presentChanges(changes);
   assert.equal(out.mode, "bulk");
-  assert.deepEqual(out.groups, []);
+  assert.equal(out.groups.length, 1);
+  assert.equal(out.groups[0].changes.length, GROUP_MAX + 1);
   assert.match(out.summary, new RegExp(`^Review ${GROUP_MAX + 1} changes`));
 });
 
