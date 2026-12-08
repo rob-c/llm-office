@@ -110,6 +110,11 @@ body {
   max-width: 100%;
 }
 
+/* Reserve top-right clearance for Office's native floating 'i' (Personality Menu) overlay. */
+.app:not([data-host="generic"]) .topbar {
+  padding-right: 44px;
+}
+
 .brand {
   display: inline-flex;
   align-items: center;
@@ -212,10 +217,13 @@ body {
   background: var(--warn-soft);
 }
 
-@media (max-width: 350px) {
+@media (max-width: 380px) {
   .topbar {
     gap: 3px;
     padding: 5px 6px;
+  }
+  .app:not([data-host="generic"]) .topbar {
+    padding-right: 44px;
   }
   .brand {
     font-size: 12px;
@@ -224,9 +232,6 @@ body {
   }
   .brand-name {
     display: none;
-  }
-  .label-chip {
-    max-width: 72px;
   }
   .model-pill {
     padding: 2px 6px;
@@ -238,6 +243,15 @@ body {
   .topbar-actions .icon-button {
     padding: 2px 5px;
     font-size: 11px;
+  }
+}
+
+@media (max-width: 350px) {
+  .brand-name {
+    display: none;
+  }
+  .label-chip {
+    max-width: 96px;
   }
 }
 
@@ -316,11 +330,27 @@ body {
 .mode-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px 6px;
   padding: 5px 8px;
   border-bottom: 1px solid var(--line);
   background: var(--bg);
   flex-wrap: wrap;
+}
+
+.mode-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  min-width: 0;
+  max-width: 100%;
+  flex-wrap: nowrap;
+}
+
+.mode-meta .label-status {
+  padding-right: 6px;
+  border-right: 1px solid var(--line);
+  font-size: 11px;
 }
 
 .segmented {
@@ -484,7 +514,7 @@ button.small {
   border-color: var(--line);
 }
 
-input,
+input:not([type="checkbox"]),
 select,
 textarea {
   font: inherit;
@@ -496,12 +526,45 @@ textarea {
   width: 100%;
 }
 
+input[type="checkbox"] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  padding: 0;
+  margin: 0;
+  border: 1.5px solid var(--muted);
+  border-radius: 4px;
+  background: var(--bg);
+  flex: none;
+  cursor: pointer;
+  display: inline-grid;
+  place-content: center;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+input[type="checkbox"]:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+input[type="checkbox"]:checked::after {
+  content: "";
+  width: 4px;
+  height: 8px;
+  border: solid var(--accent-fg);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg) translate(-0.5px, -0.5px);
+}
+
 /* ── layout ─────────────────────────────────────────────────────────────── */
 
 .pane {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow: auto;
+  overflow-wrap: anywhere;
   padding: 12px;
 }
 
@@ -545,6 +608,8 @@ h3 {
   padding: 10px;
   margin-bottom: 10px;
   background: var(--surface);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .card p {
@@ -630,7 +695,8 @@ h3 {
 }
 
 .field.checkbox input {
-  width: auto;
+  width: 15px;
+  height: 15px;
   margin-top: 2px;
 }
 
@@ -699,6 +765,12 @@ h3 {
   flex-direction: column;
   gap: 7px;
   margin-bottom: 2px;
+}
+
+.skills-card .row select {
+  flex: none;
+  width: auto;
+  max-width: 44%;
 }
 
 .skill-chip-label {
@@ -787,6 +859,17 @@ h3 {
 .history-item-actions button {
   padding: 3px 7px;
   font-size: 11px;
+}
+
+@media (max-width: 380px) {
+  .history-item {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+  .history-item-actions {
+    justify-content: flex-end;
+  }
 }
 
 .history-changelog {
@@ -982,16 +1065,23 @@ h3 {
   user-select: none;
 }
 
+.trace-block summary::-webkit-details-marker,
+.activity-drawer summary::-webkit-details-marker,
+.capture-preview summary::-webkit-details-marker {
+  display: none;
+}
+
 .trace-block summary::before,
 .activity-drawer summary::before {
-  content: "▸ ";
+  content: "▸";
   display: inline-block;
+  margin-right: 5px;
   transition: transform 120ms ease;
 }
 
 .trace-block[open] summary::before,
 .activity-drawer[open] summary::before {
-  content: "▾ ";
+  content: "▾";
 }
 
 .activity-drawer.has-error summary {
@@ -1240,15 +1330,12 @@ h3 {
 
 .msg .body th,
 .msg .body td {
+  border: 1px solid var(--line);
+  padding: 3px 5px;
+  font-size: 11px;
+  text-align: left;
   word-break: normal;
   overflow-wrap: break-word;
-}
-
-.msg .body th,
-.msg .body td {
-  border: 1px solid var(--line);
-  padding: 3px 6px;
-  text-align: left;
 }
 
 .msg .body th {
@@ -1317,10 +1404,10 @@ h3 {
 }
 
 .review-check {
-  width: auto;
-  margin-top: 3px;
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
   flex: none;
-  accent-color: var(--accent);
 }
 
 .review-item-main {
@@ -1771,14 +1858,53 @@ h3 {
   border-color: var(--line);
 }
 
+@media (max-width: 340px) {
+  .composer-actions {
+    gap: 2px;
+  }
+  .tool-btn {
+    padding: 2px 4px;
+    font-size: 10.5px;
+  }
+  .composer-actions #send,
+  .composer-actions #stop {
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 300px) {
+  .composer {
+    padding: 6px 6px 7px;
+  }
+  .composer-actions {
+    gap: 1px;
+  }
+  .tool-btn {
+    padding: 2px 3px;
+    font-size: 10px;
+  }
+  .composer-actions #send,
+  .composer-actions #stop {
+    padding: 3px 7px;
+    font-size: 11px;
+  }
+}
+
 /* ── keyboard-navigable @mention & /skill popup ─────────────────────────── */
 
 .popup-menu {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: calc(100% + 4px);
+  z-index: 40;
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: var(--bg);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
-  max-height: 185px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+  max-height: 210px;
+  padding-bottom: 4px;
   overflow: auto;
   display: flex;
   flex-direction: column;

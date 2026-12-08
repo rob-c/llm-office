@@ -889,19 +889,6 @@ function headerEl() {
     state.savedHistory.length ? `↺ ${state.savedHistory.length}` : "↺",
   );
 
-  const labelChip =
-    state.labelStatus === "available" && state.label
-      ? h(
-          "span",
-          {
-            class: `label-chip${currentLabelPolicy().restricted ? " restricted" : ""}`,
-            id: "label-chip",
-            title: state.label.tooltip || `Sensitivity label: ${state.label.name}`,
-          },
-          state.label.name,
-        )
-      : null;
-
   return h(
     "header",
     { class: "topbar" },
@@ -911,7 +898,6 @@ function headerEl() {
       h("span", { class: "brand-mark", "aria-hidden": "true", html: LOGO_MARK_SVG }),
       h("span", { class: "brand-name" }, "llm-office"),
     ),
-    labelChip,
     h("div", { class: "model-wrap" }, modelPill, profilePopover),
     h(
       "nav",
@@ -1317,7 +1303,7 @@ function settingsView() {
       { class: "row" },
       h("input", {
         type: "text",
-        placeholder: "Profile name (e.g. Local Ollama, Work GPU)",
+        placeholder: "Profile name (e.g. Local)",
         oninput: (e) => {
           profileNameValue = e.target.value;
         },
@@ -1615,7 +1601,7 @@ function settingsView() {
       { class: "row" },
       h("input", {
         type: "text",
-        placeholder: "/command (e.g. house-style)",
+        placeholder: "/command (e.g. audit)",
         oninput: (e) => {
           skillCmd = e.target.value;
         },
@@ -2010,18 +1996,34 @@ function modeBarEl() {
         )
       : null;
 
+  const labelBadge =
+    state.labelStatus === "available" && state.label
+      ? h(
+          "span",
+          {
+            class: `label-chip${currentLabelPolicy().restricted ? " restricted" : ""}`,
+            id: "label-chip",
+            title: state.label.tooltip || `Sensitivity label: ${state.label.name}`,
+          },
+          state.label.name,
+        )
+      : state.labelStatus === "unavailable"
+        ? h("span", { class: "label-status muted small", id: "label-status", title: state.labelReason }, "Labels unavailable")
+        : null;
+
   return h(
     "div",
     { class: "mode-bar", id: "mode-bar" },
     h("div", { class: "segmented", role: "group", "aria-label": "Editing mode" }, ...segments),
     trackToggle,
-    h("span", { class: "spacer" }),
-    state.labelStatus === "unavailable"
-      ? h("span", { class: "label-status muted small", id: "label-status", title: state.labelReason }, "Labels unavailable")
-      : null,
-    canEdit
-      ? h("span", { class: "tools-badge", title: `${hostLabel(state.hostKind)} · ${state.supportedVerbs.length} supported tools` }, `${hostLabel(state.hostKind)} · ${state.supportedVerbs.length}`)
-      : h("button", { type: "button", class: "link small", onclick: () => show("settings") }, "Enable edits"),
+    h(
+      "div",
+      { class: "mode-meta" },
+      labelBadge,
+      canEdit
+        ? h("span", { class: "tools-badge", title: `${hostLabel(state.hostKind)} · ${state.supportedVerbs.length} supported tools` }, `${hostLabel(state.hostKind)} · ${state.supportedVerbs.length}`)
+        : h("button", { type: "button", class: "link small", onclick: () => show("settings") }, "Enable edits"),
+    ),
   );
 }
 
@@ -4409,7 +4411,7 @@ function historyView() {
         h("input", {
           type: "password",
           value: state.filePassphrase,
-          placeholder: "Leave blank for automatic anti-indexing AES-256-GCM",
+          placeholder: "Optional passphrase (blank = auto)",
           autocomplete: "off",
           oninput: (e) => {
             state.filePassphrase = e.target.value;

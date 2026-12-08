@@ -1325,5 +1325,10 @@ if (SCENARIO) {
     assert.match(css, /\.ghost-kbd\s*\{[^}]*white-space:\s*nowrap/, "UI-25: .ghost-kbd stays on one line");
     assert.match(css, /@media \(max-width: 350px\)[\s\S]*?\.brand-name/, "UI-32: narrow topbar hides brand-name");
     assert.match(css, /@media \(max-width: 360px\)[\s\S]*\.profile-popover/, "UI-32: narrow profile popover anchored");
+    assert.match(css, /\.app:not\(\[data-host="generic"\]\)\s*\.topbar\s*\{[^}]*padding-right:\s*44px/, "Office topbar reserves top-right clearance for floating 'i' overlay");
+    assert.match(css, /\.card\s*\{[^}]*overflow-wrap:\s*anywhere/, "cards wrap long URLs inside narrow panes");
+    assert.match(css, /\.popup-menu\s*\{[^}]*position:\s*absolute/, "skills/mention popup floats without shrinking transcript");
+    assert.match(css, /\.mode-meta\s*\{/, "mode-bar metadata stays grouped");
+    assert.match(css, /input\[type="checkbox"\]:checked/, "explicit checkbox styling works in unfocused Office WebViews");
   });
 }
